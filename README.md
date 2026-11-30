@@ -33,7 +33,7 @@ Working research project, not an installer.
 | `docs/guvenlik-tasarimi.md` | Safety design: protected partitions, write gates, allow-lists, thermal fuse, dead-man timers (Turkish, English summary at the top) |
 | `docs/kurulum-kurtarma.md` | Boot modes, install and recovery procedures (Turkish) |
 | `docs/konu/` | Topic notes: tooling pitfalls, kernel log handling, QEMU (Turkish) |
-| `tools/kk-bin/` | Host-side wrapper scripts. Each validates its input, takes a lock and logs. Includes the dead-man timers, the scripted recovery (`kk-kurtarma`, `kk-kurtarma-oto`), the 4.9 fallback writers (`kk-v52-yaz`, `kk-v51-don`, `cihaz/dd-erec-v52e.sh`) and a read-only backup refresh (`kk-yedek-tazele`) |
+| `tools/kk-bin/` | Host-side wrapper scripts. Each validates its input, takes a lock and logs. Includes the dead-man timers, the scripted recovery (`kk-kurtarma`, `kk-kurtarma-oto`), the 4.9 fallback writers (`kk-v52-yaz`, `kk-v51-don`, `cihaz/dd-erec-v52e.sh`) a read-only backup refresh (`kk-yedek-tazele`), and a Wi-Fi variant of the mainline SSH helper that identifies the board by its host key (`kk-anahat-ssh-wifi`) |
 | `kernel-4.9/` | Patches, configurations and the rescue init for the 4.9 fallback (v5.2) and recovery slot (v5.2e) kernels, with base commit and build notes |
 | `tools/py/` | Image tools: AVB info, test boot image builder, Huawei UPDATE.APP unpacker, EROFS reader, block diff |
 | `tools/qemu/` | QEMU VM slot helper used for regression runs |
