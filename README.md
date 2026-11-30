@@ -39,6 +39,7 @@ Working research project, not an installer.
 | `tools/qemu/` | QEMU VM slot helper used for regression runs |
 | `initramfs/` | Early-boot scripts embedded in the kernel image: `init`, write gate (`kk-alan`), health watchdog (`kk-saglik`), idle watchdog, zram setup, Wi-Fi firmware loader and watchdog, rescue shell helper |
 | `wifi/` | Wi-Fi watchdog and event helpers for the 4.9 Debian side |
+| `debian/4.9/` | 4.9 Debian units: reset of the recovery-slot session-timer counter after 30 minutes of healthy uptime |
 | `tools/fetch-hi1102-files.sh` | Copies the Hi1102 Wi-Fi firmware and config INI from your own device's vendor partition (read-only mount), with sizes and SHA256SUMS; the kernel embeds them at build time (`CONFIG_KK_HI1102_FW_DIR`, `CONFIG_KK_HI1102_INI`) |
 | `postmarketos/` | Local postmarketOS recipe (`device-huawei-marie`, `linux-huawei-marie`) for use with your own pmaports checkout; not bootable yet, see `postmarketos/KNOWN-GAPS.md` |
 

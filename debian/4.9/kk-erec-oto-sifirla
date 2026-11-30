@@ -1,0 +1,47 @@
+#!/bin/bash
+# Kara Kutu (G65): 4.9 Debian 30 dk saglikli kalinca eRecovery oturum zamanlayicisinin ardisik sayacini sifirlar:
+#   /data/kk/state/erec-oto.say <- 0   (v5.2e init'i her otomatik gecisten once +1 yazar, telnet oturumu gorulunce 0 yapar)
+# Saglikli = systemctl is-system-running "running" VE failed unit sayisi 0 VE systemd (userspace) en az 30 dk once basladi.
+# Yazma yok: 4.9 degilse, dosya yoksa/bossa, zaten 0 ise. Yazinca sync. Tek satir journal'a (stdout).
+# eMMC: yalniz /data/kk/state/erec-oto.say (p68; kapi profil 3 bu bolume yazmaya izin verir). Baska yere dokunmaz.
+# Sinama icin ortam degiskenleri (KKT_*) yalniz yerel testte kullanilir.
+export LC_ALL=C
+KERNEL=${KKT_KERNEL:-$(uname -r)}
+S=${KKT_STATE:-/data/kk/state}
+F=$S/erec-oto.say
+MIN=${KKT_MIN:-1750}      # sn; OnStartupSec=30min + pay (zamanlayici erken tetiklenirse yazmaz)
+log() { echo "kk-erec-oto-sifirla: $*"; }
+
+case $KERNEL in
+	4.9.*) ;;
+	*) log "4.9 degil ($KERNEL); yazma yok"; exit 0;;
+esac
+
+# systemd'nin userspace baslangicindan beri gecen sure (kernel uptime erecovery asamasini da icerir; kullanilmaz)
+if [ -n "${KKT_YAS:-}" ]; then YAS=$KKT_YAS; else
+	T0=$(systemctl show -p UserspaceTimestampMonotonic --value 2>/dev/null)
+	case $T0 in ''|*[!0-9]*) log "UserspaceTimestampMonotonic okunamadi; yazma yok"; exit 1;; esac
+	UP=$(cut -d. -f1 /proc/uptime)
+	YAS=$((UP - T0 / 1000000))
+fi
+[ "$YAS" -ge "$MIN" ] 2>/dev/null || { log "userspace yasi ${YAS} sn < $MIN; yazma yok"; exit 0; }
+
+DUR=${KKT_DURUM:-$(systemctl is-system-running 2>/dev/null)}
+if [ -n "${KKT_FAILED:-}" ]; then NF=$KKT_FAILED; else
+	NF=$(systemctl list-units --state=failed --no-legend --plain 2>/dev/null | grep -c .)
+fi
+[ "$DUR" = running ] && [ "$NF" = 0 ] || { log "saglikli degil (durum=$DUR failed=$NF); yazma yok"; exit 0; }
+
+[ -f "$F" ] || { log "$F yok; yazma yok"; exit 0; }
+[ -d "$S" ] && [ -w "$S" ] || { log "$S yazilabilir degil; yazma yok"; exit 1; }
+V=$(head -c 32 "$F" 2>/dev/null | tr -d ' \t\r\n')
+case $V in
+	''|*[!0-9]*) log "$F icerigi sayi degil ('$V'); init de 0 sayar; yazma yok"; exit 0;;
+esac
+[ "$V" -eq 0 ] && { log "erec-oto.say zaten 0; yazma yok (saglikli ${YAS} sn)"; exit 0; }
+
+echo 0 > "$F" && sync || { log "HATA: $F yazilamadi"; exit 1; }
+SON=$(head -c 32 "$F" 2>/dev/null | tr -d ' \t\r\n')
+[ "$SON" = 0 ] || { log "HATA: geri okuma '$SON' != 0"; exit 1; }
+log "saglikli ${YAS} sn (running, failed 0): erec-oto.say $V -> 0 (sync)"
+exit 0

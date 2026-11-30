@@ -1,0 +1,14 @@
+[Unit]
+Description=Kara Kutu eRecovery sayac sifirlama zamanlayicisi (G65, acilis basina tek sefer, 30 dk)
+# Yalniz 4.9 (ana hatta zamanlayici hic baslamaz).
+ConditionKernelVersion=4.9.*
+
+[Timer]
+# OnBootSec DEGIL: kernel uptime'i v5.2e kurtarma asamasini (<= 45 dk) da icerir; Debian'a gecis sonrasi hemen tetiklerdi.
+# OnStartupSec = systemd yoneticisinin baslangicindan beri (switch_root sonrasi Debian'in kendi saati).
+OnStartupSec=30min
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Kara Kutu eRecovery oturum zamanlayicisi sayac sifirlama (G65): saglikli 4.9 Debian -> erec-oto.say=0
+Documentation=file:/usr/local/sbin/kk-erec-oto-sifirla
+# Yalniz 4.9 (ana hat ayni rootfs'i acabilir; orada yazmamali). Betik ayrica uname'e bakar.
+ConditionKernelVersion=4.9.*
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kk-erec-oto-sifirla
+TimeoutStartSec=60
