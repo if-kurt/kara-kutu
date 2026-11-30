@@ -1,0 +1,10 @@
+[Unit]
+Description=Kara Kutu GS-2 ana hat donus sayaci sifirlama (G66): saglikli ana hat Debian -> ana-don.say=0
+Documentation=file:/usr/local/sbin/kk-ana-don-sifirla
+# Yalniz ana hat 6.12 (4.9 ayni rootfs'i acabilir; orada yazmamali). Betik ayrica uname'e ve kok kalici rw mi diye bakar.
+ConditionKernelVersion=6.12.*
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kk-ana-don-sifirla
+TimeoutStartSec=60

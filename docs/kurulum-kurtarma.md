@@ -102,7 +102,7 @@ Telnet 23 de yanıt vermiyorsa: ekranı ve tuşları olan birinin cihazın baş�
 - Bu kartta diskin sonunda yedek GPT yoktur (birincil başlığın gösterdiği son LBA boştur). Tek kopya birincil GPT'dir, bu yüzden ham kopyası alınmalıdır.
 - `oeminfo`, `nvme` ve modem NV dökümleri cihaza özgüdür; paylaşılmaz.
 - Ana hatta kapatma komutu yoktur; kapatma yerine yeniden başlatma kullanılır.
-- Cihaz şarj adaptöründeyken ana hat ağsızdır. Kabloyu yalnızca 4.9 açıkken değiştirin.
+- Cihaz şarj adaptöründeyken ana hattın Wi-Fi'si henüz doğrulanmadı. Kabloyu yalnızca 4.9 açıkken değiştirin.
 
 ## 5. Ana hat çekirdeği
 

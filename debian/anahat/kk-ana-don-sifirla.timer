@@ -1,0 +1,13 @@
+[Unit]
+Description=Kara Kutu GS-2 sayac sifirlama zamanlayicisi (G66, acilis basina tek sefer, 30 dk)
+# Yalniz ana hat 6.12 (4.9'da zamanlayici hic baslamaz).
+ConditionKernelVersion=6.12.*
+
+[Timer]
+# OnStartupSec = systemd yoneticisinin baslangicindan beri; kernel uptime'i kurtarma asamasini icerebilir, kullanilmaz.
+OnStartupSec=30min
+AccuracySec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

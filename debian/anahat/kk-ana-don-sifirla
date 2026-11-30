@@ -1,0 +1,59 @@
+#!/bin/bash
+# Kara Kutu (G66): ana hat Debian'i (6.12) 30 dk saglikli kalinca GS-2 ana hat donus sayacini sifirlar:
+#   /var/lib/kk-kok/ana-don.say <- 0   (v5.2e-g66 init'i her operator-yok donusunden once +1 yazar; 4.9 tarafinda ayni dosya
+#   /data/kk/os/debian-anahat/var/lib/kk-kok/ana-don.say). ana-don.zaman'a dokunmaz (24 sa kaydi ve 6 sa sonme init'indir).
+# Saglikli = systemctl is-system-running "running" VE failed unit sayisi 0 VE systemd (userspace) en az 30 dk once basladi.
+# Yazma yok: 6.12 degilse, kok rw/kalici degilse (overlay ya da ro: yazi kalici olmazdi), dosya yoksa/bossa, zaten 0 ise.
+# Yazinca sync + geri okuma. Cikti: stdout (journal) VE /dev/kmsg'ye ayni satir `kk: ana-don-sifirla: ...`
+# (ana hat kullanici alani kmsg satirlari journald'da gorunmez; dmesg'de halka tasmadan okunur - docs/konu/gunluk-kmsg.md).
+# eMMC: yalniz /var/lib/kk-kok/ana-don.say (p68, tek kucuk dosya). Baska yere dokunmaz.
+# Sinama icin ortam degiskenleri (KKT_*) yalniz yerel testte kullanilir.
+export LC_ALL=C
+KERNEL=${KKT_KERNEL:-$(uname -r)}
+S=${KKT_STATE:-/var/lib/kk-kok}
+F=$S/ana-don.say
+MIN=${KKT_MIN:-1750}      # sn; OnStartupSec=30min + pay (zamanlayici erken tetiklenirse yazmaz)
+KMSG=${KKT_KMSG:-/dev/kmsg}
+log() { echo "kk-ana-don-sifirla: $*"; echo "<5>kk: ana-don-sifirla: $*" > "$KMSG" 2>/dev/null || true; }
+
+case $KERNEL in
+	6.12.*) ;;
+	*) log "6.12 degil ($KERNEL); yazma yok"; exit 0;;
+esac
+
+# systemd'nin userspace baslangicindan beri gecen sure
+if [ -n "${KKT_YAS:-}" ]; then YAS=$KKT_YAS; else
+	T0=$(systemctl show -p UserspaceTimestampMonotonic --value 2>/dev/null)
+	case $T0 in ''|*[!0-9]*) log "UserspaceTimestampMonotonic okunamadi; yazma yok"; exit 1;; esac
+	UP=$(cut -d. -f1 /proc/uptime)
+	YAS=$((UP - T0 / 1000000))
+fi
+[ "$YAS" -ge "$MIN" ] 2>/dev/null || { log "userspace yasi ${YAS} sn < $MIN; yazma yok"; exit 0; }
+
+DUR=${KKT_DURUM:-$(systemctl is-system-running 2>/dev/null)}
+if [ -n "${KKT_FAILED:-}" ]; then NF=$KKT_FAILED; else
+	NF=$(systemctl list-units --state=failed --no-legend --plain 2>/dev/null | grep -c .)
+fi
+[ "$DUR" = running ] && [ "$NF" = 0 ] || { log "saglikli degil (durum=$DUR failed=$NF); yazma yok"; exit 0; }
+
+# kok kalici rw mi? (overlay/ro ise yazi p68'e inmez; sonme init'te zaten calisir)
+if [ -n "${KKT_KOK:-}" ]; then KOK=$KKT_KOK; else KOK=$(awk '$2=="/"{t=$3; o=$4} END{print t " " o}' /proc/mounts 2>/dev/null); fi
+case $KOK in
+	overlay*) log "kok overlay ($KOK); yazma yok"; exit 0;;
+	*" rw"|*" rw,"*) ;;
+	*) log "kok rw degil ($KOK); yazma yok"; exit 0;;
+esac
+
+[ -f "$F" ] || { log "$F yok; yazma yok"; exit 0; }
+[ -d "$S" ] && [ -w "$S" ] || { log "$S yazilabilir degil; yazma yok"; exit 1; }
+V=$(head -c 32 "$F" 2>/dev/null | tr -d ' \t\r\n')
+case $V in
+	''|*[!0-9]*) log "$F icerigi sayi degil ('$V'); init de 0 sayar; yazma yok"; exit 0;;
+esac
+[ "$V" -eq 0 ] && { log "ana-don.say zaten 0; yazma yok (saglikli ${YAS} sn)"; exit 0; }
+
+echo 0 > "$F" && sync || { log "HATA: $F yazilamadi"; exit 1; }
+SON=$(head -c 32 "$F" 2>/dev/null | tr -d ' \t\r\n')
+[ "$SON" = 0 ] || { log "HATA: geri okuma '$SON' != 0"; exit 1; }
+log "saglikli ${YAS} sn (running, failed 0): ana-don.say $V -> 0 (sync, geri okuma 0)"
+exit 0
