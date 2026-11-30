@@ -6,10 +6,13 @@ nod   /dev/console 0600 0 0 c 5 1
 nod   /dev/kmsg    0644 0 0 c 1 11
 file  /init           initramfs/init        0755 0 0
 file  /bin/kk-idle-bekci initramfs/kk-idle-bekci 0755 0 0
-file  /bin/kk-alan    initramfs/kk-alan     0755 0 0
+file  /bin/kk-kok     initramfs/kk-kok     0755 0 0
+file  /bin/kk-yazma-bekci initramfs/kk-yazma-bekci 0755 0 0
+file  /bin/e2fsck    derleme/e2fsck-statik  0755 0 0
 file  /bin/kk-saglik  initramfs/kk-saglik   0755 0 0
 file  /bin/kk-wifi-yukle   initramfs/kk-wifi-yukle   0755 0 0
 file  /bin/kk-wifi-bekci2  initramfs/kk-wifi-bekci2  0755 0 0
+file  /bin/kk-pm-sdio  initramfs/kk-pm-sdio  0755 0 0
 file  /bin/kk-zram   initramfs/kk-zram   0755 0 0
 file  /bin/kk-karsila initramfs/kk-karsila     0755 0 0
 file  /bin/kk-reboot2 initramfs/kk-reboot2      0755 0 0

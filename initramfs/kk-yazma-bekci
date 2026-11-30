@@ -1,0 +1,101 @@
+#!/bin/sh
+# kk-yazma-bekci — Kara Kutu G59-I E7 / G60-3: kaçak yazma bekçisi (kullanıcı alanı, zarif ilk kademe). Çekirdek kovası (block.c
+# kk_blk_kacak; 1,5 GiB/sa, 12 GiB patlama) son çaredir; bu bekçi bilerek daha sıkıdır. Jeton kovası + 24 saatlik halka (hangisi önce aşılırsa EYLEM):
+#   HIZLI  : tavan 8 GiB (PATLAMA, >= 6 GiB koşulu), dolum 1 GiB/sa  -> apt upgrade gibi meşru patlama (birkaç GiB) kökü ro'ya DÜŞÜRMEZ;
+#            sürekli yazma r GiB/sa (r > 1): 8/(r-1) saatte biter; r >= 9 GiB/sa (>= 2,6 MiB/sn) ise en geç 1 saatte.
+#   GÜNLÜK : herhangi bir 24 saatlik pencerede (saat çözünürlüğü; saat başı yazılan-sektör halkası $RUN/gun, 25 kayıt) toplam <= 16 GiB
+#            (GUN = 33554432 sektor) -> uzun vadeli üst sınır: yavaş sızıntı (1-9 GiB/sa) da günde en çok 16 GiB yazar. eMMC ömrü:
+#            16 GiB/gün x 365 = 5,8 TB/yıl << eMMC TBW (onlarca TB); ölçülen olağan yazma ~5 MiB/sa (~120 MiB/gün) tavanın ~130 kat altında.
+#            Bekçi çökünce halka silinmez (RUN=/run; yalnız yeniden açılış sıfırlar: kalıcı sayaç yok, çekirdek kovası bağımsız).
+# Girdi: /sys/block/mmcblk0/stat alan 7 (yazılan sektör; TÜM disk = p68 + dışı). Jeton kovası, birim sektör x 3600:
+#   tavan = TAVAN x 3600; her saniye +HIZ birim (HIZ sektör/sa); yazma sektör x 3600 düşer.
+#   seviye < tavan/4 (%25)  -> UYARI (eşiğin altına her iniş 1; kmsg + journald + /run/kk-yazma-bekci/uyari; kk-saglik de ilan eder)
+#   seviye < 0              -> EYLEM: p68 ro (mount -o remount,ro /  = bind edilmiş kök; süperblok ro olur; başarısız olsa da)
+#                              + kk_yazma kapat (geri dönüşsüz, açılış başına) + /run/kk-yazma-bekci/eylem + kk-saglik UYARI. Reboot YOK.
+# Neden kullanıcı alanı: ro'ya zarif geçiş (journald/fs temiz) çekirdekte yapılamaz; çekirdek kovası bekçi çökerse/yoksa
+# devrede (iki katman). Bekçi çökerse systemd yeniden başlatır (kovalar dolu başlar; çekirdek kovası bağımsız izler).
+#   kk-yazma-bekci calis   döngü (30 sn)    kk-yazma-bekci adim <uptime_sn> <yazilan_sektor>   kk-yazma-bekci durum
+# KK_YB_* yalnız yerel sınama/QEMU içindir; cihaz birimleri vermez.
+set -u
+HIZ=${KK_YB_HIZ:-2097152}; PATLAMA=${KK_YB_PATLAMA:-16777216}; ARALIK=${KK_YB_ARALIK:-30}
+GUN=${KK_YB_GUN:-33554432}
+DISK=${KK_YB_DISK:-mmcblk0}
+STAT=${KK_YB_STAT:-/sys/block/$DISK/stat}; KY=${KK_YB_KY:-/sys/block/$DISK/kk_yazma}
+RUN=${KK_YB_RUN:-/run/kk-yazma-bekci}; DATA=${KK_YB_DATA:-/}; KMSG=${KK_YB_KMSG:-/dev/kmsg}
+UPF=${KK_YB_UPTIME:-/proc/uptime}
+REMOUNT=${KK_YB_REMOUNT:-mount -o remount,ro}
+SYSRQ=${KK_YB_SYSRQ:-/proc/sysrq-trigger}	# remount basarisizsa acil ro (sysrq u: yalniz blok-aygit dosya sistemleri, acik yazici olsa da; sysrq=0 maskesini asar)
+BEKLE=${KK_YB_BEKLE:-5}
+tam() { case ${1:-x} in ''|*[!0-9]*) return 1;; esac; [ ${#1} -le 15 ]; }
+tam "$HIZ" && tam "$PATLAMA" && tam "$ARALIK" && tam "$GUN" && [ "$HIZ" -gt 0 ] && [ "$PATLAMA" -gt 0 ] && [ "$ARALIK" -ge 1 ] && [ "$GUN" -gt 0 ] || { echo "kk-yazma-bekci: gecersiz sayi" >&2; exit 64; }
+TAVAN=$((PATLAMA * 3600)); ESIK=$((TAVAN / 4)); GE=$((GUN / 4))
+kmsg() { echo "<$1>kk-yazma-bekci: $2" >> "$KMSG" 2>/dev/null; return 0; }
+jr() { logger -t kk-yazma-bekci -p "daemon.$1" -- "$2" 2>/dev/null; return 0; }
+ilan() { kmsg 4 "$1"; jr warning "$1"; }
+upi() { cut -d. -f1 "$UPF"; }
+yaz_sek() { set -- $(cat "$STAT" 2>/dev/null); tam "${7:-x}" && echo "$7"; }
+# kova_adim <t> <w> <hiz> <tavan> <dosya>: durum $RUN/<dosya> "t w seviye"; ilk çağrıda kova dolu. KS (seviye) üretir.
+kova_adim() {
+	set -- "$1" "$2" "$3" "$4" "$5" $(cat "$RUN/$5" 2>/dev/null)
+	if [ $# = 8 ] && tam "$6" && tam "$7" && [ "$6" -le "$1" ] && [ "$7" -le "$2" ]; then kt=$6; kw=$7; KS=$8
+	else
+		case "${8:-}" in -*) KS=$8;; *) KS=$4;; esac	# durum yok/bozuk: dolu başla (çekirdek kovası bağımsız)
+		kt=$1; kw=$2
+	fi
+	case "$KS" in -[0-9]*|[0-9]*) ;; *) KS=$4;; esac
+	KS=$((KS + $3 * ($1 - kt)))
+	[ "$KS" -le "$4" ] || KS=$4
+	KS=$((KS - ($2 - kw) * 3600))
+	echo "$1 $2 $KS" > "$RUN/$5"
+}
+# gun_adim <t> <w>: saat başı "h w" halkası; GD = son 24 saatte yazılan sektör (pencere başı: h-24 ya da öncesindeki son kayıt; yoksa
+# uptime < 24 sa ise 0 (stat açılıştan beri), değilse ilk kayıt (hoşgörülü: yanlış ro'ya düşmez)).
+gun_adim() {
+	h=$(( $1 / 3600 )); f=$RUN/gun
+	son=$(tail -n 1 "$f" 2>/dev/null | cut -d' ' -f1)
+	if [ "${son:-x}" != "$h" ]; then echo "$h $2" >> "$f" && tail -n 25 "$f" > "$f.yeni" && mv -f "$f.yeni" "$f"; fi
+	base=; ilk=
+	while read -r hh ww; do
+		tam "$hh" && tam "$ww" || continue
+		[ -n "$ilk" ] || ilk=$ww
+		[ "$hh" -le $((h - 24)) ] && base=$ww
+	done < "$f"
+	if [ -z "$base" ]; then if [ "$h" -lt 24 ]; then base=0; else base=${ilk:-0}; fi; fi
+	GD=$(( $2 - base )); [ "$GD" -ge 0 ] || GD=0
+}
+eylem() {	# eylem <yazilan> <uptime> <neden>
+	ilan "KACAK YAZMA: $3 kova seviyesi < 0 (hizli ${HIZ}/sa tavan ${PATLAMA}; gunluk 24sa pencere ${GUN} sektor); p68 ro + kk_yazma kapat. yazilan=$1 sektor (~$(( $1 / 2048 )) MiB) uptime=$2"
+	: > "$RUN/eylem"
+	if timeout 20 $REMOUNT "$DATA" > /dev/null 2>&1; then kmsg 4 "remount ro: tamam"
+	else	# acik yazici (journald vb.) -> EBUSY; kapi kapanirsa ext4 journal abort + EIO olur. Once acil ro (sysrq u, yazma yolu hala acik: veri iner)
+		kmsg 3 "remount ro BASARISIZ (acik yazici?); acil ro (sysrq u)"
+		echo u > "$SYSRQ" 2>/dev/null; sleep "$BEKLE"; kmsg 4 "acil ro: bitti"
+	fi
+	echo kapat > "$KY" 2>/dev/null; kmsg 4 "kk_yazma: $(cut -d' ' -f1 "$KY" 2>/dev/null)"
+}
+adim() {
+	mkdir -p "$RUN" || return 1
+	[ -f "$RUN/eylem" ] && return 0	# eylemden sonra yalnız bekle
+	kova_adim "$1" "$2" "$HIZ" "$TAVAN" kova; S1=$KS
+	gun_adim "$1" "$2"
+	if [ "$S1" -lt 0 ]; then eylem "$2" "$1" hizli; return 0; fi
+	if [ "$GD" -gt "$GUN" ]; then eylem "$2" "$1" gunluk; return 0; fi
+	if { [ "$S1" -lt "$ESIK" ] || [ "$GD" -gt $((GUN - GE)) ]; } && [ ! -f "$RUN/uyari" ]; then
+		: > "$RUN/uyari"; ilan "UYARI: yazma kovasi %25 altinda (hizli=$((S1 / 3600))/${PATLAMA}; son 24 sa yazilan=${GD}/${GUN} sektor); kacak yazma suphesi"
+	fi
+	[ "$S1" -ge "$ESIK" ] && [ "$GD" -le $((GUN - GE)) ] && [ -f "$RUN/uyari" ] && rm -f "$RUN/uyari"
+	return 0
+}
+case ${1:-} in
+adim) [ $# = 3 ] && tam "$2" && tam "$3" || { echo "kullanim: adim <t> <w>" >&2; exit 64; }; adim "$2" "$3";;
+calis)
+	mkdir -p "$RUN"; rm -f "$RUN/kova" "$RUN/eylem" "$RUN/uyari"
+	kmsg 6 "basladi: hizli ${HIZ}/sa tavan ${PATLAMA}; gunluk 24sa ${GUN}; aralik=${ARALIK}s (kovalar dolu)"; sn=0
+	while :; do
+		w=$(yaz_sek) && adim "$(upi)" "$w"
+		sn=$((sn + 1)); [ $((sn % 20)) = 0 ] && kmsg 6 "yazma: hizli $(cat "$RUN/kova" 2>/dev/null); gunluk 24sa halka son: $(tail -n 1 "$RUN/gun" 2>/dev/null) (t w seviye; halka h w) eylem=$([ -f "$RUN/eylem" ] && echo VAR || echo yok)"
+		sleep "$ARALIK"
+	done;;
+durum) echo "kova: $(cat "$RUN/kova" 2>/dev/null || echo yok); gun: $(tail -n 1 "$RUN/gun" 2>/dev/null || echo yok); uyari=$([ -f "$RUN/uyari" ] && echo VAR || echo yok); eylem=$([ -f "$RUN/eylem" ] && echo VAR || echo yok)";;
+*) echo "kullanim: kk-yazma-bekci calis|adim <t> <w>|durum" >&2; exit 64;;
+esac

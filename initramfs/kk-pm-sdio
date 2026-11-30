@@ -1,0 +1,28 @@
+#!/bin/sh
+# Kara Kutu G67-3: Hi1102 SDIO aygitlarinda calisma zamani askiya almayi kapat (power/control=on).
+# Debian'da kk-pm-sdio.service (Type=simple, kk-wifi-yukle'den sonra) calistirir. Yalniz sysfs power/control yazar.
+# sdio-kapi mmc2'yi (fc183000.mmc) sonradan acar: ilk SDIO fonksiyonu gelene kadar en cok 300 sn bekler (2 sn aralik), sonra tek gecis.
+PMD=/sys/bus/platform/devices/fc183000.mmc
+say() { echo "<4>kk: $*" > /dev/kmsg 2>/dev/null; }
+for f in /sys/bus/platform/devices/i2c_designware.3/power/control /sys/bus/platform/devices/i2c_designware/power/control; do
+	# i2c-designware (init ilk adimda yazdi; burada geri okuma + eksikse tekrar)
+	[ -e "$f" ] || { say "pm: control=on i2c-debian ${f#/sys/bus/platform/devices/} yok"; continue; }
+	echo on > "$f" 2>/dev/null
+	say "pm: control=on i2c-debian ${f#/sys/bus/platform/devices/} control=$(cat "$f" 2>/dev/null) rs=$(cat "${f%control}runtime_status" 2>/dev/null)"
+done
+i=0
+while [ $i -lt 150 ]; do
+	set -- $PMD/mmc_host/mmc*/mmc*:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*/power/control
+	[ -e "$1" ] && break
+	i=$((i + 1)); sleep 2
+done
+n=0
+for f in $PMD/power/control $PMD/mmc_host/mmc*/power/control $PMD/mmc_host/mmc*/mmc*:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]/power/control \
+	$PMD/mmc_host/mmc*/mmc*:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*/power/control; do
+	[ -e "$f" ] || continue
+	echo on > "$f" 2>/dev/null
+	say "pm: control=on sdio-debian ${f#/sys/devices/} control=$(cat "$f" 2>/dev/null) rs=$(cat "${f%control}runtime_status" 2>/dev/null)"
+	n=$((n + 1))
+done
+[ $n -gt 0 ] || say "pm: control=on sdio-debian yok"
+exit 0

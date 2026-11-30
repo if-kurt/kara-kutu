@@ -21,7 +21,7 @@ The long-term goal is a phone-sized 24/7 low-power Linux server running **its ow
 
 Working research project, not an installer.
 
-- Daily system: mainline 6.12.117 from the separate repository [`linux-kirin710`](https://github.com/if-kurt/linux-kirin710), running Debian 12 on a read-write root on the userdata partition behind a kernel write gate and a runaway-write watchdog. It has charging phases 1-3 with a thermal fuse, an efficiency stage, and Wi-Fi on the Hi1102 chip (IPv4 through a filter; SDIO clock on the 25 MHz path, about 2-4 MB/s over SSH). A kernel panic reboots after 10 s.
+- Daily system: mainline 6.12.117 from the separate repository [`linux-kirin710`](https://github.com/if-kurt/linux-kirin710), running Debian 12 on a read-write root on the userdata partition behind a kernel write gate and a runaway-write watchdog. It has charging phases 1-3 with a thermal fuse, an efficiency stage, and Wi-Fi on the Hi1102 chip (IPv4 through a filter; SDIO clock on the 25 MHz path, about 2-4 MB/s over SSH). Runtime PM is built in, but kept off for eMMC, SDIO, USB and the charger I2C bus. A kernel panic reboots after 10 s.
 - A custom 4.9 kernel stays as the safety net, now with its own eMMC write gate ([`kernel-4.9/`](kernel-4.9/README.md)): v5.2 is the known-good fallback for the normal slot; v5.2e is the rescue system in the recovery slot: with no USB host and no telnet session it returns to mainline by itself after 3 minutes (with counters and limits), and with a host attached but no operator it switches to the 4.9 Debian (reachable over Wi-Fi) after 45 minutes.
 
 ## Repository layout
@@ -37,7 +37,7 @@ Working research project, not an installer.
 | `kernel-4.9/` | Patches, configurations and the rescue init for the 4.9 fallback (v5.2) and recovery slot (v5.2e) kernels, with base commit and build notes |
 | `tools/py/` | Image tools: AVB info, test boot image builder, Huawei UPDATE.APP unpacker, EROFS reader, block diff |
 | `tools/qemu/` | QEMU VM slot helper used for regression runs |
-| `initramfs/` | Early-boot scripts embedded in the kernel image: `init`, write gate (`kk-alan`), health watchdog (`kk-saglik`), idle watchdog, zram setup, Wi-Fi firmware loader and watchdog, rescue shell helper |
+| `initramfs/` | Early-boot scripts embedded in the kernel image: `init`, read-write root on userdata (`kk-kok`) with a runaway-write watchdog (`kk-yazma-bekci`), health watchdog (`kk-saglik`), idle watchdog, zram setup, Wi-Fi firmware loader and watchdog, runtime-PM helper for the Wi-Fi SDIO devices (`kk-pm-sdio`), rescue shell helper |
 | `wifi/` | Wi-Fi watchdog and event helpers for the 4.9 Debian side |
 | `debian/4.9/`, `debian/anahat/` | Debian units: after 30 minutes of healthy uptime, reset the recovery-slot session-timer counter (4.9) and the unattended-return counter (mainline) |
 | `tools/fetch-hi1102-files.sh` | Copies the Hi1102 Wi-Fi firmware and config INI from your own device's vendor partition (read-only mount), with sizes and SHA256SUMS; the kernel embeds them at build time (`CONFIG_KK_HI1102_FW_DIR`, `CONFIG_KK_HI1102_INI`) |
@@ -87,7 +87,7 @@ GPL-2.0-only for the scripts, tools and documentation in this repository (full t
 
 Kara Kutu, Huawei P30 Lite'ı (Kirin 710) Android olmadan, başsız (headless) bir Linux kartı olarak çalıştırmak için bir araç setidir. Asıl hedef: kendi ana hat (mainline) Linux çekirdeği, kendi Wi-Fi ve güç yönetimi desteği, 7/24 çalışan düşük güçlü bir sunucu ve ileride GPU; ayrıca Debian, Alpine, Droidian, postmarketOS gibi dağıtımları istenen anda kurup kaldırabilen, her adımı geri alınabilir bir araç seti.
 
-Cihazda günlük sistem ana hat 6.12.117 çekirdeği ve Debian 12'dir (ana hat çekirdeği ayrı depoda: [`linux-kirin710`](https://github.com/if-kurt/linux-kirin710)). Wi-Fi SDIO 25 MHz yolunda, SSH ile ~2-4 MB/s; panikte 10 sn sonra yeniden başlatır. Kendi 4.9 çekirdeğimiz eMMC yazma kapısıyla yedekte durur (`kernel-4.9/`): v5.2 bilinen iyi yedek, v5.2e kurtarma yuvasında (USB host ve telnet yoksa 3 dk sonra sayaç sınırlarıyla kendiliğinden ana hatta döner; host var ama 45 dk bağlanan olmazsa Wi-Fi'den erişilen 4.9 Debian'a geçer).
+Cihazda günlük sistem ana hat 6.12.117 çekirdeği ve Debian 12'dir (ana hat çekirdeği ayrı depoda: [`linux-kirin710`](https://github.com/if-kurt/linux-kirin710)). Wi-Fi SDIO 25 MHz yolunda, SSH ile ~2-4 MB/s; çalışma zamanı güç yönetimi derlenmiş ama eMMC, SDIO, USB ve şarj I2C hattında kapalı; panikte 10 sn sonra yeniden başlatır. Kendi 4.9 çekirdeğimiz eMMC yazma kapısıyla yedekte durur (`kernel-4.9/`): v5.2 bilinen iyi yedek, v5.2e kurtarma yuvasında (USB host ve telnet yoksa 3 dk sonra sayaç sınırlarıyla kendiliğinden ana hatta döner; host var ama 45 dk bağlanan olmazsa Wi-Fi'den erişilen 4.9 Debian'a geçer).
 
 Tasarımın özü güvenliktir: asla yazılmayan bölüm listesi (önyükleyici, firmware, kimlik/kalibrasyon, modem), cihaz seri numarasının her komutta açıkça verilmesi, özetle sabitlenmiş `kk-bin` sarmalayıcı betikleri, ana hat çekirdeğinde yalnızca izin listeli yazmalar, sıcaklık sigortası, ölü adam sayaçları ve betikli kurtarma. Ayrıntı: `docs/guvenlik-tasarimi.md`; kurulum ve kurtarma: `docs/kurulum-kurtarma.md`.
 

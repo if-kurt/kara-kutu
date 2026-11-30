@@ -6,7 +6,8 @@
 # Üst katman (init yazar): maskeler (kk-wifi, kk-charge, kk-clock*, kk-ekran, kk-bootok, timesyncd,
 #   systemd-pstore, apt/man-db/dpkg/e2scrub/fstrim zamanlayıcıları, wpa_supplicant), sshd YALNIZ 2222,
 #   G37: chrony maskesiz (drift/log üst katmana; rtcsync alt katmanda kapalı, ana hatta RTC sürücüsü yok);
-#   usb0'a (10-kk-usb.network drop-in) Gateway=172.16.42.2 (ana makine NAT); DNS alt katmanın resolv.conf'u.
+#   usb0'a (10-kk-usb.network drop-in) [Route] Gateway=172.16.42.2 Metric=1024 (G60-2: ana makine NAT YEDEK yol; wlan0 DHCP metrik 100 asil);
+#   DNS alt katmanın statik resolv.conf'u (systemd-resolved YOK; yerel ag yonlendiricisi + 1.1.1.1 her iki yoldan da erisilir).
 #   hostname kk-anahat-debian, journald volatile + kmsg'ye, sysrq=0, reboot-param=bootloader,
 #   systemd RuntimeWatchdogSec=60s (NOWAYOUT kalır), oturum sınırı zamanlayıcısı (DEB_SINIR sn -> reboot bootloader).
 # Watchdog devri: initramfs besleyicisi durdurulur, init son kez besler (60 sn bütçe), systemd devralır.
@@ -36,13 +37,54 @@ say() { echo "<4>kk: $*" > /dev/kmsg 2>/dev/null || echo "$*"; }
 up() { cut -d' ' -f1 /proc/uptime; }
 upi() { cut -d. -f1 /proc/uptime; }
 rd() { cat "$1" 2>/dev/null; }
+# G67-3: CONFIG_PM=y adayi. Calisma zamani askiya alma eMMC/SDIO/USB aygitlarinda KAPALI: ilk adimda (ilk "kk:" satirindan once)
+#   ilgili aygitlarin power/control'une "on" yazilir (pm_runtime_forbid; usage_count++ -> rpm_suspend yolu kapanir). Yol yoksa "yok"; acilis surer.
+#   pm_on <ad> "<glob>" <bekleme: yarim sn adedi, en cok>. Yalniz sysfs power/control yazar + power/{control,runtime_status} okur.
+pm_on() {
+	pm_n=0; pm_i=0
+	while :; do
+		for pm_f in $2; do
+			[ -e "$pm_f" ] || continue
+			echo on > "$pm_f" 2>/dev/null
+			say "pm: control=on $1 $(echo "$pm_f" | sed 's|^/sys/||; s|/power/control$||') control=$(rd "$pm_f") rs=$(rd "${pm_f%control}runtime_status")"
+			pm_n=$((pm_n + 1))
+		done
+		[ $pm_n -gt 0 ] || [ $pm_i -ge $3 ] && break
+		pm_i=$((pm_i + 1)); sleep 0.5
+	done
+	[ $pm_n -gt 0 ] || say "pm: control=on $1 yok"
+}
+PMD=/sys/bus/platform/devices
+pm_emmc() {
+	pm_on emmc-host "$PMD/ff3e6000.mmc/power/control" $1
+	pm_on emmc-mmchost "$PMD/ff3e6000.mmc/mmc_host/mmc*/power/control" 0
+	pm_on emmc-kart "$PMD/ff3e6000.mmc/mmc_host/mmc*/mmc*:*/power/control" 0
+}
+pm_usb() {
+	pm_on usb-glue "$PMD/ff200000.usb/power/control" $1
+	pm_on usb-dwc3 "$PMD/ff100000.usb/power/control" $1
+	pm_on usb-udc "/sys/class/udc/*/power/control" 0
+	pm_on usb-phy "/sys/class/phy/*/power/control" 0
+}
+pm_sdio() {	# Hi1102 mmc (fc183000) DT'de disabled: sdio-kapi sonradan acar; init'te yok olmasi beklenir (Debian birimi kk-pm-sdio tekrarlar)
+	pm_on sdio-host "$PMD/fc183000.mmc/power/control" 0
+	pm_on sdio-mmchost "$PMD/fc183000.mmc/mmc_host/mmc*/power/control" 0
+	pm_on sdio-kart "$PMD/fc183000.mmc/mmc_host/mmc*/mmc*:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]/power/control" 0
+	pm_on sdio-fonk "$PMD/fc183000.mmc/mmc_host/mmc*/mmc*:[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*/power/control" 0
+}
+pm_i2c() {	# i2c-designware: kk i2c3-kapi "i2c_designware.3" (LM36274 arka isik), i2c6-kapi "i2c_designware" (hi6523 okuma + WDT besleme); 1 sn bosta IC_ENABLE=0 yolu kapali
+	pm_on i2c3 "$PMD/i2c_designware.3/power/control" $1
+	pm_on i2c6 "$PMD/i2c_designware/power/control" $1
+}
+pm_emmc 10; pm_sdio; pm_usb 10; pm_i2c 10
 
 IP_DEV=172.16.42.1; MAC_DEV=02:4b:4b:00:00:01; MAC_HOST=02:4b:4b:00:00:02; PORT=2323
 OTURUM=840; WD_SINIR=900; DEB_SINIR=1740; DEBIAN=1
 # G52 E6 (öneri): kk_alan=1|ro yalnız AÇAR (cihazda yalnız DT bootargs'tan; bootloader eklemez). Yoksa bugünkü davranış aynen.
-KKALAN=0; KKAZ=0; KKGUNLUK=0; DSV=0; KKGOZ=0; GSINIR=0; GSV=0; SHEDEF=bootloader; KKWIFI=0; WBEKCI=1; KKZRAM=1
+KKOK=0; KKALAN=0; KKAZ=0; KKGUNLUK=0; DSV=0; KKGOZ=0; GSINIR=0; GSV=0; SHEDEF=bootloader; KKWIFI=0; WBEKCI=1; KKZRAM=1
 for a in $(cat /proc/cmdline); do
 	case $a in
+	kk_kok=rw) KKOK=rw;;	# G59-I E7 (öneri): kök p68 ext4'te rw; yalnız AÇAR (yoksa/başarısızsa G59-C ro overlay yolu aynen)
 	kk_alan=1) KKALAN=1;;
 	kk_alan_az=1) KKAZ=1;;	# G53 (öneri): yazma azaltma; yalnız kk_alan=1 ile birlikte etkili
 	kk_alan=ro) KKALAN=ro;;
@@ -231,6 +273,8 @@ hs200_dusus_testi() {
 	say "hs200 dusus testi bitti; $(dmesg | grep -c 'kk: HS200 .* basarisiz') geri dusus satiri"
 }
 [ -e /sys/block/mmcblk0 ] && hs200_dusus_testi
+pm_i2c 0
+pm_emmc 0	# G67-3: karti (ve unbind/bind sonrasi ana makineyi) yeniden "on" yap; ilk gecis kart gelmeden yapilmisti
 
 B=$(dmesg | grep -c 'kk: mmc write blocked: ')
 say "mmc write blocked sayisi: $B"
@@ -257,8 +301,10 @@ ust_yaz() {
 		"[Service]" "TimeoutStartSec=300" > $E/systemd/system/ssh.service.d/zz-kk-anahat.conf
 	# G37-B: internet ana makine NAT'ı üzerinden (yalnız ana hat; 4.9'un 10-kk-usb.network'ü alt katmanda değişmez)
 	mkdir -p $E/systemd/network/10-kk-usb.network.d || return 1
-	printf '%s\n' "# Kara Kutu G37 ana hat: varsayilan yol ana makine (IPMasquerade + ufw route, yalniz 172.16.42.0/24)" \
-		"[Network]" "Gateway=172.16.42.2" > $E/systemd/network/10-kk-usb.network.d/zz-kk-anahat.conf
+	# G60-2: usb0 varsayilan yolu YEDEK (metrik 1024); asil varsayilan yol wlan0 DHCP (19-kk-wifi.network RouteMetric=100).
+	#   [Network] Gateway= KULLANILMAZ (metrik 0 yol uretir; wlan0'u ezer). 172.16.42.0/24 baglı alt ag usb0'da kalir.
+	printf '%s\n' "# Kara Kutu G60-2 ana hat: varsayilan yol YEDEGI ana makine (IPMasquerade + ufw route); wlan0 (metrik 100) varken kullanilmaz" \
+		"[Route]" "Gateway=172.16.42.2" "Metric=1024" > $E/systemd/network/10-kk-usb.network.d/zz-kk-anahat.conf
 	echo kk-anahat-debian > $E/hostname
 	printf '127.0.1.1\tkk-anahat-debian\n' >> $E/hosts
 	printf '%s\n' "# Kara Kutu G33 ana hat: watchdog systemd'de (NOWAYOUT kernel'de)" "[Manager]" "RuntimeWatchdogSec=60s" \
@@ -294,9 +340,9 @@ echo "<4>kk: anahat debian: $(uname -r) $(hostname) durum=$(systemctl is-system-
 systemctl --failed --plain --no-legend --no-pager | while read -r l; do echo "<4>kk: anahat debian failed: $l" > $k; done
 echo "<4>kk: anahat debian dinleyen: $(ss -Hltn | awk '{print $4}' | tr '\n' ' ')" > $k
 ip -br addr | while read -r l; do echo "<4>kk: anahat debian ip: $l" > $k; done
-echo "<4>kk: anahat debian yol: $(ip -4 route show default | head -1); chrony=$(systemctl is-active chrony)" > $k
+echo "<4>kk: anahat debian yol: $(ip -4 route show default | tr '\n' ';'); chrony=$(systemctl is-active chrony)" > $k
 echo "<4>kk: anahat debian networkctl: $(networkctl list --no-legend --no-pager 2>/dev/null | awk '{print $2"="$4"/"$5}' | tr '\n' ' ')" > $k
-echo "<4>kk: anahat debian reboot-param=$(cat /run/systemd/reboot-param 2>/dev/null) sysrq=$(cat /proc/sys/kernel/sysrq) watchdog=$(systemctl show -p RuntimeWatchdogUSec --value) kok=$(findmnt -no SOURCE,FSTYPE,OPTIONS /) data=$(findmnt -no OPTIONS /data)" > $k
+echo "<4>kk: anahat debian reboot-param=$(cat /run/systemd/reboot-param 2>/dev/null) sysrq=$(cat /proc/sys/kernel/sysrq) watchdog=$(systemctl show -p RuntimeWatchdogUSec --value) kok=$(findmnt -no SOURCE,FSTYPE,OPTIONS /) data=$(findmnt -no OPTIONS /data 2>/dev/null || echo yok)" > $k
 m=$(for f in /etc/systemd/system/* /usr/lib/systemd/system/*; do [ "$(readlink "$f")" = /dev/null ] && echo "${f##*/}"; done | sort -u | tr '\n' ' ')
 echo "<4>kk: anahat debian maskeli ($(echo $m | wc -w)): $(echo $m | cut -c1-900)" > $k
 EOF
@@ -313,11 +359,11 @@ if ip -4 -o addr show dev "$IF" | grep -q ' 172\.16\.42\.1/24 '; then
 	echo "$s" > $D; exit 0
 fi
 ip link set "$IF" up
-if ip addr add 172.16.42.1/24 dev "$IF" 2>/tmp/kk-ip-yedek.err; then
+if ip addr add 172.16.42.1/24 dev "$IF" 2>/run/kk-ip-yedek.err; then
 	touch /run/kk-ip-yedek.ekledi
 	echo "<4>kk: ip-yedek: $IF'te 172.16.42.1/24 YOKTU -> YEDEK EKLEDI; networkctl: $(networkctl list --no-legend --no-pager 2>/dev/null | awk -v i="$IF" '$2==i{print $4"/"$5}')" > $k
 else
-	echo "<3>kk: ip-yedek: $IF'e adres eklenemedi: $(cat /tmp/kk-ip-yedek.err)" > $k
+	echo "<3>kk: ip-yedek: $IF'e adres eklenemedi: $(cat /run/kk-ip-yedek.err)" > $k
 fi
 echo "eklendi:$IF" > $D
 EOF
@@ -349,9 +395,11 @@ EOF
 		"OnUnitActiveSec=10min" "AccuracySec=1s" "[Install]" "WantedBy=timers.target" > $E/systemd/system/kk-idle-durum.timer
 	ln -s ../kk-idle-durum.timer $E/systemd/system/timers.target.wants/kk-idle-durum.timer || return 1
 	alan_yaz || return 1
+	kok_yaz || return 1
 	saglik_yaz || return 1
 	wifi_yaz || return 1
 	zram_yaz || return 1
+	rm_yaz || return 1
 	return 0
 }
 # G57 G-1 (öneri): günlük kip sağlık bekçisi. Yalnız kk_gunluk=1; yalnız üst katman (tmpfs). Tek kaynak: initramfs'teki
@@ -416,7 +464,31 @@ wifi_yaz() {
 			"OnUnitActiveSec=120s" "AccuracySec=10s" "[Install]" "WantedBy=timers.target" > $S/kk-wifi-bekci2.timer
 		ln -s ../kk-wifi-bekci2.timer $S/timers.target.wants/kk-wifi-bekci2.timer || return 1
 	fi
+	# G67-3: Hi1102 SDIO aygitlari sonradan dogar; kk-pm-sdio (Type=simple, <= 300 sn bekler) power/control=on yazar ve "kk: pm:" satiri basar
+	if [ -x /bin/kk-pm-sdio ]; then
+		cp /bin/kk-pm-sdio $Y/usr/local/sbin/kk-pm-sdio && chmod 755 $Y/usr/local/sbin/kk-pm-sdio || return 1
+		printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: SDIO calisma zamani askiya alma kapali (power/control=on; G67-3)" \
+			"After=kk-wifi-yukle.service" "[Service]" "Type=simple" "StandardOutput=null" "ExecStart=-/usr/local/sbin/kk-pm-sdio" > $S/kk-pm-sdio.service
+		ln -s ../kk-pm-sdio.service $S/multi-user.target.wants/kk-pm-sdio.service || return 1
+	fi
 	say "wifi: kk-wifi-yukle + kk-wpa + 19-kk-wifi.network + networkd(notice) + bekci=$WBEKCI yazildi"
+	return 0
+}
+# G60-5: dmesg halkasi tasinca "reboot-mode DT" acilis satiri kayboluyor ve journalctl -k -b 0 de bulamiyor (kk-reboot onkosulu; SONUC bulgu).
+# Cekirdegin satiri initramfs'te (halka daha tasmadan) dmesg'den ALINIR (yalniz okuma; satir yalniz [a-z0-9=: ;] kumesinden); birim sabit metni
+# /run/kk/reboot-mode'a yazar ve 5 dk'da bir ayni satiri kmsg'ye "(init tekrari)" notuyla yeniden basar (halka ~15 dk'da doner -> hep bir kopya
+# halkada; mevcut kk-reboot dmesg taramasi bulur). Ek kernel/PMIC erisimi YOK. Birim oneshot, ExecStart '-' (failed olmaz).
+rm_yaz() {
+	RML=$(dmesg 2>/dev/null | grep -m1 -oE 'reboot-mode DT: offset 0x[0-9a-f]+ mask 0x[0-9a-f]+ modlar: [a-z0-9= ]+; beyaz liste TUTTU')
+	[ -n "$RML" ] || { say "reboot-mode kaniti: dmesg'de acilis satiri yok; rm-tekrar birimi yazilmadi"; return 0; }
+	S=$E/systemd/system
+	mkdir -p $S/timers.target.wants || return 1
+	printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: reboot-mode kaniti (halka tasmasina karsi; G60-5)" "[Service]" "Type=oneshot" "StandardOutput=null" \
+		"ExecStart=-/bin/sh -c \"mkdir -p /run/kk; echo '$RML' > /run/kk/reboot-mode; echo '<4>kk: reset-nedeni: $RML (init tekrari)' > /dev/kmsg\"" > $S/kk-rm-tekrar.service
+	printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: reboot-mode kaniti (5 dk'da bir)" "[Timer]" "OnBootSec=20s" "OnUnitActiveSec=5min" \
+		"AccuracySec=1s" "[Install]" "WantedBy=timers.target" > $S/kk-rm-tekrar.timer
+	ln -s ../kk-rm-tekrar.timer $S/timers.target.wants/kk-rm-tekrar.timer || return 1
+	say "reboot-mode kaniti: kk-rm-tekrar birimi yazildi (5 dk'da bir kmsg + /run/kk/reboot-mode): $RML"
 	return 0
 }
 # G59-L: zram takasi (zstd 2 GiB, sikistirilmis <= 1 GiB, oncelik 100; diske yazmaz). Birim oneshot, ExecStart '-' (failed olmaz);
@@ -511,6 +583,122 @@ EOF
 		"[Service]" "LogRateLimitIntervalSec=10min" "LogRateLimitBurst=20" > $E/systemd/system/ssh.service.d/zz-kk-alan-az.conf || return 1
 	return 0
 }
+# ---- G59-I E7 (öneri): kök rw düzeni (BAGLAM §3). Yalnız kk_kok=rw. Kök = p68 ext4'te AYRI ağaç /kk/os/debian-anahat (4.9
+# Debian'ı /kk/os/debian'a dokunulmaz) rw, overlay YOK. Üretilen yapılandırma önce tmpfs'e (stage) yazılır, yalnız FARKLI dosyalar
+# karta eşitlenir (kararlı durumda açılış başına 0 yapılandırma yazısı). /tmp ve /var/tmp tmpfs. Başarısızlıkta her şey geri
+# alınır (umount + kk_yazma kapat) ve G59-C ro yoluna düşülür.
+KOKMOD=ro; KOKAD=debian-anahat; KY=/sys/block/mmcblk0/kk_yazma
+kok_geri() { umount $Y/var/tmp 2>/dev/null; umount $Y/tmp 2>/dev/null; umount $Y 2>/dev/null; umount /kk/stage 2>/dev/null
+	umount /kk/data 2>/dev/null; echo kapat > $KY 2>/dev/null; KOKMOD=ro; say "kok: geri alindi; kk_yazma: $(cut -d' ' -f1 $KY 2>/dev/null)"; return 1; }
+kok_esitle() {	# kok_esitle <stage> <gercek>: yalniz FARKLI olani yazar; stdout "T yol" satirlari
+	S=$1; R=$2
+	for p in $(cd $S && find . | sed 1d | sort); do
+		p=${p#./}
+		if [ -L "$S/$p" ]; then
+			[ -L "$R/$p" ] && [ "$(readlink "$R/$p")" = "$(readlink "$S/$p")" ] && continue
+			rm -rf "$R/$p"; ln -s "$(readlink "$S/$p")" "$R/$p" || return 1; echo "L $p"
+		elif [ -d "$S/$p" ]; then
+			[ -d "$R/$p" ] && [ ! -L "$R/$p" ] && continue
+			rm -f "$R/$p"; mkdir -p "$R/$p" || return 1; echo "D $p"
+		elif [ "$p" = etc/hosts ]; then
+			grep -qs kk-anahat-debian "$R/$p" && continue
+			cat "$S/$p" >> "$R/$p" || return 1; echo "H $p"
+		else
+			m=$(stat -c %a "$S/$p")
+			[ -f "$R/$p" ] && [ ! -L "$R/$p" ] && [ "$(stat -c %a "$R/$p")" = "$m" ] \
+				&& [ "$(sha256sum < "$S/$p")" = "$(sha256sum < "$R/$p")" ] && continue
+			rm -rf "$R/$p"; cp "$S/$p" "$R/$p" && chmod "$m" "$R/$p" || return 1; echo "F $p"
+		fi
+	done
+}
+kok_rw() {
+	[ -w $KY ] || { say "kok: $KY yok/yazilamaz"; return 1; }
+	st=$(cat /sys/class/block/$UD/start 2>/dev/null); sz=$(cat /sys/class/block/$UD/size 2>/dev/null)
+	# G60-3 koşul 7: e2fsck -fn (SALT OKUMA; -n hiçbir şey yazmaz) p68 BAĞLANMADAN ve yazma penceresi KAPALIYKEN; sonuç kmsg'e.
+	# Karar (-p mantığıyla ilişki): -fn yalnız TANI + kapı; onarım yine yalnız aşağıdaki e2fsck -p'dir (rc <= 1 ise bağlanır).
+	#   rc=0                          -> devam (journal bekliyorsa -p oynatır)
+	#   rc!=0 ve needs_recovery=evet  -> devam: -n journal'ı oynatmaz, bekleyen journal'dan sahte tutarsızlık beklenir; -p karar verir
+	#   rc!=0 ve journal temiz        -> GERÇEK tutarsızlık: kapı hiç açılmaz, rw YOK (ro overlay yoluna düşülür), onarım elle (kurtarma)
+	timeout 600 /bin/e2fsck -fn /dev/$UD > /kk-e2fsck-n.log 2>&1; nrc=$?
+	say "kok: e2fsck -fn (salt okuma, baglamadan once, pencere kapali) rc=$nrc needs_recovery=$NR: $(tail -n 2 /kk-e2fsck-n.log | tr '\n' ' ' | cut -c1-160)"
+	if [ $nrc -ne 0 ] && [ "$NR" != evet ]; then
+		say "kok: e2fsck -fn rc=$nrc ve journal temiz: p68 tutarsiz; kapi acilmiyor, rw YOK"; return 1; fi
+	# kapı AÇILMADAN önce: pencere tam p68 mi ("hazir" = kurulu, kapalı); sonra ac, ardından "acik" ve aynı aralık doğrulanır
+	[ "$(cat $KY 2>&1)" = "durum=hazir bas=$st son=$((st + sz)) neden=-" ] || { say "kok: pencere p68'in tamami degil/hazir degil: $(cat $KY 2>&1)"; return 1; }
+	echo ac > $KY 2>/dev/null
+	[ "$(cat $KY 2>&1)" = "durum=acik bas=$st son=$((st + sz)) neden=-" ] || { say "kok: ac sonrasi pencere acik degil: $(cat $KY 2>&1)"; kok_geri; return 1; }
+	say "kok: yazma penceresi acildi: $(cat $KY)"
+	timeout 600 /bin/e2fsck -p /dev/$UD > /kk-e2fsck.log 2>&1; rc=$?
+	say "kok: e2fsck -p rc=$rc ($(tail -n 2 /kk-e2fsck.log | tr '\n' ' ' | cut -c1-160))"
+	[ $rc -le 1 ] || { say "kok: e2fsck rc>=2: rw yok"; kok_geri; return 1; }
+	mount -t ext4 -o rw,noatime,lazytime,noinit_itable,errors=remount-ro,commit=300 /dev/$UD /kk/data || { say "kok: rw baglanamadi"; kok_geri; return 1; }
+	A=/kk/data/kk/os/$KOKAD; KST=$A/var/lib/kk-kok
+	if [ ! -x $A/usr/lib/systemd/systemd ] || ! { [ -L $A/sbin/init ] || [ -e $A/sbin/init ]; }; then
+		say "kok: $A'da systemd/init yok (agac kopyalanmamis?)"; kok_geri; return 1; fi
+	# G60-3 koşul 5: durum (kirli sayaç, saat) kök AĞACININ içinde (/var/lib/kk-kok); /data/kk/state kullanılmaz
+	K=$(KK_KOK_ST=$KST /bin/kk-kok acilis); say "kok: acilis: $K"
+	case $K in *karar=rw) ;; *) say "kok: kirli kapanis esigi/yazma hatasi: rw yok"; kok_geri; return 1;; esac
+	say "kok: $(KK_KOK_ST=$KST KK_KOK_JDIR=$A/var/log/journal /bin/kk-kok saat-geri)"
+	mount -o bind $A $Y || { say "kok: bind basarisiz"; kok_geri; return 1; }
+	mount -t tmpfs -o size=64m,mode=1777 kk-tmp $Y/tmp && mount -t tmpfs -o size=64m,mode=1777 kk-vtmp $Y/var/tmp \
+		|| { say "kok: /tmp,/var/tmp tmpfs basarisiz"; kok_geri; return 1; }
+	mkdir -p /kk/stage && mount -t tmpfs -o size=32m,mode=0755 kk-stage /kk/stage || { say "kok: stage tmpfs"; kok_geri; return 1; }
+	KOKMOD=rw; YR=$Y; Y=/kk/stage
+	ust_yaz; r=$?
+	# Yalnız QEMU sınama imajında var (cihaz imajında /bin/kk-qemu-e6 YOK): sınama birimi stage'e yazılır (kok_esitle ile köke iner).
+	[ $r = 0 ] && [ -x /bin/kk-qemu-e6 ] && { /bin/kk-qemu-e6 ust $Y || r=1; }
+	Y=$YR
+	[ $r = 0 ] || { say "kok: ust_yaz (stage) basarisiz"; kok_geri; return 1; }
+	kok_esitle /kk/stage $Y > /kk-esitle.log; r=$?
+	say "kok: esitleme rc=$r; yazilan $(grep -c . /kk-esitle.log) oge ($(head -n 6 /kk-esitle.log | tr '\n' ';' | cut -c1-200))"
+	[ $r = 0 ] || { say "kok: esitleme basarisiz"; kok_geri; return 1; }
+	umount /kk/stage
+	# 4.9'un cpuidle yasak bayrağı (/data/kk/durum/anahat-idle-yasak) kullanıcı alanına /data bağlanmadan aynalanır (yalnız değişirse yazar)
+	if [ -e /kk/data/kk/durum/anahat-idle-yasak ]; then [ -e $KST/idle-yasak ] || : > $KST/idle-yasak; else rm -f $KST/idle-yasak; fi
+	for d in dev proc sys run; do [ -d $Y/$d ] || mkdir -p $Y/$d; done
+	# G60-3 koşul 5: p68'in TAMAMI artık bağlı kalmaz; kullanıcı alanına yalnız $A alt ağacı (bind) gider (4.9 ağacı /kk/os/debian ve /data yok)
+	umount /kk/data || { say "kok: /kk/data ayrilamadi (bind kalir ama p68 tamami gorunur): rw yok"; kok_geri; return 1; }
+	say "kok: rw hazir: $(grep ' /kk/yeni ' /proc/mounts | cut -d' ' -f1-4); /kk/data bagli degil: $(grep -c ' /kk/data ' /proc/mounts) adet"
+	return 0
+}
+# kok_yaz: ust_yaz içinden (stage'e yazar); yalnız KOKMOD=rw
+kok_yaz() {
+	[ "$KOKMOD" = rw ] || return 0
+	[ -x /bin/kk-kok ] && [ -x /bin/kk-yazma-bekci ] || { say "HATA: kok: /bin/kk-kok ya da kk-yazma-bekci yok"; return 1; }
+	S=$E/systemd/system
+	mkdir -p $S/multi-user.target.wants $S/timers.target.wants || return 1
+	cp /bin/kk-kok $Y/usr/local/sbin/kk-kok && cp /bin/kk-yazma-bekci $Y/usr/local/sbin/kk-yazma-bekci \
+		&& chmod 755 $Y/usr/local/sbin/kk-kok $Y/usr/local/sbin/kk-yazma-bekci || return 1
+	rm -f $S/systemd-remount-fs.service; ln -s /dev/null $S/systemd-remount-fs.service || return 1	# fstab (4.9 Debian'ının) / bayraklarını değiştirmesin
+	printf '%s\n' "# Kara Kutu G59-I E7: kalici gunluk p68 kokte /var/log/journal (sinirli; kmsg/pstore'a da)" "[Journal]" "Storage=persistent" \
+		"SystemMaxUse=128M" "SystemKeepFree=2G" "SystemMaxFileSize=16M" "MaxFileSec=0" "SyncIntervalSec=10min" "ForwardToKMsg=yes" \
+		"MaxLevelKMsg=warning" "MaxLevelStore=info" > $E/systemd/journald.conf.d/zzz-kk-kok.conf
+	printf '%s\n' "[Unit]" "Description=Kara Kutu E7: kok durumu (KAPANDI + saat; /var/lib/kk-kok)" "DefaultDependencies=no" "After=local-fs.target" \
+		"Before=shutdown.target" "Conflicts=shutdown.target" "[Service]" "Type=oneshot" "RemainAfterExit=yes" "TimeoutStopSec=40" \
+		"ExecStart=/usr/local/sbin/kk-kok durum" "ExecStop=/usr/local/sbin/kk-kok kapat" "StandardOutput=null" \
+		"[Install]" "WantedBy=multi-user.target" > $S/kk-kok.service
+	ln -s ../kk-kok.service $S/multi-user.target.wants/kk-kok.service || return 1
+	printf '%s\n' "[Unit]" "Description=Kara Kutu E7: saat kaydi" "[Service]" "Type=oneshot" "ExecStart=/usr/local/sbin/kk-kok kaydet" \
+		"StandardOutput=null" > $S/kk-kok-saat.service
+	printf '%s\n' "[Unit]" "Description=Kara Kutu E7: saat kaydi (10 dk)" "[Timer]" "OnBootSec=10min" "OnUnitActiveSec=10min" "AccuracySec=10s" \
+		"[Install]" "WantedBy=timers.target" > $S/kk-kok-saat.timer
+	ln -s ../kk-kok-saat.timer $S/timers.target.wants/kk-kok-saat.timer || return 1
+	printf '%s\n' "[Unit]" "Description=Kara Kutu E7: kacak yazma bekcisi (hizli 1 GiB/sa + 8 GiB patlama; 24 sa 16 GiB)" "After=local-fs.target" "[Service]" "Type=simple" \
+		"ExecStart=/usr/local/sbin/kk-yazma-bekci calis" "Restart=always" "RestartSec=5" "StandardOutput=null" \
+		"[Install]" "WantedBy=multi-user.target" > $S/kk-yazma-bekci.service
+	ln -s ../kk-yazma-bekci.service $S/multi-user.target.wants/kk-yazma-bekci.service || return 1
+	# G60-3 koşul 5: cpuidle bekçisinin 4.9 yasak bayrağı /data yerine kök içindeki aynadan okunur (init aynalar: /var/lib/kk-kok/idle-yasak)
+	for u in kk-idle-bekci kk-idle-durum; do
+		mkdir -p $S/$u.service.d && printf '%s\n' "[Service]" "Environment=KK_IDLE_Y=/var/lib/kk-kok/idle-yasak" > $S/$u.service.d/zz-kk-kok.conf || return 1
+	done
+	# G62-2 (A-c): periyodik birimlerin PID1 satirlari (Starting/Finished/Deactivated; info) kalici gunluge + kmsg'ye yazilmasin
+	#  (30 sn ip-yedek + 60 sn saglik + 120 sn wifi-bekci2 + 5 dk rm-tekrar ... ~700 satir/sa). systemd unit_log_level_test: LogLevelMax
+	#  birimin kendi sureci ile yonetici satirlarini suzer; birimlerin kmsg'ye yazdigi kk: satirlari (/dev/kmsg dogrudan) etkilenmez.
+	for u in kk-anahat-ip-yedek kk-saglik kk-wifi-bekci2 kk-rm-tekrar kk-idle-durum kk-idle-bekci kk-kok-saat; do
+		mkdir -p $S/$u.service.d && printf '%s\n' "[Service]" "LogLevelMax=warning" > $S/$u.service.d/zz-kk-log.conf || return 1
+	done
+	return 0
+}
 debian_hazirla() {
 	[ $DEBIAN = 1 ] || { say "debian: atlandi (kk_debian=0 ya da eMMC yok)"; return 1; }
 	bul userdata || { say "debian: userdata bolumu yok; initramfs oturumunda kaliniyor"; return 1; }
@@ -522,6 +710,10 @@ debian_hazirla() {
 	# Süperblok (ofset 1024) s_feature_incompat (+0x60, LE32); bit 0x4 = RECOVER (needs_recovery). Yalnız okuma.
 	INC=$(dd if=/dev/$UD bs=1 skip=1120 count=4 2>/dev/null | hexdump -e '1/4 "%08x"')
 	case "$INC" in [0-9a-f]*) [ $(( 0x$INC & 4 )) -ne 0 ] && NR=evet || NR=hayir;; *) NR=okunamadi;; esac
+	if [ "$KKOK" = rw ]; then
+		kok_rw && return 0
+		say "UYARI: debian: kk_kok=rw kurulamadi; ro overlay yoluna dusuluyor (G59-C davranisi)"
+	fi
 	say "debian: kkdata suberblok incompat=0x$INC needs_recovery=$NR (noload ile journal yuklenmez, geri oynatilmaz)"
 	mount -t ext4 -o ro,noload /dev/$UD /kk/data || { say "HATA: debian: /dev/$UD ro,noload baglanamadi"; return 1; }
 	say "debian: /dev/$UD (ad=$BA) kkdata ext4 -> /kk/data: $(grep ' /kk/data ' /proc/mounts | cut -d' ' -f4)"
@@ -551,8 +743,9 @@ debian_gec() {
 		sleep 0.5; i=$((i + 1))
 	done
 	if [ $i -ge 40 ]; then say "UYARI: watchdog son besleme yapilamadi (acik fd?)"; else say "watchdog: initramfs besleyici durdu; son besleme (bekleme ${i} x 0.5 sn); systemd 60 sn icinde devralmali"; fi
-	say "debian: /data (ro) /dev /proc /sys tasiniyor; exec switch_root $Y /sbin/init (up=$(up)s)"
-	mount --move /kk/data $Y/data || gecfail "mount --move /kk/data"
+	say "debian: kok=$KOKMOD; /dev /proc /sys tasiniyor$([ "$KOKMOD" = rw ] || echo '; /data (ro)'); exec switch_root $Y /sbin/init (up=$(up)s)"
+	# G60-3 koşul 5: rw kökte /data TAŞINMAZ (p68 zaten ayrıldı; kullanıcı alanına yalnız $Y = /kk/os/debian-anahat bind'i gider)
+	[ "$KOKMOD" = rw ] || mount --move /kk/data $Y/data || gecfail "mount --move /kk/data"
 	mount --move /dev $Y/dev || gecfail "mount --move /dev"
 	mount --move /proc $Y/proc || gecfail "mount --move /proc"
 	mount --move /sys $Y/sys || gecfail "mount --move /sys"

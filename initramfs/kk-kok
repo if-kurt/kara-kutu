@@ -1,0 +1,70 @@
+#!/bin/sh
+# kk-kok — Kara Kutu G59-I E7 / G60-3: kök rw düzeninin durum/saat yardımcısı. Tek kaynak: initramfs /bin/kk-kok; init Debian'a
+# /usr/local/sbin/kk-kok olarak kopyalar. G60-3 (koşul 5): state artık kök AĞACININ içinde (/var/lib/kk-kok = p68'de
+# /kk/os/debian-anahat/var/lib/kk-kok); ana hat kullanıcı alanında /data ve /data/kk/state YOK. Yalnız ST dizinine yazar.
+#   kk-kok acilis      init (initramfs; KK_KOK_ST=<p68>/kk/os/debian-anahat/var/lib/kk-kok): kirli kapanış sayacı + KAPANDI; stdout "kirli=<n> karar=rw|ro"
+#   kk-kok saat-geri   init: saati max(saat dosyası t, günlük dosyalarının mtime'ı)+1'e İLERİ al (yalnız ileri)
+#   kk-kok kaydet      Debian (10 dk'da bir): saati kaydet ([TABAN, UST] içindeyse)
+#   kk-kok kapat       Debian (kk-kok.service ExecStop): saati kaydet + KAPANDI
+#   kk-kok durum       state dosyalarını yazdır (yalnız okuma)
+# state: kirli (sayı), acik (var = bir açılış başladı), kapandi (var = son kapanış temizdi), saat (tek satır "KKSAAT 1 t=<s>").
+# Kirli kapanış = acik var ve kapandi yok. >= KIRLI_ESIK ardışık kirli açılış -> karar=ro (kök rw açılmaz; ro overlay yolu).
+# Sıfırlama: 4.9 tarafında `echo 0 > <p68>/kk/os/debian-anahat/var/lib/kk-kok/kirli` (kk-bin önerisi); temiz bir kapanıştan sonraki açılış da sıfırlar.
+# KK_KOK_* yalnız yerel sınama/QEMU içindir.
+set -u
+ST=${KK_KOK_ST:-/var/lib/kk-kok}
+TABAN=${KK_KOK_TABAN:-1795132800}; UST=$((TABAN + 315360000))
+KIRLI_ESIK=${KK_KOK_ESIK:-3}
+JDIR=${KK_KOK_JDIR:-/var/log/journal}
+tam() { case ${1:-x} in ''|*[!0-9]*) return 1;; esac; [ ${#1} -le 12 ]; }
+say() { echo "<4>kk: kok: $*" > "${KK_KOK_KMSG:-/dev/kmsg}" 2>/dev/null || echo "kok: $*" >&2; }
+yaz() {	# $1 dosya $2 içerik: geçici dosya + mv (yarım dosya kalmaz)
+	printf '%s\n' "$2" > "$1.yeni" && mv -f "$1.yeni" "$1"
+}
+saat_dosya() {	# stdout t (geçerliyse) ; yoksa boş
+	l=$(head -n 1 "$ST/saat" 2>/dev/null) || return 0
+	case "$l" in "KKSAAT 1 t="*) t=${l#KKSAAT 1 t=}; t=${t%% *};; *) return 0;; esac
+	tam "$t" && [ "$t" -ge "$TABAN" ] && [ "$t" -le "$UST" ] && echo "$t"
+	return 0
+}
+case ${1:-} in
+acilis)
+	mkdir -p "$ST" || { echo "kirli=? karar=ro"; exit 1; }
+	k=$(head -n 1 "$ST/kirli" 2>/dev/null); tam "$k" || k=0
+	if [ -e "$ST/acik" ] && [ ! -e "$ST/kapandi" ]; then k=$((k + 1)); else k=0; fi
+	if [ "$k" -ge "$KIRLI_ESIK" ]; then
+		echo "kirli=$k karar=ro"; say "kirli kapanis sayaci $k >= $KIRLI_ESIK: kok rw acilmiyor"; exit 0
+	fi
+	rm -f "$ST/kapandi"
+	yaz "$ST/kirli" "$k" && : > "$ST/acik" || { echo "kirli=$k karar=ro"; exit 1; }
+	echo "kirli=$k karar=rw"
+	;;
+saat-geri)
+	b=$(saat_dosya); b=${b:-0}; n=0
+	for f in "$JDIR"/*/*.journal; do
+		[ -f "$f" ] && [ ! -L "$f" ] || continue
+		case ${f##*/} in *"~") continue;; esac
+		m=$(stat -c %Y "$f" 2>/dev/null) || continue
+		tam "$m" && [ "$m" -ge "$TABAN" ] && [ "$m" -le "$UST" ] || continue
+		n=$((n + 1)); [ "$m" -gt "$b" ] && b=$m
+	done
+	tn=$(date +%s)
+	[ "$b" -gt 0 ] || { echo "saat: kaynak yok"; exit 0; }
+	[ "$b" -gt "$tn" ] || { echo "saat: ileri degil ($b <= $tn)"; exit 0; }
+	tg=$((b + 1)); [ "$tg" -le "$UST" ] || tg=$UST
+	date -u -s "@$tg" > /dev/null 2>&1 && echo "saat: geri yuklendi $tg (+$((tg - tn)) sn; journal=$n)" || echo "saat: date basarisiz"
+	;;
+kaydet|kapat)
+	tn=$(date +%s)
+	if [ "$tn" -ge "$TABAN" ] && [ "$tn" -le "$UST" ]; then
+		yaz "$ST/saat" "KKSAAT 1 t=$tn neden=$1" || say "saat yazilamadi"
+	else say "saat kaydedilmedi (gecersiz $tn)"; fi
+	if [ "$1" = kapat ]; then : > "$ST/kapandi" && say "KAPANDI"; sync; fi
+	;;
+durum)
+	for d in kirli acik kapandi saat; do
+		if [ -e "$ST/$d" ]; then echo "$d: $(head -n 1 "$ST/$d" 2>/dev/null | cut -c1-80)"; else echo "$d: yok"; fi
+	done
+	;;
+*) echo "kullanim: kk-kok acilis|saat-geri|kaydet|kapat|durum" >&2; exit 64;;
+esac
