@@ -21,7 +21,7 @@
 #         /run/kk-charge.log, /run/kk-console.log (kkdata bağlıysa kalıcı)
 
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
-KK_VER="kk-rescue v5.2e (G65: eMMC kapisi + 45 dk oturum zamanlayicisi, TIME_WAIT oturum algisi -> 4.9 Debian)"
+KK_VER="kk-rescue v5.2e-g67 (GS-2: USB host yokken BFR temizle + ana hatta don; sayac/pencere ham RTC saniyesiyle; sinir dolunca beklemeden 4.9 Debian; eMMC kapisi + 45 dk oturum zamanlayicisi)"
 KEEP_TIMEOUT=600          # sn; /run/kk-keep bu süre içinde oluşmazsa fastboot
 FAIL_DELAY=20             # sn; USB kurulamazsa fastboot'a dönmeden önce
 UPTIME_EVERY=30           # sn; uptime/batarya log aralığı
@@ -56,6 +56,27 @@ OTO_SURE=2700             # sn (uptime; G64: kk-kurtarma-oto 20 dk + pay)
 OTO_ARDISIK_MAX=3         # oturumsuz ardisik otomatik gecis; asinca kurtarmada kal (dongu siniri)
 OTO_GUN_MAX=4             # 24 saatte en cok (yalniz saat guvenilirse; RTC < 2023 ise yok sayilir)
 OTO_KAPI=/sys/kernel/kk_emmc_kapi
+# G66 (GS-2): USB host yokken (UDC "configured" degil, kesintisiz ANA_USB_SURE sn) ve telnet oturumu hic gorulmediyse:
+#   BFR temizle (onayli bfr-temizle-g23.sh, sha sabit; YALNIZ bilinen BFR durumunda) + /data ayir + reboot -f -> p43 (gunluk ana hat). p43/p40'a YAZMA yok.
+#   Sayaclar ana hat agacinda (p68 /kk/os/debian-anahat/var/lib/kk-kok); ana hat Debian'i ayni dosyayi /var/lib/kk-kok/ana-don.{say,zaman} diye gorur.
+ANA_USB_SURE=180          # sn; UDC kesintisiz configured degil (host/ana makine yok). ana makine varken (configured) hic denenmez (kanca disinda)
+ANA_ARDISIK_MAX=3         # ardisik deneme; ana hat sagliklica acilinca Debian tarafi 0'lar (kk-ana-don-sifirla) ya da ANA_SONME gecince soner
+ANA_GUN_MAX=6             # 24 saatte (86400 ham RTC sn) en cok. G67: ham RTC saniyesiyle (1970 tabanli ama kesintisiz); RTC geri giderse TUTUCU (tum kayitlar pencerede, sonme yok)
+ANA_SONME=21600           # sn (ham RTC); son denemeden bu yana gecmisse ardisik sayac sonmus (0) sayilir (RTC geri gitmediyse)
+ANA_SICAK=380             # 0,1 C; pil bu degerin altinda degilse BEKLE (sayac harcanmaz). Okunamazsa yalniz sayac siniri uygulanir (gunluge yazilir)
+ANA_SOC_SICAK=55000       # m C; thermal_zone0 (kurtarma uyari esigi ile ayni)
+ANA_BFR=/sbin/bfr-temizle-g23.sh
+ANA_BFR_SHA=920d748e6a9a8a74939941febb505963779d63ade2ae463b48c6057881582275   # tools/kk-bin/cihaz/bfr-temizle-g23.sh (SHA256SUMS ile ayni)
+ANA_BFR_ZA=60             # sn; betik en cok bu kadar calisir
+ANA_SYSRQ=/proc/sysrq-trigger
+ANA_MOUNTS=/proc/mounts
+ANA_KEEP=/run/kk-keep
+ANA_SOC_YOL=/sys/class/thermal/thermal_zone0/temp
+ANA_BFR_CIKTI=/run/kk-ana-don-bfr.txt
+ANA_BFR_RC=/run/kk-ana-don-bfr.rc
+ANA_RREC=/dev/mmcblk0p26                              # yalniz OKUMA (misc temizken rrecord bayragi da yok mu); yazan tek yer onayli betik
+ANA_ST_GOR=kk/os/debian-anahat/var/lib/kk-kok         # /data'ya gore sayac dizini (ana hat kokunun /var/lib/kk-kok'u)
+ANA_KANCA_AD=gs2-kanca                                # SINAMA kancasi (tek seferlik; yalniz UDC denetimini yok sayar)
 
 # ---------------------------------------------------------------- temel bağlamalar
 /bin/busybox mount -t proc     proc     /proc
@@ -287,13 +308,226 @@ oto_debian_dene() {
 	echo $((A + 1)) > $S/erec-oto.say
 	[ $NOWS -gt 1700000000 ] && echo $NOWS >> $S/erec-oto.zaman
 	sync
-	log "oturum zamanlayicisi: $OTO_SURE sn icinde telnet oturumu yok; 4.9 Debian'a geciliyor (ardisik $((A + 1)), os-tries $((TR + 1)), kapi profil 3)"
+	NEDEN=${OTO_NEDEN:-"oturum zamanlayicisi: $OTO_SURE sn icinde telnet oturumu yok"}; OTO_NEDEN=
+	log "$NEDEN; 4.9 Debian'a geciliyor (ardisik $((A + 1)), os-tries $((TR + 1)), kapi profil 3)"
 	OS=debian
 	switch_to_debian && return 0
 	log "HATA: otomatik debian gecisi basarisiz (kurtarmada devam)"
 	OTO_RED="switch_to_debian on kosul hatasi"
 	return 1
 }
+
+# ---------------------------------------------------------------- G66: USB'siz ana hatta donus (GS-2)
+# Akis (ana_don_tur, 5 sn'de bir): USB host yok (UDC configured degil) kesintisiz ANA_USB_SURE sn, telnet oturumu hic gorulmedi, bu acilista deneme yok
+#   -> ana_don_dene: /data bagli, sayac dizini var, rescue bayragi yok, OPERATOR yok, sayac/24 sa siniri, sicaklik -> SAYAC +1 (yaz, sync, geri oku)
+#   -> onayli bfr-temizle-g23.sh (sha denetli; YALNIZ bilinen BFR durumunda yazar; misc temizse yazma YOK) -> operator yok (yeniden) -> arka plan isleri dur
+#   -> konsol birak -> /data ayir (umount; remount,ro; sysrq-u) -> reboot -f (p43 = gunluk ana hat; p43/p40'a YAZMA yok).
+# ana_don_dene donus kodu: 0 = reboot verildi (gercekte donmez), 1 = vazgecildi (ANA_RED; bu acilista tekrar yok; 45 dk yolu kalir),
+#   2 = bekle (ANA_RED; sayac harcanmadi), 3 = SAYAC SINIRI DOLU (ANA_RED): donus yok, BEKLEMEDEN 4.9 Debian'a (oto_debian_dene).
+# Her karar tek satir: log "ana-don: <neden> [say=.. pil=.. soc=.. saat=<ham RTC> okunakli=.. pencere=K/6 son=<ham> sonme=evet|hayir kanca=..]" (kmsg + /run/kk-init.log).
+# ---- G67 BAS (birim testi bu iki isaret arasini cikarir)
+udc_durum() { rd /sys/class/udc/$UDC/state; }
+ana_log() { log "ana-don: $*"; }
+ana_konsol_birak() { exec >/dev/null 2>&1; }
+ana_konsol_geri() { exec >>/run/kk-console.log 2>&1; }
+ana_reboot() { n=1; while [ $n -le 3 ]; do reboot -f; sleep 5; n=$((n + 1)); done; }
+# USB host var mi: UDC configured. SINAMA kancasi tuketildiyse (ANA_KANCA=1) bu acilista yok sayilir; baska hicbir sey degismez.
+udc_host() { [ $ANA_KANCA -eq 0 ] && [ "$(udc_durum)" = configured ]; }
+# SINAMA kancasi: $ASY/gs2-kanca varsa acilis basina BIR kez okunur ve silinir (rm + sync; silinemezse gecersiz). Yalniz UDC denetimini etkiler.
+ana_kanca_tuket() {
+	[ $ANA_KANCA_BAKILDI -eq 0 ] || return 0
+	ANA_KANCA_BAKILDI=1
+	[ $DATA_OK -eq 1 ] || return 0
+	kf=$DATA_MNT/$ANA_ST_GOR/$ANA_KANCA_AD
+	[ -e $kf ] || return 0
+	rm -f $kf; sync
+	if [ -e $kf ]; then ana_log "SINAMA kancasi var ama silinemedi; yok sayildi"; return 0; fi
+	ANA_KANCA=1
+	ana_log "SINAMA kancasi tuketildi (tek seferlik, silindi): USB host (UDC configured) bu acilista yok sayiliyor; telnet/keep operator sayilmaya devam eder"
+}
+ana_sicak_oku() { ANA_BT=$(rd $BAT/temp); ANA_ST=$(rd $ANA_SOC_YOL); }
+# karar satirinin sayac/sicaklik eki
+ana_durum() {
+	dn=${ANA_NOWS:-}; [ -n "$dn" ] || dn=$(date +%s 2>/dev/null); sayi "$dn" || dn=?
+	[ ${ANA_SONDU:-0} -eq 1 ] && sm=evet || sm=hayir
+	ds=${ANA_SON:-0}; [ "$ds" != 0 ] || ds=-
+	echo "say=${ANA_A:-?}/$ANA_ARDISIK_MAX pil=${ANA_BT:--} soc=${ANA_ST:--} saat=$dn${ANA_OKU:+ okunakli=$ANA_OKU} pencere=${ANA_K:-?}/$ANA_GUN_MAX son=$ds sonme=$sm kanca=$ANA_KANCA"
+}
+# sayac ve sinirlar (G67): ANA_A (etkin ardisik), ANA_K (24 sa penceresindeki kayit), ANA_NOWS (HAM RTC saniyesi, date +%s), ANA_SON (en buyuk kayit);
+#   0 = izin, 1 = ANA_RED (hepsi sinir sinifi -> kod 3). RTC 1970 tabanli ama kesintisiz sayar: 1970 yili "guvenilmez" SAYILMAZ; saat kapisi/tarihsiz kayit yok.
+#   Pencere: NOWS - kayit < 86400 sayilir. Sonme: ardisik > 0 ve NOWS - ANA_SON >= ANA_SONME ise ardisik 0.
+#   TUTUCU (RTC geri gitti: NOWS < ANA_SON, ya da date okunamadi): tum kayitlar pencerede sayilir, sonme yok, gunluge bir satir.
+#   Sayisal olmayan/bozuk satir her zaman pencerede sayilir (kayit duzeltilmez). rtc-offset (varsa) YALNIZ okunakli tarih icindir; karara girmez.
+# yalniz ondalik rakam, <= 12 hane, bas sifir yok (ash aritmetiginde "08" sozdizimi hatasi = PID 1 cikisi); aksi bozuk sayilir
+sayi() { case "$1" in ''|*[!0-9]*|0?*) return 1;; esac; [ ${#1} -le 12 ]; }
+# okunakli tarih (YALNIZ gunluk): $S/rtc-offset (kk-clock: gercek - RTC) varsa ham RTC + ofset; her hatada bos
+ana_okunakli() {
+	ANA_OKU=; ro=$(head -n1 $S/rtc-offset 2>/dev/null)
+	{ sayi "$ro" && sayi "$ANA_NOWS"; } || return 0
+	ANA_OKU=$(date -u -d "@$((ANA_NOWS + ro))" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null) || ANA_OKU=
+	return 0
+}
+ana_sinir() {
+	ANA_A=0; ANA_SONDU=0; ANA_K=0; ANA_SON=0; ANA_GERI=0; ANA_OKU=; ANA_KT=0; GN=
+	ANA_NOWS=$(date +%s 2>/dev/null)
+	if sayi "$ANA_NOWS"; then ana_okunakli; else ANA_NOWS=; ANA_GERI=1; fi
+	if [ -e $ASY/ana-don.say ]; then
+		ANA_A=$(head -n1 $ASY/ana-don.say 2>/dev/null)
+		sayi "$ANA_A" || { ANA_RED="ana-don.say bozuk ('$ANA_A'); tutucu"; return 1; }
+	fi
+	for t in $(cat $ASY/ana-don.zaman 2>/dev/null); do
+		ANA_KT=$((ANA_KT + 1))
+		if ! sayi "$t"; then ANA_K=$((ANA_K + 1)); continue; fi
+		[ $t -gt $ANA_SON ] && ANA_SON=$t
+		{ [ -z "$ANA_NOWS" ] || [ $((ANA_NOWS - t)) -lt 86400 ]; } && ANA_K=$((ANA_K + 1))
+	done
+	[ -n "$ANA_NOWS" ] && [ $ANA_NOWS -lt $ANA_SON ] && ANA_GERI=1
+	if [ $ANA_GERI -eq 1 ]; then
+		ANA_K=$ANA_KT; GN=" (saat geri/okunamadi: tutucu)"
+		[ -n "$ANA_GERI_YAZILDI" ] || { ANA_GERI_YAZILDI=1; ana_log "saat geri: simdi=${ANA_NOWS:-?} son=$ANA_SON (RTC geri gitti ya da okunamadi; tutucu: tum kayitlar pencerede, sonme yok)"; }
+	elif [ $ANA_A -gt 0 ] && [ $ANA_SON -gt 0 ] && [ $((ANA_NOWS - ANA_SON)) -ge $ANA_SONME ]; then
+		ANA_A=0; ANA_SONDU=1
+	fi
+	[ $ANA_K -ge $ANA_GUN_MAX ] && { ANA_RED="24 saatte $ANA_K deneme >= $ANA_GUN_MAX$GN"; return 1; }
+	[ $ANA_A -ge $ANA_ARDISIK_MAX ] && { ANA_RED="ardisik deneme $ANA_A >= $ANA_ARDISIK_MAX"; return 1; }
+	return 0
+}
+# sicaklik uygun mu (0 = uygun; 1 = ANA_RED'e sebep). Okunamayan deger ENGELLEMEZ (yalniz sayac sinirlari; ANA_SICAK_NOT karar satirina yazilir;
+# ana hat sigortasi 45/70 C ayrica korur). Biri okunabilir ve sicaksa her durumda bekletir.
+ana_sicaklik_uygun() {
+	ANA_SICAK_NOT=; ana_sicak_oku; sn=0
+	isnum "$ANA_BT" && sn=$((sn + 1)); isnum "$ANA_ST" && sn=$((sn + 1))
+	if isnum "$ANA_BT" && [ "$ANA_BT" -ge $ANA_SICAK ]; then ANA_RED="pil sicak (temp=$ANA_BT >= $ANA_SICAK)"; return 1; fi
+	if isnum "$ANA_ST" && [ "$ANA_ST" -ge $ANA_SOC_SICAK ]; then ANA_RED="SoC sicak (temp=$ANA_ST >= $ANA_SOC_SICAK)"; return 1; fi
+	[ $sn -lt 2 ] && ANA_SICAK_NOT="sicaklik okunamadi (pil='$ANA_BT' soc='$ANA_ST'): yalniz sayac sinirlari uygulandi"
+	return 0
+}
+# operator var mi (0 = var; ANA_RED sebep): USB host (kanca yoksa), telnet oturumu ya da /run/kk-keep
+ana_operator_var() {
+	udc_host && { ANA_RED="USB host var (UDC configured)"; return 0; }
+	telnet_oturum_var && { ANA_RED="telnet oturumu var"; return 0; }
+	[ -e $ANA_KEEP ] && { ANA_RED="$ANA_KEEP var"; return 0; }
+	return 1
+}
+# BFR bayragi: onayli betik (sha sabit) calistirilir; yalniz BILINEN durumlar: (misc+rrecord bayrakli) -> betik temizler; (ikisi de temiz) -> betik 11 doner, YAZMA YOK.
+# 0 = devam (ANA_BFR_SONUC=TEMIZ|BAYRAKYOK), 1 = HATA (bilinmeyen durum dahil; reboot yok)
+ana_bfr_temizle() {
+	ANA_BFR_SONUC=
+	[ -f $ANA_BFR ] || { ANA_RED="$ANA_BFR yok"; return 1; }
+	g=$(sha256sum $ANA_BFR 2>/dev/null | cut -c1-64)
+	[ "$g" = "$ANA_BFR_SHA" ] || { ANA_RED="bfr betigi sha tutmuyor ($g)"; return 1; }
+	rm -f $ANA_BFR_RC $ANA_BFR_CIKTI
+	( sh $ANA_BFR > $ANA_BFR_CIKTI 2>&1; echo $? > $ANA_BFR_RC ) &
+	BP=$!; i=0
+	while [ ! -s $ANA_BFR_RC ] && [ $i -lt $ANA_BFR_ZA ]; do sleep 1; i=$((i + 1)); done
+	if [ ! -s $ANA_BFR_RC ]; then
+		kill $BP 2>/dev/null; pkill -f "$ANA_BFR" 2>/dev/null
+		ANA_RED="bfr betigi ${ANA_BFR_ZA} sn icinde bitmedi"; return 1
+	fi
+	BR=$(cat $ANA_BFR_RC)
+	[ -n "$BOOTDIR" ] && cp $ANA_BFR_CIKTI $BOOTDIR/ana-don-bfr.txt 2>/dev/null
+	if [ "$BR" = 0 ] && grep -q '^misc = temel deger: OK' $ANA_BFR_CIKTI && ! grep -qE '^(DUR|UYARI)' $ANA_BFR_CIKTI; then
+		ANA_BFR_SONUC=TEMIZ; return 0
+	fi
+	if [ "$BR" = 11 ] && grep -q '^DUR: misc boot-erecovery degil' $ANA_BFR_CIKTI && ! grep -qE '^(misc dd|rrecord dd|ONCE|SONRA|UYARI)' $ANA_BFR_CIKTI; then
+		# misc zaten temiz, betik YAZMADI. rrecord da temiz mi (salt okuma; bolum adlarini betik 10 kodu ile zaten denetledi)? bayrakliysa durum bilinmiyor
+		if [ "$(dd if=$ANA_RREC bs=14 count=1 2>/dev/null)" = boot-erecovery ]; then
+			ANA_RED="BFR bilinmeyen durum: misc temiz ama rrecord bayrakli (yazma yapilmadi)"; return 1
+		fi
+		ANA_BFR_SONUC=BAYRAKYOK; return 0
+	fi
+	ANA_RED="bfr betigi basarisiz (cikis=$BR)"; return 1
+}
+ana_isleri_durdur() {
+	[ -n "$CHG_PID" ] && kill $CHG_PID 2>/dev/null
+	[ -n "$KROT_PID" ] && kill $KROT_PID 2>/dev/null
+	[ -n "$KMSG_PID" ] && kill $KMSG_PID 2>/dev/null
+	pkill -f '^cat /dev/kmsg' 2>/dev/null
+	sleep 1
+}
+data_ro() { grep -q " $DATA_MNT [^ ]* ro[, ]" $ANA_MOUNTS; }
+# /data'yi reboot oncesi temiz birak (kk-kurtarma reboot / G58-G59 ile ayni sira). 0 = guvenli (ANA_VA: ayrildi|ro|sysrq-ro|bagli-degil), 1 = AYRILAMADI (hala rw)
+ana_veri_ayir() {
+	grep -q " $DATA_MNT " $ANA_MOUNTS || { ANA_VA=bagli-degil; return 0; }
+	sync
+	if umount $DATA_MNT; then ANA_VA=ayrildi
+	elif mount -o remount,ro $DATA_MNT && data_ro; then ANA_VA=ro
+	else
+		sync; echo u > $ANA_SYSRQ
+		i=0; while [ $i -lt 3 ] && ! data_ro; do sleep 1; i=$((i + 1)); done
+		if data_ro; then ANA_VA=sysrq-ro; else ANA_VA=AYRILAMADI; return 1; fi
+	fi
+	return 0
+}
+ana_veri_geri() {
+	if grep -q " $DATA_MNT " $ANA_MOUNTS; then mount -o remount,rw $DATA_MNT 2>/dev/null
+	else mount -t ext4 -o noatime,errors=remount-ro /dev/$UD $DATA_MNT 2>/dev/null; fi
+}
+ana_zaman_kirp() {
+	c=$(wc -l < $ASY/ana-don.zaman 2>/dev/null); isnum "$c" || return 0
+	[ $c -gt 20 ] && tail -n 20 $ASY/ana-don.zaman > $ASY/ana-don.zaman.tmp && mv $ASY/ana-don.zaman.tmp $ASY/ana-don.zaman
+	return 0
+}
+ana_don_dene() {
+	ANA_RED=; ANA_K=; ANA_A=; ANA_NOWS=; ANA_SON=; ANA_SONDU=0; ANA_OKU=; ANA_SICAK_NOT=
+	ana_sicak_oku
+	[ $DATA_OK -eq 1 ] || { ANA_RED="/data bagli degil (sayac tutulamaz)"; return 1; }
+	S=$DATA_MNT/kk/state; ASY=$DATA_MNT/$ANA_ST_GOR
+	[ -e $S/rescue ] && { ANA_RED="$S/rescue var (zorla kurtarma)"; return 1; }
+	[ -d $ASY ] || { ANA_RED="sayac dizini yok ($ASY); donus denenmez"; return 1; }
+	ana_operator_var && return 2
+	ana_sinir || return 3
+	ana_sicaklik_uygun || return 2
+	# sayac once (dongu siniri): yaz, sync, geri oku; yazilamazsa gecme
+	A1=$((ANA_A + 1))
+	echo $A1 > $ASY/ana-don.say 2>/dev/null; sync
+	[ "$(cat $ASY/ana-don.say 2>/dev/null)" = "$A1" ] || { ANA_RED="sayac yazilamadi"; return 1; }
+	if [ -n "$ANA_NOWS" ]; then echo $ANA_NOWS >> $ASY/ana-don.zaman; else echo U >> $ASY/ana-don.zaman; fi   # G67: ham RTC; date okunamazsa U (bozuk = hep pencerede)
+	ana_zaman_kirp
+	sync
+	ANA_A=$A1; ANA_K=$((ANA_K + 1)); [ -z "$ANA_NOWS" ] || ANA_SON=$ANA_NOWS
+	[ $ANA_SONDU -eq 1 ] && ana_log "ardisik sayac sonmustu (son denemeden >= ${ANA_SONME} sn); 0'dan sayiliyor"
+	ana_log "deneme $A1/$ANA_ARDISIK_MAX: USB host yok ${ANA_USB_SURE} sn, oturum yok; BFR temizleniyor [$(ana_durum)]${ANA_SICAK_NOT:+ ($ANA_SICAK_NOT)}"
+	ana_bfr_temizle || return 1
+	case $ANA_BFR_SONUC in
+		BAYRAKYOK) ana_log "bfr: BAYRAKYOK (BFR zaten temiz; yazma yapilmadi) [$(ana_durum)]" ;;
+		*) ana_log "bfr: $ANA_BFR_SONUC (bayrak temizlendi, geri okuma tamam) [$(ana_durum)]" ;;
+	esac
+	ana_operator_var && { ANA_RED="$ANA_RED (BFR sirasinda); donulmedi, bfr=$ANA_BFR_SONUC"; return 1; }
+	ana_isleri_durdur
+	ana_konsol_birak
+	if ! ana_veri_ayir; then
+		ana_konsol_geri; charge_loop & CHG_PID=$!
+		ANA_RED="/data ayrilamadi (ANA_VA=$ANA_VA); reboot YAPILMADI, bfr=$ANA_BFR_SONUC"; return 1
+	fi
+	echo "<6>kk: ana-don: /data $ANA_VA; reboot -f (p43 = gunluk ana hat) [$(ana_durum)]" > /dev/kmsg 2>/dev/null
+	sync
+	ana_reboot
+	# buraya yalniz reboot -f basarisizsa gelinir
+	echo "<3>kk: ana-don: HATA: reboot -f donmeliydi" > /dev/kmsg 2>/dev/null
+	ana_veri_geri; ana_konsol_geri
+	ANA_RED="reboot -f basarisiz"; return 1
+}
+# dongu turu: $1 = NOW (uptime sn). Yalniz eRecovery yuvasi, oturum gorulmemis, bu acilista deneme yok. Kanca ilk turda (guvenlerden bagimsiz) tuketilir.
+ana_don_tur() {
+	[ $ERECMOD -eq 1 ] || return 0
+	ana_kanca_tuket
+	{ [ $OTO_GORULDU -eq 0 ] && [ $ANA_DENENDI -eq 0 ]; } || return 0
+	udc_host && ANA_UDC_SON=$1
+	[ $(($1 - ANA_UDC_SON)) -ge $ANA_USB_SURE ] || return 0
+	ana_don_dene; r=$?
+	case $r in
+		2) [ "$ANA_BEKLE_LOG" = "$ANA_RED" ] || { ana_log "bekleniyor: $ANA_RED [$(ana_durum)]${ANA_SICAK_NOT:+ ($ANA_SICAK_NOT)}"; ANA_BEKLE_LOG=$ANA_RED; } ;;
+		3) ANA_DENENDI=1
+			ana_log "donus yok, sayac siniri: $ANA_RED [$(ana_durum)]; BEKLEMEDEN 4.9 Debian'a (Wi-Fi) geciliyor"
+			OTO_NEDEN="GS-2 sayac siniri dolu ($ANA_RED); beklemeden"
+			oto_debian_dene || ana_log "4.9 Debian'a gecilemedi ($OTO_RED) [$(ana_durum)]; kurtarmada kaliniyor (45 dk yolu: 4.9 Debian)" ;;
+		1) ANA_DENENDI=1; ana_log "gecilmedi ($ANA_RED) [$(ana_durum)]; kurtarmada kaliniyor (45 dk yolu: 4.9 Debian)" ;;
+		0) ANA_DENENDI=1 ;;
+	esac
+	return 0
+}
+# ---- G67 SON
 
 # ---------------------------------------------------------------- şarj limiti (v4)
 clog() {
@@ -501,8 +735,8 @@ storage_setup                    # kkdata varsa /data + kalıcı loglar; yoksa R
 choose_os                        # v5: debian ya da kurtarma
 log "os secimi: $OS ($OS_WHY)"
 if [ $OS = rescue ]; then
-	charge_loop &                # şarj limiti, arka planda (v4); Debian'da systemd servisi
-	log "sarj limiti dongusu baslatildi (pid $!)"
+	charge_loop & CHG_PID=$!     # şarj limiti, arka planda (v4); Debian'da systemd servisi
+	log "sarj limiti dongusu baslatildi (pid $CHG_PID)"
 fi
 # v4.1 güvenlik anahtarı politikası (Görev 14):
 #   bakım modu  (/data/kk/state/keep yok ya da /data bağlı değil): v4 ile aynı
@@ -527,8 +761,8 @@ if [ $OS = debian ]; then
 	# buraya yalnız ön koşul hatasında gelinir
 	log "HATA: debian'a gecilemedi; kurtarma ortaminda devam (os-tries artmis kaldi)"
 	OS=rescue
-	charge_loop &
-	log "sarj limiti dongusu baslatildi (pid $!)"
+	charge_loop & CHG_PID=$!
+	log "sarj limiti dongusu baslatildi (pid $CHG_PID)"
 fi
 
 if [ $USB_OK -ne 1 ]; then
@@ -552,6 +786,7 @@ else
 fi
 LAST=0
 OTO_GORULDU=0; OTO_DENENDI=0
+ANA_DENENDI=0; ANA_UDC_SON=$START; ANA_BEKLE_LOG=; ANA_GERI_YAZILDI=; ANA_KANCA=0; ANA_KANCA_BAKILDI=0; OTO_NEDEN=   # G66: 'UDC configured degil' suresi dongu basindan sayilir; kanca tek seferlik
 ERECMOD=0; grep -qw 'enter_erecovery=1' /proc/cmdline && ERECMOD=1
 while :; do
 	NOW=$(cut -d. -f1 /proc/uptime)
@@ -566,6 +801,8 @@ while :; do
 			oto_debian_dene || log "oturum zamanlayicisi: gecilmedi ($OTO_RED); kurtarmada kaliniyor"
 		fi
 	fi
+	# G66 (GS-2): USB host yokken BFR temizle + ana hatta don (yalniz eRecovery yuvasi; korumalari ana_don_tur'da)
+	ana_don_tur $NOW
 	if [ $KEPT -eq 0 ]; then
 		if [ -e /run/kk-keep ]; then
 			KEPT=1

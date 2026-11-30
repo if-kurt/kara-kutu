@@ -76,6 +76,23 @@ rescue initramfs (`CONFIG_INITRAMFS_SOURCE`) with `rescue/init`.
   (the 24 h limit applies only when the clock is valid). The 4.9 Debian resets
   the consecutive counter after 30 minutes of healthy uptime
   (`debian/4.9/kk-erec-oto-sifirla.timer`).
+- **Unattended return to mainline:** if no USB host has configured the gadget
+  for 180 s and no telnet session was seen, the init clears the boot-failure
+  flag (only from a known state; checked by read-back) and reboots into the
+  mainline kernel in the normal slot. This is the path after a mainline panic or
+  watchdog reset when the board is on a plain power adapter.
+  - Counters live in the mainline root (`/var/lib/kk-kok/ana-don.say`,
+    `ana-don.zaman`). Limits: 3 consecutive returns, 6 per 24 h; the
+    consecutive count decays after 6 h without a return. When a limit is
+    reached, the init skips the return and switches to the 4.9 Debian at once.
+  - Battery above 38 C or SoC above 55 C postpones the return.
+  - Windows are computed in raw RTC seconds. The PMIC RTC counts continuously
+    from a 1970 base (it is not set to wall time in the recovery environment), so
+    a 1970 date is not treated as invalid. If the RTC goes backwards (battery
+    fully drained), every record counts as inside the window. The offset to
+    wall time, when known, is used only to print a readable date in the log.
+  - The mainline Debian resets the consecutive counter after 30 minutes of
+    healthy uptime (`debian/anahat/kk-ana-don-sifirla.timer`).
 
 ## Build
 
@@ -108,4 +125,10 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=out "BALONG_INC=-I$PWD/kernel
   - gate open with profile 2 (`GPT 68 partitions`);
   - the 45-minute timer switched to Debian (gate profile 3), which was reachable over Wi-Fi;
   - after a mainline panic, the fail-boot redirect landed in v5.2e, and the host
-    automation cleared the flag and returned to mainline.
+    automation cleared the flag and returned to mainline;
+  - unattended return: with a USB host and a telnet session the return did not
+    trigger; without them the init returned to mainline after 180 s (flag
+    already clear: no write; after a panic: flag cleared and read back, next
+    boot normal); with the consecutive limit reached it switched to the 4.9
+    Debian, reachable over Wi-Fi. The logged raw RTC values matched wall time to
+    the second.

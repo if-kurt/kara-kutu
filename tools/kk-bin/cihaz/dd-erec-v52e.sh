@@ -7,8 +7,8 @@
 # bölüm 25 165 824 B; imaj boyutu <= bölüm; ANDROID! magic; imaj sha = v5.2e (aşağı); yazmadan önce bölümün sha'sı = v5.1e
 # (d34af993…), önceki v5.2e45 (31149ae0…) ya da zaten bu sürüm (yeniden çalıştırma). Sonra geri okuma sha'sı karşılaştırılır.
 IMG=$1
-WANT=f59619921f944a9ddeab4284178c68080365d8c0be8db236de750cd0c9ae0960   # G65 v5.2e (45 dk + TIME_WAIT algisi; work/g65/v52e/kk-erecovery-kernel-v5.2e-g65.img)
-ESKI_V52E45=31149ae04255d11f1b296d54a6b529d76421dd7599a9012a1b668e39e08461e0   # G64 v5.2e45 (work/g64/v52e45/kk-erecovery-kernel-v5.2e45.img)
+WANT=571b39bfd3dd79a820bcfade781fb34503b265a512ce374d927d6f21ff0666eb   # G67 v5.2e-g67 (GS-2: ham RTC saniyesi; work/g67/gs2/kk-erecovery-kernel-v5.2e-g67.img)
+ESKI_V52E45=f59619921f944a9ddeab4284178c68080365d8c0be8db236de750cd0c9ae0960   # G65 v5.2e (p40'taki; work/g65/v52e/kk-erecovery-kernel-v5.2e-g65.img)
 ESKI_V51E=d34af993776ad265ebb45d36677bb2182742ecd5f388b65beefb10102faa5ecb
 BOY=25165824
 K=/sys/kernel/kk_emmc_kapi
