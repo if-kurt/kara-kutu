@@ -1,13 +1,14 @@
 #!/bin/sh
-# G63 tasarım, G64 bakımcı onayı 2026-11-24 (kk-bin/cihaz/; Debian'da, root, v5.2 çalışırken; busybox/dash uyumlu):
+# G63 tasarım, G64 bakımcı onayı 2026-11-24; G65: yeni sürüm sha (TIME_WAIT oturum algısı), önceki v5.2e45 de kabul (kk-bin/cihaz/; Debian'da, root, v5.2 çalışırken; busybox/dash uyumlu):
 # erecovery_kernel (p40) bölümüne v5.2e kurtarma çekirdeğini dd ile yazar. KURAL 18: yalnız p43'te doğrulanmış v5.2 çalışırken
 # (kapı durumu ACIK, profil 1) ve ayrı onayla çalıştırılır; bu betik p43'e DOKUNMAZ.
-#   dd-erec-v52e.sh /tmp/kk-erecovery-kernel-v5.2e45.img
+#   dd-erec-v52e.sh /tmp/kk-erecovery-kernel-v5.2e-g65.img
 # Denetimler (biri tutmazsa YAZMAZ): çalışan çekirdekte kapı ACIK + profil 1; PARTNAME=erecovery_kernel tam 1 eşleşme;
 # bölüm 25 165 824 B; imaj boyutu <= bölüm; ANDROID! magic; imaj sha = v5.2e (aşağı); yazmadan önce bölümün sha'sı = v5.1e
-# (d34af993…) ya da zaten v5.2e (yeniden çalıştırma). Sonra geri okuma sha'sı karşılaştırılır.
+# (d34af993…), önceki v5.2e45 (31149ae0…) ya da zaten bu sürüm (yeniden çalıştırma). Sonra geri okuma sha'sı karşılaştırılır.
 IMG=$1
-WANT=31149ae04255d11f1b296d54a6b529d76421dd7599a9012a1b668e39e08461e0   # G64 v5.2e (45 dk; work/g64/v52e45/kk-erecovery-kernel-v5.2e45.img)
+WANT=f59619921f944a9ddeab4284178c68080365d8c0be8db236de750cd0c9ae0960   # G65 v5.2e (45 dk + TIME_WAIT algisi; work/g65/v52e/kk-erecovery-kernel-v5.2e-g65.img)
+ESKI_V52E45=31149ae04255d11f1b296d54a6b529d76421dd7599a9012a1b668e39e08461e0   # G64 v5.2e45 (work/g64/v52e45/kk-erecovery-kernel-v5.2e45.img)
 ESKI_V51E=d34af993776ad265ebb45d36677bb2182742ecd5f388b65beefb10102faa5ecb
 BOY=25165824
 K=/sys/kernel/kk_emmc_kapi
@@ -26,8 +27,8 @@ IS=$(sha256sum "$IMG" | cut -c1-64); [ "$IS" = $WANT ] || { echo "DUR: imaj sha 
 ONCE=$(dd if=/dev/$P bs=4M 2>/dev/null | sha256sum | cut -c1-64)
 echo "hedef /dev/$P (erecovery_kernel); ONCE sha=$ONCE"
 case $ONCE in
-	$ESKI_V51E|$WANT) ;;
-	*) echo "DUR: bolum beklenen v5.1e/v5.2e degil (ONCE=$ONCE)"; exit 15;;
+	$ESKI_V51E|$ESKI_V52E45|$WANT) ;;
+	*) echo "DUR: bolum beklenen v5.1e/v5.2e45/v5.2e degil (ONCE=$ONCE)"; exit 15;;
 esac
 [ "$IB" -eq $BOY ] || { echo "DUR: imaj tam $BOY B degil ($IB)"; exit 16; }
 dd if="$IMG" of=/dev/$P bs=4M conv=fsync 2>&1; R=$?; echo "dd cikis=$R"; [ $R -eq 0 ] || { echo "DUR: dd hata"; exit 20; }

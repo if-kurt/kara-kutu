@@ -65,12 +65,17 @@ rescue initramfs (`CONFIG_INITRAMFS_SOURCE`) with `rescue/init`.
   battery charge limit.
 - **Session timer:** if no telnet session is seen within 45 minutes of boot, the
   init narrows the write gate to profile 3 and switches to the 4.9 Debian on
-  `userdata`. That Debian is reachable over Wi-Fi, so the board stays
+  `userdata`. A session counts as seen when port 23 has an ESTABLISHED or a
+  TIME_WAIT entry. The board closes a finished telnet session, so a one-second
+  host command still leaves 60 s of TIME_WAIT. Port probes (`nc -z`) leave none on
+  the board. That Debian is reachable over Wi-Fi, so the board stays
   reachable on a plain power adapter.
 - The host-side automation (`tools/kk-bin/kk-kurtarma-oto`) acts after
   20 minutes, so on USB the host acts first.
 - Limits: at most 3 consecutive automatic switches, and at most 4 per 24 h
-  (the 24 h limit applies only when the clock is valid).
+  (the 24 h limit applies only when the clock is valid). The 4.9 Debian resets
+  the consecutive counter after 30 minutes of healthy uptime
+  (`debian/4.9/kk-erec-oto-sifirla.timer`).
 
 ## Build
 

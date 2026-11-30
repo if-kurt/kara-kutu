@@ -21,7 +21,7 @@
 #         /run/kk-charge.log, /run/kk-console.log (kkdata bağlıysa kalıcı)
 
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
-KK_VER="kk-rescue v5.2e (G64: eMMC kapisi + 45 dk oturum zamanlayicisi -> 4.9 Debian)"
+KK_VER="kk-rescue v5.2e (G65: eMMC kapisi + 45 dk oturum zamanlayicisi, TIME_WAIT oturum algisi -> 4.9 Debian)"
 KEEP_TIMEOUT=600          # sn; /run/kk-keep bu süre içinde oluşmazsa fastboot
 FAIL_DELAY=20             # sn; USB kurulamazsa fastboot'a dönmeden önce
 UPTIME_EVERY=30           # sn; uptime/batarya log aralığı
@@ -253,8 +253,10 @@ switch_to_debian() {
 }
 
 # ---------------------------------------------------------------- G63: oturum zamanlayicisi (v5.2e)
-# telnet (23) uzerinde kurulu (ESTABLISHED) baglanti var mi: /proc/net/tcp yerel port 0017, durum 01
-telnet_oturum_var() { awk 'NR>1 && $2 ~ /:0017$/ && $4 == "01" { f=1 } END { exit f ? 0 : 1 }' /proc/net/tcp 2>/dev/null; }
+# telnet (23) oturum etkinligi var mi: /proc/net/tcp yerel port 0017, durum 01 (ESTABLISHED) ya da 06 (TIME_WAIT).
+# G65: dongu 5 sn'de bir yokluyor; ~1 sn'lik oturum (kk-kurtarma durum) bitmis olur ama cihazda (sunucu aktif kapatir) 60 sn TIME_WAIT birakir.
+# nc -z yoklamalari (kk-izle, kk-kurtarma-oto) istemci tarafi kapatir: cihazda TIME_WAIT kalmaz, sayilmaz.
+telnet_oturum_var() { awk 'NR>1 && $2 ~ /:0017$/ && ($4 == "01" || $4 == "06") { f=1 } END { exit f ? 0 : 1 }' /proc/net/tcp 2>/dev/null; }
 # Debian'a otomatik gecis denemesi. Basarili olursa geri donmez. Donerse sebep OTO_RED'dedir (kurtarmada kalinir).
 # Kural 18 uyumu: p43/p40'a YAZMA yok; yalniz p68'deki 4.9 Debian'a switch_root. Kapi profil 2 -> 3 daraltilir.
 oto_debian_dene() {
