@@ -471,6 +471,13 @@ wifi_yaz() {
 			"After=kk-wifi-yukle.service" "[Service]" "Type=simple" "StandardOutput=null" "ExecStart=-/usr/local/sbin/kk-pm-sdio" > $S/kk-pm-sdio.service
 		ln -s ../kk-pm-sdio.service $S/multi-user.target.wants/kk-pm-sdio.service || return 1
 	fi
+	# G73-1c: GPU acilista etkin (G2 dizisi: kk-gpu2-pd etkin=1 + Panfrost drivers_probe + autosuspend 1000 ms); oneshot, '-' (failed olmaz)
+	if [ -x /bin/kk-gpu-ac ]; then
+		cp /bin/kk-gpu-ac $Y/usr/local/sbin/kk-gpu-ac && chmod 755 $Y/usr/local/sbin/kk-gpu-ac || return 1
+		printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: GPU etkin (kk-gpu2-pd + Panfrost probe; G73)" "After=kk-wifi-yukle.service" \
+			"[Service]" "Type=oneshot" "TimeoutStartSec=60" "StandardOutput=null" "ExecStart=-/usr/local/sbin/kk-gpu-ac" > $S/kk-gpu-ac.service
+		ln -s ../kk-gpu-ac.service $S/multi-user.target.wants/kk-gpu-ac.service || return 1
+	fi
 	say "wifi: kk-wifi-yukle + kk-wpa + 19-kk-wifi.network + networkd(notice) + bekci=$WBEKCI yazildi"
 	return 0
 }

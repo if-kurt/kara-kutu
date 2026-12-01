@@ -13,6 +13,7 @@ file  /bin/kk-saglik  initramfs/kk-saglik   0755 0 0
 file  /bin/kk-wifi-yukle   initramfs/kk-wifi-yukle   0755 0 0
 file  /bin/kk-wifi-bekci2  initramfs/kk-wifi-bekci2  0755 0 0
 file  /bin/kk-pm-sdio  initramfs/kk-pm-sdio  0755 0 0
+file  /bin/kk-gpu-ac  initramfs/kk-gpu-ac  0755 0 0
 file  /bin/kk-zram   initramfs/kk-zram   0755 0 0
 file  /bin/kk-karsila initramfs/kk-karsila     0755 0 0
 file  /bin/kk-reboot2 initramfs/kk-reboot2      0755 0 0

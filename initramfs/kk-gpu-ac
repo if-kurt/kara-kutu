@@ -1,0 +1,20 @@
+#!/bin/sh
+# Kara Kutu G73-1c: GPU'yu acilista etkinlestir (G71/G72'de elle yapilan G2 dizisinin aynisi):
+#   kk-gpu2-pd etkin <- 1, sonra e82c0000.gpu icin drivers_probe (Panfrost probe -> ON#1), autosuspend_delay_ms <- 1000.
+# Sonrasi runtime PM: bosta autosuspend -> genpd power_off (GPU kapali). Debian'da kk-gpu-ac.service (oneshot) calistirir.
+# Yalniz sysfs yazar; yol yoksa (GPU'suz imaj) yalniz log basar, cikis 0.
+PD=/sys/devices/platform/kk-gpu2-pd
+G=/sys/bus/platform/devices/e82c0000.gpu
+say() { echo "<4>kk: $*" > /dev/kmsg 2>/dev/null; }
+[ -e $PD/etkin ] || { say "gpu-ac: kk-gpu2-pd yok (GPU'suz imaj)"; exit 0; }
+[ -e $G ] || { say "gpu-ac: e82c0000.gpu yok"; exit 0; }
+if [ -e $G/driver ]; then
+	say "gpu-ac: Panfrost zaten bagli"
+else
+	echo 1 > $PD/etkin
+	echo e82c0000.gpu > /sys/bus/platform/drivers_probe
+fi
+[ -e $G/driver ] || { say "gpu-ac: probe sonrasi surucu bagli degil; durum $(head -n 1 $PD/durum 2>/dev/null | cut -c1-60)"; exit 0; }
+[ -e $G/power/autosuspend_delay_ms ] && echo 1000 > $G/power/autosuspend_delay_ms
+say "gpu-ac: bagli; autosuspend_delay_ms=$(cat $G/power/autosuspend_delay_ms 2>/dev/null) control=$(cat $G/power/control 2>/dev/null) dri=$(ls /dev/dri 2>/dev/null | tr '\n' ' ')durum $(head -n 1 $PD/durum 2>/dev/null | cut -c1-60)"
+exit 0
