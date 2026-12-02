@@ -427,15 +427,15 @@ saglik_yaz() {
 	return 0
 }
 # G59-C (öneri): Wi-Fi zinciri birimleri. Yalnız kk_wifi.ac=1; yalnız üst katman (tmpfs; rootfs eMMC'ye yazılmaz). Tek kaynak: initramfs'teki
-# /bin/kk-wifi-yukle ve /bin/kk-wifi-bekci2 aynen kopyalanır. PSK/SSID/BSSID bu betikte YOK (ek.conf'u kk-wifi-yukle çalışma anında üretir).
+# /bin/kk-wifi-yukle ve /bin/kk-wifi-bekci3 aynen kopyalanır (G78: bekci2 yerine bekci3). PSK/SSID/BSSID bu betikte YOK (ek.conf'u kk-wifi-yukle çalışma anında üretir).
 # Debian'ın wpa_supplicant@wlan0 / wpa_supplicant maskeleri (ust_yaz) KALIR; wpa'yı kendi kk-wpa.service'imiz başlatır.
 wifi_yaz() {
 	[ "$KKWIFI" = 1 ] || return 0
-	[ -x /bin/kk-wifi-yukle ] && [ -x /bin/kk-wifi-bekci2 ] || { say "UYARI: kk_wifi.ac=1 ama /bin/kk-wifi-yukle ya da kk-wifi-bekci2 yok; Wi-Fi birimleri yazilmadi"; return 0; }
+	[ -x /bin/kk-wifi-yukle ] && [ -x /bin/kk-wifi-bekci3 ] || { say "UYARI: kk_wifi.ac=1 ama /bin/kk-wifi-yukle ya da kk-wifi-bekci3 yok; Wi-Fi birimleri yazilmadi"; return 0; }
 	S=$E/systemd/system
 	mkdir -p $S/multi-user.target.wants $S/timers.target.wants $S/systemd-networkd.service.d $E/systemd/network $Y/usr/local/sbin || return 1
 	cp /bin/kk-wifi-yukle $Y/usr/local/sbin/kk-wifi-yukle && chmod 755 $Y/usr/local/sbin/kk-wifi-yukle || return 1
-	cp /bin/kk-wifi-bekci2 $Y/usr/local/sbin/kk-wifi-bekci2 && chmod 755 $Y/usr/local/sbin/kk-wifi-bekci2 || return 1
+	cp /bin/kk-wifi-bekci3 $Y/usr/local/sbin/kk-wifi-bekci3 && chmod 755 $Y/usr/local/sbin/kk-wifi-bekci3 || return 1
 	# bekçi yedek reboot yolu (kk-reboot2 yalnız bootloader kabul eder): busybox reboot -f (sync + komutsuz RESTART -> normal 0x10)
 	[ -x $Y/usr/local/sbin/busybox-kk ] || { cp /bin/busybox $Y/usr/local/sbin/busybox-kk && chmod 755 $Y/usr/local/sbin/busybox-kk || return 1; }
 	printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: Wi-Fi tetik zinciri (F1 kapi, Y1 yukleyici, M3b HAZIR, wpa; G59-C)" \
@@ -453,16 +453,22 @@ wifi_yaz() {
 	printf '%s\n' "# Kara Kutu G59-C: networkd INFO'da SSID/BSSID basar -> journald -> kmsg sizintisi; notice'e kisilir (networkd baslamadan yazildi)" \
 		"[Service]" "Environment=SYSTEMD_LOG_LEVEL=notice" "LogLevelMax=notice" > $S/systemd-networkd.service.d/kk-gunluk.conf
 	if [ "$KKGUNLUK" = 1 ] && [ -x /bin/kk-saglik ]; then	# Wi-Fi birimi failed -> saglik 'degraded' -> bootloader eylemi OLMASIN
-		mkdir -p $S/kk-saglik.service.d && printf '%s\n' "# Kara Kutu G59-C: Wi-Fi birimleri saglik nedeni DEGIL (ayri koruma: kk-wifi-bekci2)" \
-			"[Service]" "Environment=KK_SAGLIK_YOKSAY=kk-alan.service,kk-idle-bekci.service,kk-wifi-yukle.service,kk-wpa.service,kk-wifi-bekci2.service,kk-zram.service" \
+		mkdir -p $S/kk-saglik.service.d && printf '%s\n' "# Kara Kutu G59-C: Wi-Fi birimleri saglik nedeni DEGIL (ayri koruma: kk-wifi-bekci3)" \
+			"[Service]" "Environment=KK_SAGLIK_YOKSAY=kk-alan.service,kk-idle-bekci.service,kk-wifi-yukle.service,kk-wpa.service,kk-wifi-bekci3.service,kk-zram.service" \
 			> $S/kk-saglik.service.d/zz-kk-wifi.conf || return 1
 	fi
-	if [ "$WBEKCI" = 1 ]; then
-		printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: Wi-Fi kopma bekcisi (20 dk kesintisiz -> reboot normal; G59-C)" "[Service]" "Type=oneshot" \
-			"TimeoutStartSec=180" "StandardOutput=null" "ExecStart=/usr/local/sbin/kk-wifi-bekci2" > $S/kk-wifi-bekci2.service
-		printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: Wi-Fi kopma bekcisi (5 dk sonra, 120 sn'de bir)" "[Timer]" "OnBootSec=5min" \
-			"OnUnitActiveSec=120s" "AccuracySec=10s" "[Install]" "WantedBy=timers.target" > $S/kk-wifi-bekci2.timer
-		ln -s ../kk-wifi-bekci2.timer $S/timers.target.wants/kk-wifi-bekci2.timer || return 1
+	# G78: kok rw (E7): ust_yaz stage'e yazar, kok_esitle yalniz ekler/degistirir (silmez) -> onceki acilislarin birimleri /etc'de kalir.
+	# G59-C bekci2 birimleri /dev/null'a MASKELENIR (bekci3 yerine gecti); kk_wifi_bekci=0 ise bekci3.timer maskelenir (sonraki
+	# kk_wifi_bekci=1 acilisinda dosya yeniden yazilir, kok_esitle bagin yerine dosyayi koyar).
+	rm -rf $S/kk-wifi-bekci2.service $S/kk-wifi-bekci2.timer $S/kk-wifi-bekci3.timer
+	ln -s /dev/null $S/kk-wifi-bekci2.service && ln -s /dev/null $S/kk-wifi-bekci2.timer || return 1
+	[ "$WBEKCI" = 1 ] || { ln -s /dev/null $S/kk-wifi-bekci3.timer || return 1; }
+	if [ "$WBEKCI" = 1 ]; then	# G78: Wi-Fi bekcisi (5 dk bozuk -> kk-wpa restart; 10 dk -> kayit + reboot normal; 3 ardisik / 24 sa 6)
+		printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: Wi-Fi bekcisi (5 dk -> kk-wpa, 10 dk -> reboot normal; G78)" "[Service]" "Type=oneshot" \
+			"TimeoutStartSec=120" "StandardOutput=null" "ExecStart=/usr/local/sbin/kk-wifi-bekci3" > $S/kk-wifi-bekci3.service
+		printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: Wi-Fi bekcisi (3 dk sonra, 60 sn'de bir)" "[Timer]" "OnBootSec=3min" \
+			"OnUnitActiveSec=60s" "AccuracySec=5s" "[Install]" "WantedBy=timers.target" > $S/kk-wifi-bekci3.timer
+		ln -sf ../kk-wifi-bekci3.timer $S/timers.target.wants/kk-wifi-bekci3.timer || return 1
 	fi
 	# G67-3: Hi1102 SDIO aygitlari sonradan dogar; kk-pm-sdio (Type=simple, <= 300 sn bekler) power/control=on yazar ve "kk: pm:" satiri basar
 	if [ -x /bin/kk-pm-sdio ]; then
@@ -699,9 +705,9 @@ kok_yaz() {
 		mkdir -p $S/$u.service.d && printf '%s\n' "[Service]" "Environment=KK_IDLE_Y=/var/lib/kk-kok/idle-yasak" > $S/$u.service.d/zz-kk-kok.conf || return 1
 	done
 	# G62-2 (A-c): periyodik birimlerin PID1 satirlari (Starting/Finished/Deactivated; info) kalici gunluge + kmsg'ye yazilmasin
-	#  (30 sn ip-yedek + 60 sn saglik + 120 sn wifi-bekci2 + 5 dk rm-tekrar ... ~700 satir/sa). systemd unit_log_level_test: LogLevelMax
+	#  (30 sn ip-yedek + 60 sn saglik + 60 sn wifi-bekci3 + 5 dk rm-tekrar ... ~700 satir/sa). systemd unit_log_level_test: LogLevelMax
 	#  birimin kendi sureci ile yonetici satirlarini suzer; birimlerin kmsg'ye yazdigi kk: satirlari (/dev/kmsg dogrudan) etkilenmez.
-	for u in kk-anahat-ip-yedek kk-saglik kk-wifi-bekci2 kk-rm-tekrar kk-idle-durum kk-idle-bekci kk-kok-saat; do
+	for u in kk-anahat-ip-yedek kk-saglik kk-wifi-bekci3 kk-rm-tekrar kk-idle-durum kk-idle-bekci kk-kok-saat; do
 		mkdir -p $S/$u.service.d && printf '%s\n' "[Service]" "LogLevelMax=warning" > $S/$u.service.d/zz-kk-log.conf || return 1
 	done
 	return 0

@@ -1,10 +1,11 @@
 #!/bin/sh
 # Kara Kutu G59-C: Wi-Fi tetik zinciri (ana hat Debian'da, kk-wifi-yukle.service). Yalniz kernel cmdline'da kk_wifi.ac=1 ise calisir
 # (init yalniz o zaman birimi yazar). Acilis basina TEK tetik (yeniden yukleme YOK). Her hata = exit 0 + durum dosyasi + kmsg.
-# PSK/SSID/BSSID HICBIR yere yazilmaz: 4.9 dosyasi yalniz sayim/izin icin okunur (grep -c, stat), icerigi basilmaz.
+# PSK/SSID/BSSID HICBIR yerde basilmaz: 4.9 dosyasi sayim/izin icin okunur (grep -c, stat); G76 1c BANT5>=1 iken ag blogu ek.conf'a kopyalanir.
 # Kullanim: kk-wifi-yukle            (tetik zinciri)
 #           kk-wifi-yukle ek-yaz <yol>   (yalniz ek.conf uretir; yerel sinama)
-# Yazma yeri: /run/kk-wifi (0700), /dev/kmsg. Sistem dosyasi yazilmaz; sysfs'e yalniz iki 'baslat' tetigi.
+# Yazma yeri: /run/kk-wifi (0700), /dev/kmsg. Sistem dosyasi yazilmaz; sysfs'e yalniz iki 'baslat' tetigi + (G75, BANT5>=1) kk_m3c_5g.
+# G76 1c: BANT5>=1 iken ek.conf'a 4.9 ag blogunun kopyasi (iki oncelik blogu) yazilir: dosya 0600, dizin 0700 (tmpfs); basilmaz.
 umask 077
 RUN=${KK_WIFI_RUN:-/run/kk-wifi}
 CONF=${KK_WIFI_4X:-/etc/wpa_supplicant/wpa_supplicant-wlan0.conf}
@@ -18,12 +19,48 @@ DURUM=$RUN/yukle-durum
 
 upi() { cut -d. -f1 "$UPF"; }
 kmsg() { echo "<$1>kk-wifi: $2" >> "$KMSG" 2>/dev/null; return 0; }
-# ek.conf: PSK'siz, SSID'siz, ag blogu YOK (ag/PSK 4.9 dosyasinda, -c ile okunur)
+# G75 W3: bant secimi. /var/lib/kk-kok/wifi-bant5 (kalici, elle yazilir/silinir) icinde tek satir 'BANT5=1' (+ 5 GHz DFS disi:
+# 5180-5240, 5745-5805) ya da 'BANT5=2' (+ DFS 5260-5320, 5500-5700). Dosya yok / gecersiz -> 0 = yalniz 2,4 GHz (G74'e kadarki davranis,
+# ek.conf bayt bayt ayni). source EDILMEZ. Ayni deger cekirdek 5 GHz kapisina (kk_m3c_5g) yazilir; yazilamazsa 0'a dusulur (ikisi ayrismaz).
+BANTF=${KK_WIFI_BANT5:-/var/lib/kk-kok/wifi-bant5}
+P5=${KK_WIFI_P5:-/sys/module/hi1102_plat/parameters/kk_m3c_5g}	# core_param_cb modul onekini alir (hi1102_plat.)
+B5=$(grep -x 'BANT5=[0-2]' "$BANTF" 2>/dev/null | tail -n 1 | cut -d= -f2); [ -n "$B5" ] || B5=0
+F24="2412 2417 2422 2427 2432 2437 2442 2447 2452 2457 2462 2467 2472"
+f5() {	# BANT5'e gore 5 GHz listesi (1: DFS disi, 2: + DFS)
+	f="5180 5200 5220 5240 5745 5765 5785 5805"
+	[ "$B5" -ge 2 ] && f="$f 5260 5280 5300 5320 5500 5520 5540 5560 5580 5600 5620 5640 5660 5680 5700"
+	echo "$f"
+}
+frekans() {
+	if [ "$B5" -ge 1 ]; then echo "$F24 $(f5)"; else echo "$F24"; fi
+}
+# G76 1c: 4.9 dosyasindaki TEK ag blogunun ic satirlari (priority=/freq_list=/yorum haric). Icerik HICBIR yere basilmaz; yalniz
+# ek.conf'a (0600, /run/kk-wifi 0700, tmpfs) gider. 'network={' kendi satirinda, '}' kendi satirinda beklenir.
+blok() {
+	awk 'a && /^[[:space:]]*}[[:space:]]*$/ {k=1; exit} a && !/^[[:space:]]*(#|priority=|freq_list=)/ && NF {print} /^[[:space:]]*network=\{[[:space:]]*$/ {a=1} END {if (!k) exit 1}' "$CONF"
+}
+# ek.conf (-I): BANT5=0 -> PSK'siz, SSID'siz, ag blogu YOK (ag/PSK 4.9 dosyasinda, -c ile okunur; G74'e kadarki dosya bayt bayt ayni).
+# G76 1c, BANT5>=1 -> ayni ag iki blok daha: 5 GHz kanallari priority=P0+2, 2,4 GHz kanallari priority=P0+1 (P0 = asil blogun onceligi,
+# yoksa 0; wpa once en yuksek oncelik grubunda BSS arar: 5 GHz gorunurse ona, gorunmezse 2,4'e). Asil blok (P0) yedek kalir. Not: -I dosyasinin
+# ag kimlikleri 0'dan baslar (wpa 2.10; asil blokla id 0 cakisir): baglanti secimi etkilenmez, wpa_cli'de kimlikle islem yapilmaz.
+# 2,4 blogunda bgscan simple 300 sn (esik 0: surucuden CQM sinyal izleme istenmez): 2,4'teyken 5 dk'da bir tarama; 5 GHz (acilis
+# taramasinda DFS kanali kacirildiysa ya da dusup geri geldiyse) gorulunce wpa yuksek oncelikli bloga gecer (ayril + baglan; G76 M2).
+# 5 GHz blogunda bgscan yok (5 GHz'teyken ek tarama yok).
 ek_yaz() {
 	( umask 077
 	printf '%s\n' "ctrl_interface=$RUN" "update_config=0" "p2p_disabled=1" "country=TR" "passive_scan=1" "ap_scan=1" "pmf=0" \
-		"freq_list=2412 2417 2422 2427 2432 2437 2442 2447 2452 2457 2462 2467 2472" > "$1" ) || return 1
-	chmod 600 "$1"
+		"freq_list=$(frekans)" > "$1" || exit 1
+	if [ "$B5" -ge 1 ]; then
+		b=$(blok) && [ -n "$b" ] && printf '%s\n' "$b" | grep -q '^[[:space:]]*ssid=' || exit 2
+		# asil blogun onceligi (yoksa 0; deger gizli degil) -> bizimkiler P0+2 (5 GHz) ve P0+1 (2,4 GHz), asil blok hep en altta
+		p0=$(awk 'a && /^[[:space:]]*}[[:space:]]*$/ {exit} a && /^[[:space:]]*priority=[0-9]+[[:space:]]*$/ {sub(/^[[:space:]]*priority=/, ""); v=$1} /^[[:space:]]*network=\{[[:space:]]*$/ {a=1} END {print v + 0}' "$CONF")
+		case $p0 in ''|*[!0-9]*) exit 2;; esac; [ ${#p0} -le 6 ] || exit 2
+		{ printf 'network={\n%s\n\tpriority=%d\n\tfreq_list=%s\n}\n' "$b" $((p0 + 2)) "$(f5)"
+		  printf 'network={\n%s\n\tpriority=%d\n\tfreq_list=%s\n\tbgscan="simple:300:0:300"\n}\n' "$b" $((p0 + 1)) "$F24"; } >> "$1" || exit 1
+	fi ); r=$?
+	chmod 600 "$1" 2>/dev/null
+	if [ $r = 2 ]; then kmsg 4 "yukle: 4.9 ag blogu okunamadi -> 5 GHz oncelik bloklari YOK (freq_list iki bant)"; return 0; fi
+	return $r
 }
 if [ "${1:-}" = ek-yaz ]; then ek_yaz "${2:?yol}"; exit $?; fi
 
@@ -94,6 +131,10 @@ echo "M3b HAZIR up=$(upi)" > "$DURUM"; kmsg 5 "yukle: M3b HAZIR up=$(upi)"
 n=0; while [ $n -lt 30 ]; do [ -e /sys/class/net/wlan0 ] && break; sleep 1; n=$((n + 1)); done
 [ -e /sys/class/net/wlan0 ] || yok "wlan0-yok"
 timeout -k 2 10 ip link set wlan0 up || yok "wlan0-up"
+if [ "$B5" -ge 1 ]; then	# G75 W3: cekirdek kapisi once; basarisizsa yalniz 2,4 GHz (wpa ile cekirdek ayrismaz)
+	if { echo "$B5" > "$P5"; } 2>/dev/null && [ "$(cat "$P5" 2>/dev/null)" = "$B5" ]; then kmsg 5 "yukle: 5 GHz acik (BANT5=$B5, kk_m3c_5g=$B5)"
+	else kmsg 4 "yukle: kk_m3c_5g yazilamadi -> yalniz 2,4 GHz"; B5=0; fi
+fi
 ek_yaz "$EK" || yok "ek-conf"
 timeout -k 2 20 systemctl start kk-wpa.service || yok "wpa-baslamadi"
 timeout -k 2 20 networkctl reload >/dev/null 2>&1

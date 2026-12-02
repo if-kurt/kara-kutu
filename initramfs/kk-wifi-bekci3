@@ -1,0 +1,175 @@
+#!/bin/sh
+# Kara Kutu G78: Wi-Fi bekcisi (ana hat Debian, kk-wifi-bekci3.timer: acilistan 3 dk sonra, 60 sn'de bir; Debian'da dash).
+# G59-C kk-wifi-bekci2'nin yerine (bakımcı 2026-12-02: Wi-Fi yeniden baslatmaya kadar kapali kalmasin; tasarım G78 madde 2).
+# Saglik = m3b HAZIR (DUR degil) + wpa COMPLETED + cfg80211 bagli (iw link Connected) + wlan0 varsayilan agecidine ping.
+# AP YOKLUGU ariza degil: saglik bozuk, m3b HAZIR, tarama sonucunda BSS var ama bizim aglarimizdan (wpa list_networks SSID'leri)
+#   hicbiri yok -> AP-YOK (saglik sayaci sifirlanir, eylem yok). Tarama sonucu hic yoksa saglik bozuk sayilir.
+#   SSID/BSSID HIC BIR satira yazilmaz (karsilastirma bellekte).
+# Eylemler (kesintisiz bozuk sure; ornekler arasi > BOSLUK sn ise sayim yeniden baslar):
+#   >= WPA_SN (300): kk-wpa bir kez yeniden baslatilir (bu bozukluk boyunca bir kez; m3b DUR varsa ATLANIR).
+#   >= REBOOT_SN (600): neden kalici kaydedilir (/var/lib/kk-kok/wifi-bekci.son; sayaclar .say/.zaman), sync + geri okuma,
+#     sonra olagan reboot (systemctl reboot normal: DT mode-normal 0x10 -> ana hat kalir; ASLA bootloader degil, flas yok).
+# Sinirlar (GS-2 ile ayni): ardisik reboot >= 3 ya da son 24 sa (86400 sn, ham RTC date +%s) icinde >= 6 -> reboot YOK,
+#   kayit + kmsg (SINIR). Saat geri gitmisse (kayit > simdi) kayit pencerede sayilir (tutucu). 30 dk (SAGLIKLI_SN) kesintisiz
+#   saglikli -> ardisik sayac 0 (.zaman 24 sa penceresi icin kalir).
+# Kapatma: /var/lib/kk-kok/wifi-bekci.kapali (kalici, bakim) ya da /run/kk-wifi/bekci.kapali (bu acilis; Wi-Fi sinama betikleri).
+# Sinama kancasi: /run/kk-wifi/bekci-kanca.conf (tek acilislik; tmpfs, reboot'ta silinir; source EDILMEZ, yalniz tam satirlar):
+#   SAHTE=kotu|apyok, WPA_SN=60-300, REBOOT_SN=120-600, SAGLIKLI_SN=60-1800, KURU=1 (eylemler yazdirilir, yapilmaz).
+# Cift eylem yok: /run/kk-saglik/eylem-yapildi varsa (kk-saglik ya da bu bekci) hicbir sey yapilmaz; reboot'tan once konur.
+# YAZMA YALNIZ: /run/kk-wifi/b3-*, /var/lib/kk-kok/wifi-bekci.{say,zaman,son} (yalniz eylem/sifirlama aninda), /run/kk-saglik/
+#   eylem-yapildi, /dev/kmsg, journald (logger). Sysfs/donanim YAZMASI YOK; tek servis eylemi systemctl restart kk-wpa.
+# KK_WB_* ortam degiskenleri yalniz yerel sinama icindir (cihaz birimi vermez).
+umask 022
+RUN=${KK_WB_RUN:-/run/kk-wifi}
+KOK=${KK_WB_KOK:-/var/lib/kk-kok}
+SAG=${KK_WB_SAG:-/run/kk-saglik}
+KMSG=${KK_WB_KMSG:-/dev/kmsg}
+UPF=${KK_WB_UPTIME:-/proc/uptime}
+M3B=${KK_WB_M3B:-/sys/kernel/kk_m3b}
+SB=${KK_WB_SBIN:-/usr/local/sbin}
+WPA_SN=300; REBOOT_SN=600; SAGLIKLI_SN=1800; BOSLUK=300; KALP=1800
+ARDISIK_AZAMI=3; GUN_AZAMI=6; BIR_GUN=86400; KURU=0; SAHTE=
+
+rd() { head -c 4096 "$1" 2>/dev/null; }
+sayi() { case ${1:-x} in *[!0-9]*) return 1;; esac; [ ${#1} -le 12 ]; }
+kmsg() { echo "<$1>kk: wifi-bekci: $2" >> "$KMSG" 2>/dev/null; return 0; }
+jr() { logger -t kk-wifi-bekci3 -p "daemon.$1" -- "$2" 2>/dev/null; return 0; }
+ilan() { kmsg 4 "$1"; jr notice "$1"; }
+maske() { sed -E 's/([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/XX:XX:XX:XX:XX:XX/g'; }
+W() { timeout -k 2 8 wpa_cli -p "$RUN" -i wlan0 "$@" 2>/dev/null; }
+
+mkdir -p "$RUN" 2>/dev/null || exit 0
+up=$(cut -d. -f1 "$UPF" 2>/dev/null); sayi "$up" || exit 0
+
+KC=$RUN/bekci-kanca.conf
+if [ -f "$KC" ]; then
+	k_al() { v=$(grep -x "$1=[0-9]*" "$KC" | tail -n 1 | cut -d= -f2); sayi "$v" && [ "$v" -ge "$2" ] && [ "$v" -le "$3" ] && echo "$v"; }
+	v=$(k_al WPA_SN 60 300) && WPA_SN=$v
+	v=$(k_al REBOOT_SN 120 600) && REBOOT_SN=$v
+	v=$(k_al SAGLIKLI_SN 60 1800) && SAGLIKLI_SN=$v
+	v=$(k_al KURU 0 1) && KURU=$v
+	grep -qx 'SAHTE=kotu' "$KC" && SAHTE=kotu
+	grep -qx 'SAHTE=apyok' "$KC" && SAHTE=apyok
+	KANCA=" kanca=${SAHTE:-yok}/${WPA_SN}/${REBOOT_SN}/${SAGLIKLI_SN}/k$KURU"
+fi
+
+# karar satiri yalniz anahtar degisince ya da KALP sn'de bir (kmsg + journal)
+karar() {
+	son=$(rd "$RUN/b3-karar"); kalp=$(rd "$RUN/b3-kalp"); sayi "$kalp" || kalp=0
+	if [ "$son" != "$1" ] || [ $((up - kalp)) -ge $KALP ]; then
+		ilan "karar=$1 $2 up=$up${KANCA:-}"
+		echo "$1" > "$RUN/b3-karar"; echo "$up" > "$RUN/b3-kalp"
+	fi
+}
+
+if [ -f "$KOK/wifi-bekci.kapali" ] || [ -f "$RUN/bekci.kapali" ]; then karar KAPALI "(kapatma dosyasi var)"; exit 0; fi
+[ -f "$SAG/eylem-yapildi" ] && exit 0
+
+# ---------------- olcum ----------------
+NED=; DUR=0; HAZIR=0
+if [ -r "$M3B/durum" ]; then
+	md=" $(rd "$M3B/durum") "
+	case $md in *" asama=HAZIR "*) HAZIR=1;; esac
+	case $md in *" dur=0 "*) ;; *" dur="*) DUR=1; HAZIR=0;; esac
+	[ $HAZIR = 1 ] || NED="m3b:$([ $DUR = 1 ] && echo DUR || echo hazir-degil)"
+else NED="m3b:yok"; fi
+wst=$(W status | sed -n 's/^wpa_state=//p' | head -n 1)
+[ "$wst" = COMPLETED ] || NED="${NED:+$NED,}wpa:${wst:-yok}"
+timeout -k 2 5 iw dev wlan0 link 2>/dev/null | grep -q '^Connected' || NED="${NED:+$NED,}cfg:bagli-degil"
+gw=$(timeout -k 2 5 ip -4 route show default dev wlan0 2>/dev/null | sed -n 's/^default via \([0-9.]*\) .*/\1/p' | head -n 1)
+if [ -z "$gw" ]; then NED="${NED:+$NED,}rota-yok"
+else timeout -k 2 12 ping -n -q -c 3 -W 2 -I wlan0 "$gw" >/dev/null 2>&1 || NED="${NED:+$NED,}ping"; fi
+[ "$SAHTE" = kotu ] && NED="sahte(${NED:-saglikli})"
+
+# AP-YOK: saglik bozuk, m3b HAZIR (DUR yok), taramada BSS var ama bizimkilerden hicbiri yok (SSID'ler yalniz bellekte)
+APYOK=0
+if [ -n "$NED" ] && [ $HAZIR = 1 ] && [ "$SAHTE" != kotu ]; then
+	sr=$(W scan_results | awk -F'\t' 'NR > 1 && NF >= 5')
+	if [ -z "$sr" ]; then NED="$NED,tarama-bos"
+	else
+		bizim=$(W list_networks | awk -F'\t' 'NR > 1 && $2 != "" {print $2}')
+		bulundu=$(printf '%s\n' "$sr" | BIZIM="$bizim" awk -F'\t' 'BEGIN { n = split(ENVIRON["BIZIM"], a, "\n"); for (i = 1; i <= n; i++) s[a[i]] = 1 }
+			($5 in s) { print "1"; exit }')
+		[ "$bulundu" = 1 ] || APYOK=1
+	fi
+fi
+[ "$SAHTE" = apyok ] && APYOK=1
+
+son_ornek=$(rd "$RUN/b3-son-ornek"); sayi "$son_ornek" || son_ornek=$up
+echo "$up" > "$RUN/b3-son-ornek"
+SAY=$(rd "$KOK/wifi-bekci.say" | tr -dc 0-9); sayi "$SAY" || SAY=0
+
+sifirla_say() {	# kalici ardisik sayac -> 0 (yalniz 0 degilse; sync + geri okuma)
+	[ "$SAY" = 0 ] && return 0
+	[ "$KURU" = 1 ] && { kmsg 5 "KURU: wifi-bekci.say $SAY -> 0 atlandi"; return 0; }
+	echo 0 > "$KOK/wifi-bekci.say" && sync
+	[ "$(rd "$KOK/wifi-bekci.say" | tr -dc 0-9)" = 0 ] && ilan "saglikli ${1}s >= ${SAGLIKLI_SN}s: ardisik sayac $SAY -> 0 (sync, geri okuma 0)" ||
+		ilan "HATA: wifi-bekci.say sifirlanamadi"
+}
+
+if [ -z "$NED" ] || [ $APYOK = 1 ]; then
+	rm -f "$RUN/b3-kotu-bas" "$RUN/b3-wpa-yapildi"
+	if [ $APYOK = 1 ]; then rm -f "$RUN/b3-iyi-bas"; karar AP-YOK "(m3b HAZIR; taramada BSS var, bizim ag yok; eylem yok; ${NED:-})"; exit 0; fi
+	iyi=$(rd "$RUN/b3-iyi-bas")
+	if ! sayi "$iyi" || [ $((up - son_ornek)) -gt $BOSLUK ] || [ "$iyi" -gt "$up" ]; then iyi=$up; echo "$up" > "$RUN/b3-iyi-bas"; fi
+	[ $((up - iyi)) -ge "$SAGLIKLI_SN" ] && sifirla_say $((up - iyi))
+	karar SAGLIKLI "(m3b HAZIR, wpa COMPLETED, cfg80211 bagli, agecidi ping; ardisik=$SAY)"
+	exit 0
+fi
+
+# ---------------- bozuk ----------------
+rm -f "$RUN/b3-iyi-bas"
+kb=$(rd "$RUN/b3-kotu-bas")
+if ! sayi "$kb" || [ $((up - son_ornek)) -gt $BOSLUK ] || [ "$kb" -gt "$up" ]; then kb=$up; echo "$up" > "$RUN/b3-kotu-bas"; rm -f "$RUN/b3-wpa-yapildi"; fi
+sure=$((up - kb))
+
+if [ "$sure" -lt "$WPA_SN" ]; then karar BOZUK "(neden=$NED sure=${sure}s)"; exit 0; fi
+
+if [ ! -f "$RUN/b3-wpa-yapildi" ]; then
+	: > "$RUN/b3-wpa-yapildi"
+	if [ $DUR = 1 ]; then ilan "kk-wpa yeniden baslatma ATLANDI: m3b DUR (neden=$NED sure=${sure}s)"
+	elif [ "$KURU" = 1 ]; then ilan "KURU: kk-wpa yeniden baslatma atlandi (neden=$NED sure=${sure}s)"
+	else timeout 60 systemctl restart kk-wpa.service; ilan "EYLEM 1: kk-wpa yeniden baslatildi rc=$? (neden=$NED sure=${sure}s)"; fi
+fi
+if [ "$sure" -lt "$REBOOT_SN" ]; then karar BOZUK-WPA "(neden=$NED sure=${sure}s; kk-wpa adimi yapildi)"; exit 0; fi
+
+# REBOOT_SN doldu: sinirlar (ham RTC; saat geri -> kayit pencerede)
+NOW=$(date +%s 2>/dev/null); sayi "$NOW" || NOW=0
+n24=0; geri=0
+for e in $(rd "$KOK/wifi-bekci.zaman" | tr -c '0-9\n' '\n'); do
+	sayi "$e" || continue
+	if [ "$e" -gt "$NOW" ]; then n24=$((n24 + 1)); geri=1
+	elif [ $((NOW - e)) -lt $BIR_GUN ]; then n24=$((n24 + 1)); fi
+done
+DURS=$(dmesg 2>/dev/null | grep -E 'kk: m3b: (DUR|HCC tx RED)' | tail -n 2 | maske | tr '\n' '|' | cut -c1-400)
+M3=$(rd "$M3B/durum" | tr ' ' '\n' | grep -E '^(asama|dur|neden|tx_red|isr_hata)=' | maske | tr '\n' ' ')
+M3C=$(rd "$M3B/m3c_durum" | tr ' ' '\n' | grep -E '^(baglan_istek|ayril_istek|connect_bagliyken|connect_yutuldu|bayat_veri|m3c_liste_disi)=' | tr '\n' ' ')
+FRQ=$(W status | sed -n 's/^freq=//p' | head -n 1)
+KAYIT="zaman=$NOW up=$up boot=$(cut -c1-8 /proc/sys/kernel/random/boot_id 2>/dev/null) neden=$NED sure=${sure}s wpa=${wst:-yok} freq=${FRQ:--} ardisik=$SAY pencere24=$n24 geri=$geri m3b: $M3 m3c: $M3C dur_satir: ${DURS:--}"
+
+if [ "$SAY" -ge "$ARDISIK_AZAMI" ] || [ "$n24" -ge "$GUN_AZAMI" ]; then
+	if [ "$(rd "$RUN/b3-karar")" != SINIR ]; then
+		[ "$KURU" = 1 ] || { printf '%s\n' "SINIR (reboot yok) $KAYIT" > "$KOK/wifi-bekci.son"; sync; }
+		ilan "SINIR: reboot YOK (ardisik=$SAY/$ARDISIK_AZAMI pencere24=$n24/$GUN_AZAMI geri=$geri; neden=$NED sure=${sure}s); kayit wifi-bekci.son"
+	fi
+	karar SINIR "(ardisik=$SAY pencere24=$n24 neden=$NED sure=${sure}s)"
+	exit 0
+fi
+
+# EYLEM 2: kayit (sync + geri okuma) -> ortak isaret -> reboot normal
+YSAY=$((SAY + 1))
+if [ "$KURU" = 1 ]; then ilan "KURU: reboot atlandi (kayit: $KAYIT)"; echo KURU-REBOOT > "$RUN/b3-karar"; exit 0; fi
+printf '%s\n' "REBOOT $KAYIT" > "$KOK/wifi-bekci.son"
+echo "$YSAY" > "$KOK/wifi-bekci.say"
+{ rd "$KOK/wifi-bekci.zaman" | tr -c '0-9\n' '\n' | grep -E '^[0-9]+$' | tail -n 9; echo "$NOW"; } > "$KOK/wifi-bekci.zaman.yeni" &&
+	mv "$KOK/wifi-bekci.zaman.yeni" "$KOK/wifi-bekci.zaman"
+sync
+gs=$(rd "$KOK/wifi-bekci.say" | tr -dc 0-9); gz=$(tail -n 1 "$KOK/wifi-bekci.zaman" 2>/dev/null)
+mkdir -p "$SAG" 2>/dev/null; : > "$SAG/eylem-yapildi"
+echo EYLEM > "$RUN/b3-karar"
+ilan "EYLEM 2: reboot normal (neden=$NED sure=${sure}s ardisik=$YSAY pencere24=$((n24 + 1)); kayit geri okuma say=$gs zaman=$gz)"
+timeout 30 systemctl reboot normal && exit 0
+ilan "systemctl reboot normal basarisiz (rc=$?); busybox-kk reboot -f (normal)"
+[ -x "$SB/busybox-kk" ] && exec "$SB/busybox-kk" reboot -f
+kmsg 3 "yedek reboot yolu yok (busybox-kk eksik); SP805 devrede"
+exit 0

@@ -11,7 +11,7 @@ file  /bin/kk-yazma-bekci initramfs/kk-yazma-bekci 0755 0 0
 file  /bin/e2fsck    derleme/e2fsck-statik  0755 0 0
 file  /bin/kk-saglik  initramfs/kk-saglik   0755 0 0
 file  /bin/kk-wifi-yukle   initramfs/kk-wifi-yukle   0755 0 0
-file  /bin/kk-wifi-bekci2  initramfs/kk-wifi-bekci2  0755 0 0
+file  /bin/kk-wifi-bekci3  initramfs/kk-wifi-bekci3  0755 0 0
 file  /bin/kk-pm-sdio  initramfs/kk-pm-sdio  0755 0 0
 file  /bin/kk-gpu-ac  initramfs/kk-gpu-ac  0755 0 0
 file  /bin/kk-zram   initramfs/kk-zram   0755 0 0
