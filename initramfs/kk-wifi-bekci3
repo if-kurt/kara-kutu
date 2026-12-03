@@ -103,8 +103,12 @@ sifirla_say() {	# kalici ardisik sayac -> 0 (yalniz 0 degilse; sync + geri okuma
 	[ "$SAY" = 0 ] && return 0
 	[ "$KURU" = 1 ] && { kmsg 5 "KURU: wifi-bekci.say $SAY -> 0 atlandi"; return 0; }
 	echo 0 > "$KOK/wifi-bekci.say" && sync
-	[ "$(rd "$KOK/wifi-bekci.say" | tr -dc 0-9)" = 0 ] && ilan "saglikli ${1}s >= ${SAGLIKLI_SN}s: ardisik sayac $SAY -> 0 (sync, geri okuma 0)" ||
+	if [ "$(rd "$KOK/wifi-bekci.say" | tr -dc 0-9)" = 0 ]; then
+		ilan "saglikli ${1}s >= ${SAGLIKLI_SN}s: ardisik sayac $SAY -> 0 (sync, geri okuma 0)"
+		SAY=0	# G79: karar satiri yeni degeri bassin (G78 kozmetik kusuru)
+	else
 		ilan "HATA: wifi-bekci.say sifirlanamadi"
+	fi
 }
 
 if [ -z "$NED" ] || [ $APYOK = 1 ]; then

@@ -67,6 +67,8 @@ Ana hat çekirdeği PMIC, şarj IC'si, Type-C ve düşük güç yönetim işlemc
 | PMIC 0x3E bit 0 | Wi-Fi 32 kHz saati | açılış başına 1; geri okuma tutmazsa 1 geri alma |
 | LM36274 0x04/0x05 ← 0 | arka ışık kapatma | açılış başına en çok 2 |
 
+Wi-Fi SDIO hız kipi (`mmc_core.kk_sdio_kip`, `/var/lib/kk-kok/wifi-sdio` tek atış ya da `wifi-sdio-kalici`) PMIC/LPM3'e yazmaz: yalnızca CRG'de SDIO saat böleni (`CLKDIV6[3:0]` 7/1/0; saat kapatılıp değiştirilir, her adım geri okunur) ve kart tarafında standart SDIO komutları (CCCR 0x13 hız seçimi, CMD11, CMD19). Kip 0'da (dosya yok) bu yazmaların ve komutların hiçbiri izinli değildir. Tek atış dosyası okunur okunmaz silinir; kalıcı kip başarısız olursa `wifi-sdio-dustu` yazılır ve sonraki açılış kip 0 olur. CMD11'den sonra kart 1,8 V kipinde kalır; geri dönüş yeniden başlatmadır.
+
 Yeni bir yazma ayrı onay, tek işlev, geri okuma ve yazma kanıtı ister. Şarj IC'sinin donanım bekçisi (`0xE9`) besleme kesilince en geç 40 sn'de CHG_EN=0 yapar.
 
 ## 9. Sıcaklık sigortası (ana hat)

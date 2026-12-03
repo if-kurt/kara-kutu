@@ -6,6 +6,11 @@
 #           kk-wifi-yukle ek-yaz <yol>   (yalniz ek.conf uretir; yerel sinama)
 # Yazma yeri: /run/kk-wifi (0700), /dev/kmsg. Sistem dosyasi yazilmaz; sysfs'e yalniz iki 'baslat' tetigi + (G75, BANT5>=1) kk_m3c_5g.
 # G76 1c: BANT5>=1 iken ek.conf'a 4.9 ag blogunun kopyasi (iki oncelik blogu) yazilir: dosya 0600, dizin 0700 (tmpfs); basilmaz.
+# G79 Wi-Fi-2: SDIO kipi. /var/lib/kk-kok/wifi-sdio (TEK ATIS: okunur okunmaz silinir) ya da /var/lib/kk-kok/wifi-sdio-kalici
+# (kalici; yalniz gunluk imaj kararindan sonra elle yazilir). Satir 'KIP=0|1|2' (0 = bugunku 22,5 MHz, 1 = HS 40,55 MHz, 2 = UHS:
+# SDR104 180 MHz) ve KIP=2 iken istege bagli 'UHS=50' (SDR50 90 MHz; yoksa 104); source EDILMEZ.
+# Hicbiri yoksa mmc_core.kk_sdio_kip'e DOKUNULMAZ (bugunku davranis). Kalici kip ile yukleme basarisiz olursa
+# /var/lib/kk-kok/wifi-sdio-dustu yazilir; o dosya varken kalici kip yok sayilir (sonraki acilis KIP=0). Silme yalniz elle.
 umask 077
 RUN=${KK_WIFI_RUN:-/run/kk-wifi}
 CONF=${KK_WIFI_4X:-/etc/wpa_supplicant/wpa_supplicant-wlan0.conf}
@@ -74,8 +79,47 @@ if [ -f "$TC" ]; then
 	grep -qx 'KART_SAHTE=1' "$TC" && KSAHTE=1	# G59-K yalniz QEMU: sahte kapida mmc karti yok (kart GORULMEDI beklenir)
 fi
 yok() {	# $1 = asama/neden; hata = exit 0, durum dosyasi, kmsg
-	echo "WIFI-YOK($1) up=$(upi)" > "$DURUM"; kmsg 4 "WIFI-YOK($1) (tetik tekrarlanmaz; bu acilista kalici; bekci/reboot = care) up=$(upi)"; exit 0
+	echo "WIFI-YOK($1) up=$(upi)" > "$DURUM"; kmsg 4 "WIFI-YOK($1) (tetik tekrarlanmaz; bu acilista kalici; bekci/reboot = care) up=$(upi)"
+	if [ "$SKIP" != 0 ] && [ "$SKAYNAK" = kalici ]; then	# G79: kalici kip basarisiz -> sonraki acilis KIP=0
+		echo "KIP=$SKIP neden=$1 up=$(upi) zaman=$(date +%s)" > "$SDUSTU" && sync
+		kmsg 4 "yukle: sdio kalici KIP=$SKIP basarisiz ($1) -> $SDUSTU yazildi (sonraki acilis KIP=0)"
+	fi
+	exit 0
 }
+# --- G79: SDIO kipi (tek atis dosyasi hemen tuketilir; cekirdege kart taramasindan, yani F1 tetiginden ONCE yazilir) ---
+SDF=${KK_WIFI_SDIO:-/var/lib/kk-kok/wifi-sdio}; SDK=${KK_WIFI_SDIO_KALICI:-/var/lib/kk-kok/wifi-sdio-kalici}
+SDUSTU=${KK_WIFI_SDIO_DUSTU:-/var/lib/kk-kok/wifi-sdio-dustu}
+SKIPP=${KK_WIFI_SKIP_P:-/sys/module/mmc_core/parameters/kk_sdio_kip}
+SUHSP=${SKIPP%/*}/kk_sdio_uhs
+SKIP=0; SKAYNAK=yok; SUHS=104
+kip_oku() { grep -x 'KIP=[0-2]' "$1" 2>/dev/null | tail -n 1 | cut -d= -f2; }
+uhs_oku() { v=$(grep -xE 'UHS=(50|104)' "$1" 2>/dev/null | tail -n 1 | cut -d= -f2); echo "${v:-104}"; }
+if [ -e "$SDF" ]; then
+	SKIP=$(kip_oku "$SDF"); SUHS=$(uhs_oku "$SDF"); SKAYNAK=tek
+	rm -f "$SDF"; sync
+	[ -e "$SDF" ] && { kmsg 4 "yukle: sdio tek atis dosyasi SILINEMEDI -> KIP=0"; SKIP=0; }
+	[ -n "$SKIP" ] || { kmsg 4 "yukle: sdio tek atis dosyasi gecersiz -> KIP=0"; SKIP=0; }
+elif [ -e "$SDK" ] && [ ! -e "$SDUSTU" ]; then
+	SKIP=$(kip_oku "$SDK"); SUHS=$(uhs_oku "$SDK"); SKAYNAK=kalici
+	[ -n "$SKIP" ] || { kmsg 4 "yukle: sdio kalici dosya gecersiz -> KIP=0"; SKIP=0; }
+elif [ -e "$SDK" ]; then
+	kmsg 4 "yukle: sdio kalici kip yok sayildi ($SDUSTU var) -> KIP=0"
+fi
+if [ "$SKIP" = 2 ]; then	# UHS ust siniri kipten ONCE yazilir; yazilamazsa KIP=0
+	if { echo "$SUHS" > "$SUHSP"; } 2>/dev/null && [ "$(cat "$SUHSP" 2>/dev/null)" = "$SUHS" ]; then :
+	else kmsg 4 "yukle: sdio UHS=$SUHS yazilamadi/geri okuma tutmadi -> KIP=0"; SKIP=0; fi
+fi
+if [ "$SKAYNAK" != yok ]; then
+	if { echo "$SKIP" > "$SKIPP"; } 2>/dev/null && [ "$(cat "$SKIPP" 2>/dev/null)" = "$SKIP" ]; then
+		kmsg 5 "yukle: sdio KIP=$SKIP$( [ "$SKIP" = 2 ] && echo " UHS=$SUHS") ($SKAYNAK) kk_sdio_kip geri okuma $SKIP"
+	else
+		kmsg 4 "yukle: sdio KIP=$SKIP ($SKAYNAK) yazilamadi/geri okuma tutmadi -> KIP=0"
+		{ echo 0 > "$SKIPP"; } 2>/dev/null; SKIP=0
+	fi
+fi
+[ "$SKIP" = 2 ] || SUHS=-
+echo "kaynak=$SKAYNAK kip=$SKIP uhs=$SUHS" > "$RUN/sdio-kip"
+
 echo "basladi up=$(upi)" > "$DURUM"
 kmsg 5 "yukle: basladi carpan=$CARPAN ilk=${ILK}s up=$(upi)"
 sleep "$ILK"	# USB/SSH ve sigorta/pil ilk yoklamasi yerlessin (kurtarma erisimi hep once)
@@ -126,6 +170,13 @@ while [ $n -lt $lim ]; do
 done
 [ $ok = 1 ] || yok "m3b-zamanasimi"
 echo "M3b HAZIR up=$(upi)" > "$DURUM"; kmsg 5 "yukle: M3b HAZIR up=$(upi)"
+if [ "$SKAYNAK" != yok ]; then	# G79: etkin kip (cekirdek HS'yi geri cektiyse 0), HS hatasi, CRC/zaman asimi sayaclari
+	MP=${SKIPP%/*}
+	K3P=${KK_WIFI_K3P:-/sys/module/dw_mmc_k3/parameters}
+	se="etkin=$(cat "$MP/kk_sdio_etkin" 2>/dev/null) hs_hata=$(cat "$MP/kk_sdio_hs_hata" 2>/dev/null) uhs_hata=$(cat "$MP/kk_sdio_uhs_hata" 2>/dev/null) crc=$(cat "$MP/kk_sdio_crc" 2>/dev/null) zaman=$(cat "$MP/kk_sdio_zaman" 2>/dev/null)"
+	[ "$SKIP" = 2 ] && se="$se uhs_hz=$(cat "$K3P/kk_uhs_hz" 2>/dev/null) ayar_bayrak=$(cat "$K3P/kk_ayar_bayrak" 2>/dev/null) ayar_faz=$(cat "$K3P/kk_ayar_faz" 2>/dev/null) uhs_dusus=$(cat "$K3P/kk_uhs_dusus" 2>/dev/null)"
+	echo "kaynak=$SKAYNAK kip=$SKIP uhs=$SUHS $se" > "$RUN/sdio-kip"; kmsg 5 "yukle: sdio kaynak=$SKAYNAK kip=$SKIP uhs=$SUHS $se"
+fi
 
 # --- 5. wlan0 yukari, ek.conf, wpa_supplicant, networkd ---
 n=0; while [ $n -lt 30 ]; do [ -e /sys/class/net/wlan0 ] && break; sleep 1; n=$((n + 1)); done
