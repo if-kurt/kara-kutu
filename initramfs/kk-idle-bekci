@@ -1,4 +1,10 @@
 #!/bin/sh
+# G89 (Ekran-2 günlük entegrasyon): A0 artık LM36274'e doğrudan yazmaz. i2c3 kapısının TEK sahibi A0'dır: kapıyı açar,
+# kirin710-drm (LM36274 i2c aygıtı oluşunca probe olur ve önyükleyici hattını DEVRALIR) 'durum' dosyasını bekler, sonra
+# sürücünün DPMS kapat'ını çağırır (arka ışık 0 + panel uykusu + DSI + LDI kapalı). /var/lib/kk-kok/ekran-dpms.kapali
+# varsa eski davranış: yalnız arka ışık 0 (sürücünün backlight sınıfı yolu; panel uyanık). LM36274'ün tek yazıcısı
+# kirin710-drm (kk-lm36274 sürücüsü günlük imajda yok). DPMS kapat başarısızsa A0 DUR (cpuidle açılmaz); sürücü kendisi
+# yalnız arka ışığı kapatmayı dener. Ekranı uyandırma elle: echo 1 > <kirin710-drm>/dpms (tam kurulum).
 # kk-idle-bekci — Kara Kutu G48 P1 (G47 S2 KV3/KV6 + A0; tasarım work/g46/verim/TASARIM-kalici-verim.md §3-§4,
 # A0: work/g48/p1/RAPOR-p1.md §3)
 # cpuidle durumları DT'de "karakutu,varsayilan-kapali" ile her açılışta KAPALI başlar. Bu betik önceki açılışın
@@ -14,8 +20,9 @@
 #   kk-idle-bekci kapat                      bütün state1/state2 disable <- 1 (geri okunur)
 #   kk-idle-bekci durum                      "kk-idle: durum seviye= izin= sayac=" satırı (10 dk'da bir, işaret)
 #   kk-idle-bekci sinifla <dizin>            yalnız sınıflandırma, stdout (KV8 4.9 betiği için; yazma yok)
-# YAZMA YALNIZ: cpu0-7/cpuidle/state1|state2/disable, /dev/kmsg, /dev/pmsg0, /run/kk-idle (tmpfs) ve A0'ın iki sysfs
-# tetiği: <i2c3-kapi>/kapi <- ac, 3-0011/kk_arka_isik <- kapat (syaz; başka dosya/değer reddedilir).
+# YAZMA YALNIZ: cpu0-7/cpuidle/state1|state2/disable, /dev/kmsg, /dev/pmsg0, /run/kk-idle (tmpfs) ve A0'ın sysfs
+# tetikleri: <i2c3-kapi>/kapi <- ac, <kirin710-drm>/dpms <- 0, kirin710-bl/brightness <- 0 (yalnız ekran-dpms.kapali
+# kipinde) (syaz; başka dosya/değer reddedilir).
 # pstore dosyaları ASLA silinmez (silmek RAM bölgesini sıfırlar, kanıt kaybolur). pgrep -f yok; her bekleme
 # döngüsünde sleep + sayaç/süre üst sınırı; dmesg okuması timeout içinde.
 # Cmdline (yalnız kısaltır/kapatır): kk_idle=0 (açma) | kk_idle=kuru (yalnız karar) | kk_idle_seviye=1|2 |
@@ -42,7 +49,9 @@ KTO=${KK_IDLE_KOMUT_SN:-10}
 DMESGK=${KK_IDLE_DMESG:-}
 # A0 (G48 P1): sysfs yolları (boş KAPI = /sys/bus/platform/devices/*i2c3-kapi*/kapi), 3-0011 bekleme üst sınırı (sn)
 KAPI=${KK_IDLE_KAPI:-}
-LMD=${KK_IDLE_LM:-/sys/bus/i2c/devices/3-0011/kk_arka_isik}
+DRMD=${KK_IDLE_DRM:-/sys/bus/platform/drivers/kirin710-drm/e8600000.kirin710-drm}	# G89
+BLD=${KK_IDLE_BL:-/sys/class/backlight/kirin710-bl/brightness}
+DPMSK=${KK_IDLE_DPMS_KAPALI:-/var/lib/kk-kok/ekran-dpms.kapali}	# varsa: eski A0 (yalnız arka ışık 0)
 A0BEK=${KK_IDLE_A0_BEKLE_SN:-30}
 SYAZ=${KK_IDLE_SYSFS_YAZ:-}	# YALNIZ birim: A0 tetik yazmalarını donanım modeline yönlendirir
 
@@ -341,9 +350,9 @@ asama() {
 	return 0
 }
 # ---------------- G48 P1: A0 (arka ışık) ----------------
-# Yazma yalnız iki sysfs tetiği: $KAPI <- ac ve $LMD <- kapat. Başka dosya/değer bu işlevden geçemez.
+# Yazma yalnız üç sysfs tetiği: $KAPI <- ac, $DRMD/dpms <- 0, $BLD <- 0. Başka dosya/değer bu işlevden geçemez.
 syaz() {
-	case "$1:$2" in "$KAPI:ac"|"$LMD:kapat") ;; *) log "asama=A0 izinsiz-tetik-reddedildi dosya=$1 deger=$2"; return 1;; esac
+	case "$1:$2" in "$KAPI:ac"|"$DRMD/dpms:0"|"$BLD:0") ;; *) log "asama=A0 izinsiz-tetik-reddedildi dosya=$1 deger=$2"; return 1;; esac
 	A0YAZ=1; a0_isaret 1
 	if [ -n "$SYAZ" ]; then "$SYAZ" "$1" "$2"; else echo "$2" > "$1"; fi
 }
@@ -375,21 +384,35 @@ a0() {
 	*) GNEDEN=kapi-$kdur; return 1;;
 	esac
 	i=0
-	while [ ! -e "$LMD" ]; do
-		i=$((i + 1)); [ $i -le "$A0BEK" ] || { GNEDEN=aygit-yok-${A0BEK}s; return 1; }
+	while [ ! -e "$DRMD/durum" ]; do
+		i=$((i + 1)); [ $i -le "$A0BEK" ] || { GNEDEN=drm-yok-${A0BEK}s; return 1; }
 		sleep 1
 	done
-	ld=$(rd "$LMD")
-	case " $ld " in *" kimlik=1 kilit=0 "*) ;; *) GNEDEN=lm-hazir-degil-kimlik$(alan kimlik "$ld")-kilit$(alan kilit "$ld"); return 1;; esac
-	syaz "$LMD" kapat; r=$?
-	ld=$(rd "$LMD")
-	g4=$(alan 04 "${ld#*canli }"); g5=$(alan 05 "${ld#*canli }")
-	[ $r = 0 ] || { GNEDEN=lm-kapat-rc$r-04=$g4-05=$g5; return 1; }
-	case $ld in durum=kapali*) ;; *) GNEDEN=lm-durum-$(alan durum "$ld"); return 1;; esac
-	[ "$g4" = 0 ] && [ "$g5" = 0 ] || { GNEDEN=geri-okuma-04=$g4-05=$g5; return 1; }
+	dd=$(rd "$DRMD/durum")
+	case " $dd " in
+	*" devralindi=1 askida=0 "*) zaten=0;;
+	*" devralindi=1 askida=1 "*) zaten=1;;	# aynı açılışta ikinci çağrı: ekran zaten DPMS kapalı, yazma yok
+	*) GNEDEN=drm-hazir-degil-devral$(alan devralindi "$dd")-askida$(alan askida "$dd"); return 1;;
+	esac
+	r=0
+	if [ -e "$DPMSK" ]; then
+		kip=arka-isik
+		[ $zaten = 1 ] || { syaz "$BLD" 0; r=$?; }
+	else
+		kip=dpms
+		[ $zaten = 1 ] || { syaz "$DRMD/dpms" 0; r=$?; }
+	fi
+	dd=$(rd "$DRMD/durum")
+	g4=$(alan LM04 "$dd"); g5=$(alan LM05 "$dd"); lc=$(alan LDI_CTRL "$dd"); as=$(alan askida "$dd")
+	[ $r = 0 ] || { GNEDEN=$kip-rc$r-04=$g4-05=$g5-askida=$as; return 1; }
+	[ "$g4" = 0x0 ] && [ "$g5" = 0x0 ] || { GNEDEN=geri-okuma-04=$g4-05=$g5; return 1; }
+	if [ $kip = dpms ]; then
+		case $lc in 0x[0-9a-f]*) ;; *) GNEDEN=ldi-okunamadi; return 1;; esac
+		[ "$as" = 1 ] && [ $((lc & 1)) = 0 ] || { GNEDEN=dpms-geri-okuma-askida=$as-ldi=$lc; return 1; }
+	fi
 	e=$(hata_say); sayi "$e" || { GNEDEN=s1-okunamadi; return 1; }
 	[ "$e" -le "$e0" ] || { GNEDEN=hata-satiri; return 1; }
-	log "asama=A0 tamam up=$(up) bekleme=${i}s 04=$g4 05=$g5 lm_yazma=$(alan yazma "$ld") kapi=$kdur"
+	log "asama=A0 tamam up=$(up) kip=$kip bekleme=${i}s 04=$g4 05=$g5 ldi=$lc askida=$as kapi=$kdur"
 	return 0
 }
 ACIK_BASLADI=0; YAZILDI=0; BASARI=0; SINYAL=0; AKTIF=0; GNEDEN=; KILIT=0; A0YAZ=0
