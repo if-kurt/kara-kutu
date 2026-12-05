@@ -1,4 +1,8 @@
 #!/bin/sh
+# G90 (E2-4): A0, DPMS kapatmadan önce /var/lib/kk-kok/ekran-parlaklik (tek satır "SEVIYE=<1..7020>") varsa sürücünün
+# uyanma_parlaklik dosyasına yazar (DPMS açışında uygulanan seviye; kod tavanı sürücüde). Dosya yoksa/geçersizse sürücünün
+# varsayılanı (seviye 10 = kod 75) kalır; bu adımın hatası A0'ı DURDURMAZ (yalnız günlük alanı). systemd-backlight
+# kirin710-bl için maskeli (init); açılışta parlaklığı geri yükleyen başka yol yok.
 # G89 (Ekran-2 günlük entegrasyon): A0 artık LM36274'e doğrudan yazmaz. i2c3 kapısının TEK sahibi A0'dır: kapıyı açar,
 # kirin710-drm (LM36274 i2c aygıtı oluşunca probe olur ve önyükleyici hattını DEVRALIR) 'durum' dosyasını bekler, sonra
 # sürücünün DPMS kapat'ını çağırır (arka ışık 0 + panel uykusu + DSI + LDI kapalı). /var/lib/kk-kok/ekran-dpms.kapali
@@ -52,6 +56,7 @@ KAPI=${KK_IDLE_KAPI:-}
 DRMD=${KK_IDLE_DRM:-/sys/bus/platform/drivers/kirin710-drm/e8600000.kirin710-drm}	# G89
 BLD=${KK_IDLE_BL:-/sys/class/backlight/kirin710-bl/brightness}
 DPMSK=${KK_IDLE_DPMS_KAPALI:-/var/lib/kk-kok/ekran-dpms.kapali}	# varsa: eski A0 (yalnız arka ışık 0)
+PARF=${KK_IDLE_PARLAKLIK:-/var/lib/kk-kok/ekran-parlaklik}	# G90: SEVIYE=<1..7020> -> <kirin710-drm>/uyanma_parlaklik
 A0BEK=${KK_IDLE_A0_BEKLE_SN:-30}
 SYAZ=${KK_IDLE_SYSFS_YAZ:-}	# YALNIZ birim: A0 tetik yazmalarını donanım modeline yönlendirir
 
@@ -350,9 +355,13 @@ asama() {
 	return 0
 }
 # ---------------- G48 P1: A0 (arka ışık) ----------------
-# Yazma yalnız üç sysfs tetiği: $KAPI <- ac, $DRMD/dpms <- 0, $BLD <- 0. Başka dosya/değer bu işlevden geçemez.
+# Yazma yalnız dört sysfs tetiği: $KAPI <- ac, $DRMD/dpms <- 0, $BLD <- 0, $DRMD/uyanma_parlaklik <- 1..7020 (G90).
+# Başka dosya/değer bu işlevden geçemez.
+seviye_gecerli() { case ${1:-x} in *[!0-9]*|0*) return 1;; esac; [ ${#1} -le 4 ] && [ "$1" -ge 1 ] && [ "$1" -le 7020 ]; }
 syaz() {
-	case "$1:$2" in "$KAPI:ac"|"$DRMD/dpms:0"|"$BLD:0") ;; *) log "asama=A0 izinsiz-tetik-reddedildi dosya=$1 deger=$2"; return 1;; esac
+	case "$1:$2" in "$KAPI:ac"|"$DRMD/dpms:0"|"$BLD:0") ;;
+	"$DRMD/uyanma_parlaklik:"*) seviye_gecerli "$2" || { log "asama=A0 izinsiz-tetik-reddedildi dosya=$1 deger=$2"; return 1; };;
+	*) log "asama=A0 izinsiz-tetik-reddedildi dosya=$1 deger=$2"; return 1;; esac
 	A0YAZ=1; a0_isaret 1
 	if [ -n "$SYAZ" ]; then "$SYAZ" "$1" "$2"; else echo "$2" > "$1"; fi
 }
@@ -394,6 +403,16 @@ a0() {
 	*" devralindi=1 askida=1 "*) zaten=1;;	# aynı açılışta ikinci çağrı: ekran zaten DPMS kapalı, yazma yok
 	*) GNEDEN=drm-hazir-degil-devral$(alan devralindi "$dd")-askida$(alan askida "$dd"); return 1;;
 	esac
+	# G90: uyanma parlaklığı (hata A0'ı durdurmaz; yalnız günlük alanı)
+	par=varsayilan
+	if [ $zaten = 0 ] && [ -e "$PARF" ]; then
+		pv=$(sed -n '1s/^SEVIYE=//p' "$PARF" 2>/dev/null)
+		if seviye_gecerli "$pv" && [ -e "$DRMD/uyanma_parlaklik" ]; then
+			syaz "$DRMD/uyanma_parlaklik" "$pv" && [ "$(rd "$DRMD/uyanma_parlaklik")" = "$pv" ] && par=$pv || par=yazilamadi
+		else
+			par=gecersiz
+		fi
+	fi
 	r=0
 	if [ -e "$DPMSK" ]; then
 		kip=arka-isik
@@ -412,7 +431,7 @@ a0() {
 	fi
 	e=$(hata_say); sayi "$e" || { GNEDEN=s1-okunamadi; return 1; }
 	[ "$e" -le "$e0" ] || { GNEDEN=hata-satiri; return 1; }
-	log "asama=A0 tamam up=$(up) kip=$kip bekleme=${i}s 04=$g4 05=$g5 ldi=$lc askida=$as kapi=$kdur"
+	log "asama=A0 tamam up=$(up) kip=$kip bekleme=${i}s 04=$g4 05=$g5 ldi=$lc askida=$as kapi=$kdur parlaklik=$par"
 	return 0
 }
 ACIK_BASLADI=0; YAZILDI=0; BASARI=0; SINYAL=0; AKTIF=0; GNEDEN=; KILIT=0; A0YAZ=0

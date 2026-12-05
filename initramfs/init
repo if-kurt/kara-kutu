@@ -389,6 +389,9 @@ EOF
 	printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: cpuidle bekcisi (acilistan 120 sn sonra)" "[Timer]" "OnBootSec=120s" \
 		"AccuracySec=1s" "[Install]" "WantedBy=timers.target" > $E/systemd/system/kk-idle-bekci.timer
 	ln -s ../kk-idle-bekci.timer $E/systemd/system/timers.target.wants/kk-idle-bekci.timer || return 1
+	# G90 (E2-4): systemd-backlight kirin710-bl için MASKELİ (açılışta en az %5'e kıstırarak geri yüklüyordu = kod ~958);
+	# uyanma parlaklığı /var/lib/kk-kok/ekran-parlaklik -> kk-idle-bekci A0 -> sürücü (DPMS açışında uygulanır).
+	ln -sf /dev/null "$E/systemd/system/systemd-backlight@backlight:kirin710-bl.service" || return 1
 	printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: cpuidle durum isareti (kmsg/pmsg)" "[Service]" "Type=oneshot" \
 		"ExecStart=/usr/local/sbin/kk-idle-bekci durum" "StandardOutput=null" > $E/systemd/system/kk-idle-durum.service
 	printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: cpuidle durum isareti (10 dk'da bir)" "[Timer]" "OnBootSec=10min" \
