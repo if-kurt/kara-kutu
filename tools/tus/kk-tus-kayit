@@ -1,0 +1,56 @@
+#!/bin/sh
+# kk-tus-kayit (G104 EK, tasarım 2026-12-11): kk-tus evdev olaylarini SALT OKUR, kalici loga yazar (pasif basma kaydi).
+# Her olay: tus, bas/birak/tekrar, olay zamani (evdev, UTC), okundugu andaki ekran durumu (DRM durum askida=), son bilinen
+# durum; sessizlikten 2 sn sonra "sonra" (ekran + kk-tus sayaclari), son olaydan 135 sn sonra "gec" (uyanik suresi doldu mu).
+# YAZMA YALNIZ $LOG (rw kok, /var/log; 1 MiB'ta .1'e doner). Cekirdege, DRM'e, kk-tus'a hicbir yazma yok.
+LOG=${KK_TUS_KAYIT_LOG:-/var/log/kk-tus-olay.log}
+DRMD=${KK_TUS_KAYIT_DRM:-/sys/bus/platform/drivers/kirin710-drm/e8600000.kirin710-drm}
+TUSD=${KK_TUS_KAYIT_TUS:-/sys/devices/platform/soc/fff0a000.kk-tus}
+DEV=${KK_TUS_KAYIT_DEV:-}
+GEC=${KK_TUS_KAYIT_GEC:-135}
+upi() { cut -d. -f1 /proc/uptime; }
+ekr() {	# ekran: askida degeri (1 kapali, 0 acik, - okunamadi)
+	for x in $(cat "$DRMD/durum" 2>/dev/null); do case $x in askida=*) echo "${x#*=}"; return;; esac; done; echo -
+}
+say() { sed -n 's/^sayac \(up=[0-9]* dn=[0-9]* pw=[0-9]*\).*pmic_bos=\([0-9]*\).*/sayac \1 pmic_bos=\2/p' "$TUSD/durum" 2>/dev/null; }
+yaz() {
+	if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ]; then mv -f "$LOG" "$LOG.1"; fi
+	echo "$(date -u '+%F %T.%3N') up=$(cut -d' ' -f1 /proc/uptime) $*" >> "$LOG"
+}
+if [ -z "$DEV" ]; then
+	for d in /sys/class/input/event*; do
+		[ "$(cat "$d/device/name" 2>/dev/null)" = kk-tus ] && { DEV=/dev/input/${d##*/}; break; }
+	done
+fi
+[ -n "$DEV" ] || { yaz "kk-tus girdi aygiti yok; cikiliyor"; exit 0; }
+exec 3< "$DEV" || { yaz "acilamadi $DEV"; exit 1; }
+BILINEN=$(ekr)
+yaz "basladi aygit=$DEV askida=$BILINEN $(say)"
+bekle=0; SON=0
+while :; do
+	case $bekle in
+	0) to=86400;;
+	1) to=2;;
+	*) to=$((SON + GEC - $(upi))); [ "$to" -ge 1 ] || to=1;;
+	esac
+	# struct input_event (arm64, 24 B): sn (u64), usn (u64), tip u16, kod u16, deger s32
+	e=$(timeout "$to" dd bs=24 count=1 <&3 2>/dev/null | od -An -v -tu2)
+	if [ -z "$e" ]; then
+		[ -n "$KK_TUS_KAYIT_DEV" ] && [ "$bekle" = 0 ] && exit 0	# yalniz yerel sinama
+		[ -e "$DEV" ] || { yaz "aygit kayboldu $DEV; cikiliyor"; exit 1; }
+		[ "$bekle" = 0 ] && sleep 1	# okuma hatasinda donguyu bosa dondurme
+		case $bekle in
+		1) BILINEN=$(ekr); yaz "sonra askida=$BILINEN $(say)"; bekle=2;;
+		2) BILINEN=$(ekr); yaz "gec +${GEC}s askida=$BILINEN $(say)"; bekle=0;;
+		esac
+		continue
+	fi
+	set -- $e
+	[ $# -ge 12 ] && [ "$9" = 1 ] || continue
+	case ${10} in 116) t=guc;; 115) t=sesup;; 114) t=sesdn;; *) t=kod${10};; esac
+	case ${11} in 1) d=bas;; 0) d=birak;; 2) d=tekrar;; *) d=deger${11};; esac
+	sn=$(( $1 + $2 * 65536 )); us=$(( $5 + $6 * 65536 ))
+	ok=$(ekr)
+	yaz "olay tus=$t $d olay=$(date -u -d "@$sn" '+%T').$(printf %06d "$us") askida_okunan=$ok askida_onceki=$BILINEN"
+	BILINEN=$ok; SON=$(upi); bekle=1
+done

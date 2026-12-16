@@ -1,4 +1,5 @@
 #!/bin/sh
+# G98 (Ekran-2 K1-K3): + "tus" alt komutu (kk-tus-bekci.service): tuşla uyandırma / güç tuşuyla kapatma; yazma yalnız <drm>/dpms.
 # G90 (E2-4): A0, DPMS kapatmadan önce /var/lib/kk-kok/ekran-parlaklik (tek satır "SEVIYE=<1..7020>") varsa sürücünün
 # uyanma_parlaklik dosyasına yazar (DPMS açışında uygulanan seviye; kod tavanı sürücüde). Dosya yoksa/geçersizse sürücünün
 # varsayılanı (seviye 10 = kod 75) kalır; bu adımın hatası A0'ı DURDURMAZ (yalnız günlük alanı). systemd-backlight
@@ -24,6 +25,7 @@
 #   kk-idle-bekci kapat                      bütün state1/state2 disable <- 1 (geri okunur)
 #   kk-idle-bekci durum                      "kk-idle: durum seviye= izin= sayac=" satırı (10 dk'da bir, işaret)
 #   kk-idle-bekci sinifla <dizin>            yalnız sınıflandırma, stdout (KV8 4.9 betiği için; yazma yok)
+#   kk-idle-bekci tus                        G98: tuş politikası (evdev kk-tus -> dpms 0/1; aşağıda "G98")
 # YAZMA YALNIZ: cpu0-7/cpuidle/state1|state2/disable, /dev/kmsg, /dev/pmsg0, /run/kk-idle (tmpfs) ve A0'ın sysfs
 # tetikleri: <i2c3-kapi>/kapi <- ac, <kirin710-drm>/dpms <- 0, kirin710-bl/brightness <- 0 (yalnız ekran-dpms.kapali
 # kipinde) (syaz; başka dosya/değer reddedilir).
@@ -455,6 +457,91 @@ cikis() {
 	exit $rc
 }
 
+# ---------------- G98: tuş politikası (Ekran-2 K1-K3) ----------------
+# kk-idle-bekci tus: evdev "kk-tus" aygıtını dinler (uzun süreli; systemd kk-tus-bekci.service).
+#   Ekran DPMS kapalıyken (durum askida=1) herhangi bir tuş basışı -> <kirin710-drm>/dpms <- 1, uyanık süre sayacı
+#   (A0'ın 120 sn'si, KK_IDLE_UYANIK_SN) baştan. Ekran açıkken: güç tuşunun kısa basışı (bırakış < 2 sn) -> dpms <- 0;
+#   ses tuşu -> sayaç baştan. Süre tuşsuz dolarsa dpms <- 0. Uzun basma yazılımda işlenmez (PMIC donanım reseti olduğu
+#   gibi). Parlaklık sürücünün uyanma_parlaklik'ı (A0 /var/lib/kk-kok/ekran-parlaklik'ten yazar).
+#   Eylem yalnız A0 tamamken (/run/kk-idle/a0 = 1, durum devralindi=1) ve ekran-dpms.kapali YOKKEN; aksi hâlde yalnız günlük.
+#   YAZMA YALNIZ <kirin710-drm>/dpms <- 0|1 (tyaz). İki eylem arası en az 1 sn.
+UYANIK=${KK_IDLE_UYANIK_SN:-120}
+TUSD=${KK_IDLE_TUS_DEV:-}	# YALNIZ birim: girdi aygıtı (FIFO)
+tyaz() {
+	case "$1:$2" in "$DRMD/dpms:0"|"$DRMD/dpms:1") ;; *) log "tus izinsiz-tetik-reddedildi dosya=$1 deger=$2"; return 1;; esac
+	if [ -n "$SYAZ" ]; then "$SYAZ" "$1" "$2"; else echo "$2" > "$1"; fi
+}
+tus_aygit() {
+	[ -n "$TUSD" ] && { echo "$TUSD"; return 0; }
+	for d in /sys/class/input/event*; do
+		[ "$(rd "$d/device/name")" = kk-tus ] && { echo "/dev/input/${d##*/}"; return 0; }
+	done
+	return 1
+}
+ucs() { tr -d . < /proc/uptime | cut -d' ' -f1; }	# santisaniye
+ekran_oku() {	# -> EASKIDA (0|1|-), EHAZIR (1 = eylem serbest)
+	dd=$(rd "$DRMD/durum")
+	EASKIDA=$(alan askida "$dd"); [ -n "$EASKIDA" ] || EASKIDA=-
+	EHAZIR=0
+	[ "$(alan devralindi "$dd")" = 1 ] && [ "$(rd "$RUN/a0")" = 1 ] && [ ! -e "$DPMSK" ] && EHAZIR=1
+	return 0
+}
+SON_EYLEM=0; SURE_SON=0; PW_BAS=0; PW_UYANDIRDI=0
+ekran_yap() {	# ekran_yap <0|1> <neden>
+	s=$(ucs); [ $((s - SON_EYLEM)) -ge 100 ] || { log "tus eylem-atlandi (1 sn icinde ikinci) hedef=$1 neden=$2"; return 1; }
+	SON_EYLEM=$s
+	tyaz "$DRMD/dpms" "$1"; r=$?
+	ekran_oku
+	log "tus ekran=$1 neden=$2 rc=$r askida=$EASKIDA up=$(up)"
+	return $r
+}
+tus_olay() {	# tus_olay <ad> <deger: 1 bas, 0 birak, 2 tekrar>
+	ekran_oku
+	case $2 in
+	1)
+		if [ "$EHAZIR" != 1 ]; then log "tus $1 basildi; politika hazir degil (a0=$(rd "$RUN/a0") askida=$EASKIDA)"; return 0; fi
+		if [ "$EASKIDA" = 1 ]; then
+			ekran_yap 1 "$1-uyandirdi" && SURE_SON=$(( $(upi) + UYANIK ))
+			[ "$1" = guc ] && PW_UYANDIRDI=1
+		elif [ "$1" = guc ]; then
+			PW_BAS=$(ucs); PW_UYANDIRDI=0
+		else
+			[ "$SURE_SON" -gt 0 ] && SURE_SON=$(( $(upi) + UYANIK ))
+		fi;;
+	0)
+		[ "$1" = guc ] || return 0
+		if [ "$PW_UYANDIRDI" = 1 ]; then PW_UYANDIRDI=0; return 0; fi
+		[ "$PW_BAS" -gt 0 ] || return 0
+		sure=$(( $(ucs) - PW_BAS )); PW_BAS=0
+		if [ "$sure" -ge 200 ]; then log "tus guc uzun-basis ${sure}cs -> yazilimda islenmez"; return 0; fi
+		[ "$EHAZIR" = 1 ] && [ "$EASKIDA" = 0 ] && ekran_yap 0 "guc-kisa-${sure}cs" && SURE_SON=0;;
+	esac
+	return 0
+}
+tus_dinle() {
+	a=$(tus_aygit) || { log "tus: kk-tus girdi aygiti yok; cikiliyor"; exit 0; }
+	exec 3< "$a" || { log "tus: $a acilamadi"; exit 1; }
+	log "tus: dinleniyor aygit=$a uyanik=${UYANIK}s"
+	while :; do
+		bekle=3600
+		if [ "$SURE_SON" -gt 0 ]; then
+			bekle=$(( SURE_SON - $(upi) ))
+			if [ "$bekle" -le 0 ]; then
+				SURE_SON=0; ekran_oku
+				[ "$EHAZIR" = 1 ] && [ "$EASKIDA" = 0 ] && ekran_yap 0 uyanik-suresi-doldu
+				continue
+			fi
+		fi
+		# struct input_event (arm64, 24 B): 4+4 u16 zaman, tip, kod, deger (alt, üst)
+		e=$(timeout "$bekle" dd bs=24 count=1 <&3 2>/dev/null | od -An -v -tu2)
+		[ -n "$e" ] || { [ -n "$TUSD" ] && [ "$SURE_SON" = 0 ] && exit 0; continue; }
+		set -- $e
+		[ $# -ge 11 ] && [ "$9" = 1 ] || continue
+		case ${10} in 116) t=guc;; 115) t=sesup;; 114) t=sesdn;; *) continue;; esac
+		tus_olay "$t" "${11}"
+	done
+}
+
 # ---------------- alt komutlar ----------------
 ak=${1:-}
 case $ak in
@@ -490,6 +577,9 @@ kapat)
 durum)
 	gecici; trap cikis EXIT
 	karar_hesapla debian; durum_log; exit 0;;
+tus)
+	gecici; trap cikis EXIT
+	tus_dinle; exit 0;;
 sinifla)
 	[ $# -eq 2 ] || { echo "kullanim: kk-idle-bekci sinifla <dizin>" >&2; exit 64; }
 	gecici; trap cikis EXIT
@@ -497,5 +587,5 @@ sinifla)
 	echo "onceki=$ONCEKI bitis=$BITIS alt=$ALT yetim=$YETIM d=$ND bayat=$NB destek=$DESTEK seviye=$P_SEV geri=$P_GERI izin=$P_IZIN sayac=$P_SAYAC kaynak=$KAYNAK"
 	exit 0;;
 *)
-	echo "kullanim: kk-idle-bekci karar [initramfs|debian] | uygula | kapat | durum | sinifla <dizin>" >&2; exit 64;;
+	echo "kullanim: kk-idle-bekci karar [initramfs|debian] | uygula | kapat | durum | tus | sinifla <dizin>" >&2; exit 64;;
 esac

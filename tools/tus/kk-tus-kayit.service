@@ -1,0 +1,13 @@
+[Unit]
+Description=Kara Kutu: tus olay kaydi (salt okuma; G104)
+ConditionPathExists=/sys/bus/platform/drivers/kk-tus
+After=kk-tus-bekci.service
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/kk-tus-kayit
+StandardOutput=null
+Restart=on-failure
+RestartSec=30
+Nice=10
+[Install]
+WantedBy=multi-user.target

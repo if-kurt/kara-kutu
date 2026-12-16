@@ -397,6 +397,20 @@ EOF
 	printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: cpuidle durum isareti (10 dk'da bir)" "[Timer]" "OnBootSec=10min" \
 		"OnUnitActiveSec=10min" "AccuracySec=1s" "[Install]" "WantedBy=timers.target" > $E/systemd/system/kk-idle-durum.timer
 	ln -s ../kk-idle-durum.timer $E/systemd/system/timers.target.wants/kk-idle-durum.timer || return 1
+	# G98 (Ekran-2 K1-K3): tuş politikası (kk-idle-bekci tus; evdev "kk-tus" -> <kirin710-drm>/dpms). Ana hatta poweroff YOK:
+	# logind güç/uyku/reboot tuşlarını YOK SAYAR ve kk-tus aygıtı power-switch etiketi almaz (iki katman).
+	mkdir -p $E/systemd/logind.conf.d $E/udev/rules.d || return 1
+	printf '%s\n' "[Login]" "HandlePowerKey=ignore" "HandlePowerKeyLongPress=ignore" "HandleRebootKey=ignore" \
+		"HandleRebootKeyLongPress=ignore" "HandleSuspendKey=ignore" "HandleHibernateKey=ignore" > $E/systemd/logind.conf.d/kk-tus.conf
+	# udev 252: TAG-= etiketi kaldirmadi (G98 cihaz); 70-power-switch'ten ONCE ID_INPUT_KEY bosaltilir -> etiket hic konmaz.
+	# Ilk G98 imajinin 71 dosyasi rw kokte kalir (kok_esitle silmez) -> /dev/null maskesi.
+	printf '%s\n' 'SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="kk-tus", ENV{ID_INPUT_KEY}=""' > $E/udev/rules.d/69-kk-tus.rules
+	ln -sf /dev/null $E/udev/rules.d/71-kk-tus.rules || return 1
+	printf '%s\n' "[Unit]" "Description=Kara Kutu ana hat: tus politikasi (ekran uyandirma/kapatma)" \
+		"ConditionPathExists=/sys/bus/platform/drivers/kk-tus" "After=systemd-logind.service" "[Service]" "Type=simple" \
+		"ExecStart=/usr/local/sbin/kk-idle-bekci tus" "StandardOutput=null" "Restart=on-failure" "RestartSec=30" \
+		"[Install]" "WantedBy=multi-user.target" > $E/systemd/system/kk-tus-bekci.service
+	ln -s ../kk-tus-bekci.service $E/systemd/system/multi-user.target.wants/kk-tus-bekci.service || return 1
 	alan_yaz || return 1
 	kok_yaz || return 1
 	saglik_yaz || return 1
