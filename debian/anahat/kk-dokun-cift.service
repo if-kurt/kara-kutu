@@ -1,0 +1,19 @@
+[Unit]
+Description=Kara Kutu double-tap detector (kk-dokun cift-izle)
+ConditionPathExists=/usr/local/sbin/kk-dokun
+After=systemd-udevd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/kk-dokun cift-izle
+Restart=on-failure
+RestartSec=5
+StandardOutput=null
+StandardError=journal
+# only reads evdev; writes /run/kk-idle/cift-say and the event FIFO
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

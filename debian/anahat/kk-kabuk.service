@@ -1,0 +1,24 @@
+# /etc/systemd/system/kk-kabuk.service  (rootfs'e kurulur; ikili /usr/local/bin/kk-kabuk, mod 755)
+# Bekcinin A0 asamasi bitince calisir; 3 basarisiz deneme / 10 dk sonra pes eder ve konsolu metin kipine birakir.
+# G122 cihaz: bekleme ExecStartPre'de iken birim "activating" kalip multi-user.target'i, onun ardindaki
+# kk-anahat-isaret'i ve kk-idle-bekci'yi (A0) tutuyordu (kilitlenme). Bekleme artik ExecStart icinde (Type=simple hemen
+# etkin) ve birim multi-user.target'tan SONRA siralanir; hicbir acilis birimini bekletmez.
+[Unit]
+Description=Kara Kutu arayuz kabugu
+ConditionPathExists=/usr/local/bin/kk-kabuk
+After=multi-user.target
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+# /run/kk-idle/a0 icindeki deger 1 olana dek en cok 600 sn bekler; olmazsa cikar (Restart yeniden dener)
+ExecStart=/bin/sh -c 'i=0; while [ "$(cat /run/kk-idle/a0 2>/dev/null)" != 1 ]; do i=$((i+1)); [ "$i" -ge 600 ] && exit 1; sleep 1; done; exec /usr/local/bin/kk-kabuk'
+ExecStopPost=-/usr/local/bin/kk-kabuk --konsol-metin
+Restart=on-failure
+RestartSec=5
+StandardOutput=null
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

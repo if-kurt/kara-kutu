@@ -75,7 +75,12 @@ if [ -r "$M3B/durum" ]; then
 else NED="m3b:yok"; fi
 wst=$(W status | sed -n 's/^wpa_state=//p' | head -n 1)
 [ "$wst" = COMPLETED ] || NED="${NED:+$NED,}wpa:${wst:-yok}"
-timeout -k 2 5 iw dev wlan0 link 2>/dev/null | grep -q '^Connected' || NED="${NED:+$NED,}cfg:bagli-degil"
+# G122: ayni iw cagrisindan yalniz sinyal (dBm sayisi) /run/kk-wifi/b3-sinyal'e (kabuk okur; BSSID/SSID yazilmaz, cipe ek sorgu yok)
+lk=$(timeout -k 2 5 iw dev wlan0 link 2>/dev/null)
+case $lk in Connected*) ;; *) NED="${NED:+$NED,}cfg:bagli-degil";; esac
+sg=$(printf '%s\n' "$lk" | sed -n 's/^[[:space:]]*signal: \(-\{0,1\}[0-9]\{1,3\}\) dBm.*/\1/p' | head -n 1); lk=
+if [ -n "$sg" ]; then echo "$sg" > /run/kk-wifi/b3-sinyal.y 2>/dev/null && mv -f /run/kk-wifi/b3-sinyal.y /run/kk-wifi/b3-sinyal 2>/dev/null
+else rm -f /run/kk-wifi/b3-sinyal 2>/dev/null; fi
 gw=$(timeout -k 2 5 ip -4 route show default dev wlan0 2>/dev/null | sed -n 's/^default via \([0-9.]*\) .*/\1/p' | head -n 1)
 if [ -z "$gw" ]; then NED="${NED:+$NED,}rota-yok"
 else timeout -k 2 12 ping -n -q -c 3 -W 2 -I wlan0 "$gw" >/dev/null 2>&1 || NED="${NED:+$NED,}ping"; fi
