@@ -37,6 +37,7 @@ Working research project, not an installer.
 | `kernel-4.9/` | Patches, configurations and the rescue init for the 4.9 fallback (v5.2) and recovery slot (v5.2e) kernels, with base commit and build notes |
 | `tools/py/` | Image tools: AVB info, test boot image builder, Huawei UPDATE.APP unpacker, EROFS reader, block diff |
 | `tools/qemu/` | QEMU VM slot helper used for regression runs |
+| `tools/dokun/` | Device-side test helpers: `kk-dokun-taklit.c` (uinput multi-touch and volume-key events; build with `aarch64-linux-gnu-gcc -O2`; no power key on purpose) and `kk-ekran-goruntu` (copies the scanned-out frame buffer via kirin710-drm `kare_al`/`kare`, plus the console text; convert with `tools/py/kare-png.py`) |
 | `initramfs/` | Early-boot scripts embedded in the kernel image: `init`, read-write root on userdata (`kk-kok`) with a runaway-write watchdog (`kk-yazma-bekci`), health watchdog (`kk-saglik`), idle watchdog, zram setup, Wi-Fi firmware loader and watchdog, runtime-PM helper for the Wi-Fi SDIO devices (`kk-pm-sdio`), rescue shell helper |
 | `wifi/` | Wi-Fi watchdog and event helpers for the 4.9 Debian side |
 | `debian/4.9/`, `debian/anahat/` | Debian units: after 30 minutes of healthy uptime, reset the recovery-slot session-timer counter (4.9) and the unattended-return counter (mainline) |

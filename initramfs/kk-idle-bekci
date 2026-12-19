@@ -59,6 +59,10 @@ DRMD=${KK_IDLE_DRM:-/sys/bus/platform/drivers/kirin710-drm/e8600000.kirin710-drm
 BLD=${KK_IDLE_BL:-/sys/class/backlight/kirin710-bl/brightness}
 DPMSK=${KK_IDLE_DPMS_KAPALI:-/var/lib/kk-kok/ekran-dpms.kapali}	# varsa: eski A0 (yalnız arka ışık 0)
 PARF=${KK_IDLE_PARLAKLIK:-/var/lib/kk-kok/ekran-parlaklik}	# G90: SEVIYE=<1..7020> -> <kirin710-drm>/uyanma_parlaklik
+DOKF=${KK_IDLE_DOKUN:-/var/lib/kk-kok/dokunmatik}	# G116: ilk satir "AC=1" -> dokunmatik politikasi (yoksa hic dokunulmaz)
+KIPF=${KK_IDLE_EKRAN_KIP:-/var/lib/kk-kok/ekran-kip}	# G116: "KIP=isik" | "KIP=dpms" (yok/gecersiz = dpms)
+NVTD=${KK_IDLE_NVT:-}	# G116: bos = /sys/bus/platform/drivers/kk-nvt/*/ (baslat dosyasi olan)
+ekran_kip() { k=$(sed -n '1s/^KIP=//p' "$KIPF" 2>/dev/null); case $k in isik) echo isik;; *) echo dpms;; esac; }
 A0BEK=${KK_IDLE_A0_BEKLE_SN:-30}
 SYAZ=${KK_IDLE_SYSFS_YAZ:-}	# YALNIZ birim: A0 tetik yazmalarını donanım modeline yönlendirir
 
@@ -213,7 +217,8 @@ karar_hesapla() {	# $1 = kip (initramfs|debian)
 	SEVE=$P_SEV; [ "$P_GERI" -gt "$SEVE" ] && SEVE=$P_GERI
 	# A0: idle aşaması açılmadan önce yalnız A0'ın etkisi vardıysa (arka ışık), anormal bitişte bu "A0 seviyesi"
 	# sayılır: bir aşama geri = A0'ın altı = hiçbir şey (izin 0), sayaç +1 (A1-A3 ile aynı kural).
-	A0E=0; [ "$SEVE" = 0 ] && [ "$P_A0" -ge 1 ] && A0E=1
+	# G118: A0 (ekran) cpuidle merdiveninden çıktı (kendi ceza kuralı: ekran_ceza); A0 artık idle seviyesi sayılmaz.
+	A0E=0
 	pi=$P_IZIN; ps=$P_SAYAC
 	[ "$C_SIFIRLA" = 1 ] && { pi=3; ps=0; }
 	case $ONCEKI in
@@ -416,7 +421,7 @@ a0() {
 		fi
 	fi
 	r=0
-	if [ -e "$DPMSK" ]; then
+	if [ -e "$DPMSK" ] || [ "$(ekran_kip)" = isik ]; then	# G116: kip isik = yalniz arka isik (panel uyanik)
 		kip=arka-isik
 		[ $zaten = 1 ] || { syaz "$BLD" 0; r=$?; }
 	else
@@ -437,6 +442,17 @@ a0() {
 	return 0
 }
 ACIK_BASLADI=0; YAZILDI=0; BASARI=0; SINYAL=0; AKTIF=0; GNEDEN=; KILIT=0; A0YAZ=0
+ekran_ceza() {	# G118: A0'ı yalnız ekran yolu suçluysa atla: önceki A0 yazmadan sonra DUR (P_A0=2) ya da önceki
+	# açılışın pstore çökme dökümünde pc/lr ekran yolunda (kirin710-drm, panel/DSI, LM36274, i2c3 kapısı).
+	ECEZA=
+	[ "$P_A0" = 2 ] && { ECEZA=a0-dur; return 0; }
+	for f in "$PS"/dmesg-ramoops-*; do
+		[ -e "$f" ] || continue
+		grep -qE '(pc|lr) : (k7[a-z]_|kirin710_|kk_lm|lm3627|dw_mipi|drm_|kk_i3_|designware_)' "$f" 2>/dev/null &&
+			{ ECEZA=ekran-yolunda-cokus; return 0; }
+	done
+	return 1
+}
 cikis() {
 	rc=$?
 	trap - EXIT INT TERM HUP
@@ -465,10 +481,23 @@ cikis() {
 #   gibi). Parlaklık sürücünün uyanma_parlaklik'ı (A0 /var/lib/kk-kok/ekran-parlaklik'ten yazar).
 #   Eylem yalnız A0 tamamken (/run/kk-idle/a0 = 1, durum devralindi=1) ve ekran-dpms.kapali YOKKEN; aksi hâlde yalnız günlük.
 #   YAZMA YALNIZ <kirin710-drm>/dpms <- 0|1 (tyaz). İki eylem arası en az 1 sn.
+#
+# G116 (gunluk 18, plan): dokunmatik + ekran kipi.
+#   Tetik $DOKF (ilk satir "AC=1") yoksa dokunmatige hic dokunulmaz ve davranis G98 ile ayni.
+#   Kip $KIPF: dpms (varsayilan): ekran acikken <nvt>/baslat, DPMS kapatmadan ONCE <nvt>/durdur; uyanik sure
+#     dolunca durdur + dpms 0. Uyandirma uzaktan: "kk-idle-bekci ekran 1" (ya da dpms 1: bekci <= 5 sn'de baslatir).
+#   isik: A0 yalniz arka isigi kapatir (panel uyanik, askida=0); dokunmatik surekli acik; sure dolunca yalniz isik 0
+#     (seviye $RUN/isik-seviye'ye saklanir); isik kapaliyken dokunma sayaci artarsa isik eski seviyeye doner (1 sn yoklama).
+#   Dokunma sayaci (<nvt>/dokunma, acilistan beri inisler) sure dolunca okunur; son bakistan beri arttiysa sure yenilenir.
+#   Tetik ya da isik kipi varken dongu en cok 5 sn bekler (isik kapali + dokunmatik: 1 sn).
+#   Yazmalar YALNIZ tyaz: <drm>/dpms 0|1, <bl> 0|1..7020, <nvt>/baslat 1, <nvt>/durdur 1.
 UYANIK=${KK_IDLE_UYANIK_SN:-120}
 TUSD=${KK_IDLE_TUS_DEV:-}	# YALNIZ birim: girdi aygıtı (FIFO)
 tyaz() {
-	case "$1:$2" in "$DRMD/dpms:0"|"$DRMD/dpms:1") ;; *) log "tus izinsiz-tetik-reddedildi dosya=$1 deger=$2"; return 1;; esac
+	case "$1:$2" in "$DRMD/dpms:0"|"$DRMD/dpms:1"|"$BLD:0") ;;
+	"$BLD:"*) seviye_gecerli "$2" || { log "tus izinsiz-tetik-reddedildi dosya=$1 deger=$2"; return 1; };;
+	"$NVTD/baslat:1"|"$NVTD/durdur:1") [ -n "$NVTD" ] || { log "tus izinsiz-tetik-reddedildi dosya=$1 deger=$2"; return 1; };;
+	*) log "tus izinsiz-tetik-reddedildi dosya=$1 deger=$2"; return 1;; esac
 	if [ -n "$SYAZ" ]; then "$SYAZ" "$1" "$2"; else echo "$2" > "$1"; fi
 }
 tus_aygit() {
@@ -479,24 +508,127 @@ tus_aygit() {
 	return 1
 }
 ucs() { tr -d . < /proc/uptime | cut -d' ' -f1; }	# santisaniye
-ekran_oku() {	# -> EASKIDA (0|1|-), EHAZIR (1 = eylem serbest)
+ekran_oku() {	# -> EASKIDA (0|1|-), EHAZIR (1 = eylem serbest), KIP (dpms|isik), ISIK (0|1)
 	dd=$(rd "$DRMD/durum")
 	EASKIDA=$(alan askida "$dd"); [ -n "$EASKIDA" ] || EASKIDA=-
 	EHAZIR=0
 	[ "$(alan devralindi "$dd")" = 1 ] && [ "$(rd "$RUN/a0")" = 1 ] && [ ! -e "$DPMSK" ] && EHAZIR=1
+	KIP=$(ekran_kip)
+	ISIK=$(n0 "$(rd "$BLD")"); [ "$ISIK" -gt 0 ] && ISIK=1
 	return 0
+}
+# G116: dokunmatik yardimcilari
+nvt_bul() {
+	[ -n "$NVTD" ] && return 0
+	for d in /sys/bus/platform/drivers/kk-nvt/*/; do [ -e "${d}baslat" ] && { NVTD=${d%/}; return 0; }; done
+	return 1
+}
+dokun_acik() { [ "$(sed -n 1p "$DOKF" 2>/dev/null)" = AC=1 ] && nvt_bul; }
+# G118: sınama yolu: kk-dokun-taklit (uinput) her dokunmada $RUN/taklit-say'ı arttırır; sürücü sayacına eklenir
+# (/run tmpfs: açılışta sıfır; dosya yoksa 0). Donanım dokunuşu yine yalnız sürücü sayacından gelir.
+dok_say() {
+	t=$(n0 "$(rd "$RUN/taklit-say")")
+	if nvt_bul; then echo $(( $(n0 "$(rd "$NVTD/dokunma")") + t )); else echo "$t"; fi
+}
+dok_calis() { [ "$(alan calisiyor "$(rd "$NVTD/b13")")" = 1 ]; }
+DOK_HATA=0; DOK_SON=0
+dok_baslat() {	# tetik varken ve calismiyorsa; bu surecte ardisik 3 hata -> denenmez (surucu de 3'te reddeder)
+	dokun_acik || return 0
+	dok_calis && return 0
+	[ "$DOK_HATA" -lt 3 ] || return 1
+	tyaz "$NVTD/baslat" 1 2>/dev/null; r=$?
+	if [ $r = 0 ]; then DOK_HATA=0; else DOK_HATA=$((DOK_HATA + 1)); fi
+	log "tus dokunmatik baslat rc=$r $(rd "$NVTD/b13" | cut -d' ' -f1-8)"
+	return $r
+}
+dok_durdur() {	# tetikten bagimsiz: calisiyorsa durdur
+	nvt_bul || return 0
+	dok_calis || return 0
+	tyaz "$NVTD/durdur" 1 2>/dev/null; r=$?
+	log "tus dokunmatik durdur rc=$r"
+	return $r
 }
 SON_EYLEM=0; SURE_SON=0; PW_BAS=0; PW_UYANDIRDI=0
 ekran_yap() {	# ekran_yap <0|1> <neden>
 	s=$(ucs); [ $((s - SON_EYLEM)) -ge 100 ] || { log "tus eylem-atlandi (1 sn icinde ikinci) hedef=$1 neden=$2"; return 1; }
 	SON_EYLEM=$s
+	[ "$1" = 0 ] && dok_durdur	# G116: DPMS kapatmadan once
 	tyaz "$DRMD/dpms" "$1"; r=$?
 	ekran_oku
+	[ "$1" = 1 ] && [ $r = 0 ] && dok_baslat
 	log "tus ekran=$1 neden=$2 rc=$r askida=$EASKIDA up=$(up)"
 	return $r
 }
+isik_yap() {	# G116 kip isik: isik_yap <0|1> <neden>; 0: seviye saklanir, 1: saklanan (yoksa ekran-parlaklik, yoksa 881)
+	s=$(ucs); [ $((s - SON_EYLEM)) -ge 100 ] || { log "tus eylem-atlandi (1 sn icinde ikinci) isik=$1 neden=$2"; return 1; }
+	SON_EYLEM=$s
+	if [ "$1" = 0 ]; then
+		v=$(rd "$BLD"); seviye_gecerli "$v" && { mkdir -p "$RUN" 2>/dev/null; echo "$v" > "$RUN/isik-seviye" 2>/dev/null; }
+		tyaz "$BLD" 0; r=$?
+	else
+		v=$(rd "$RUN/isik-seviye"); seviye_gecerli "$v" || v=$(sed -n '1s/^SEVIYE=//p' "$PARF" 2>/dev/null)
+		seviye_gecerli "$v" || v=881
+		tyaz "$BLD" "$v"; r=$?
+	fi
+	ekran_oku
+	log "tus isik=$1 neden=$2 rc=$r bl=$(rd "$BLD") up=$(up)"
+	return $r
+}
+dok_esitle() {	# G116: her donguda; tetik yoksa ve kip dpms ise hicbir sey yapmaz (G98 davranisi)
+	[ "$EHAZIR" = 1 ] || return 0
+	if [ "$KIP" = isik ]; then
+		[ "$EASKIDA" = 0 ] && dok_baslat
+		if [ "$ISIK" = 0 ]; then
+			if dokun_acik; then
+				c=$(dok_say)
+				if [ "$c" != "$DOK_SON" ]; then
+					DOK_SON=$c
+					isik_yap 1 dokunma-yakti && SURE_SON=$(( $(upi) + UYANIK ))
+					return 0
+				fi
+			fi
+			SURE_SON=0
+		elif [ "$SURE_SON" = 0 ]; then
+			SURE_SON=$(( $(upi) + UYANIK )); DOK_SON=$(dok_say)
+		fi
+		return 0
+	fi
+	dokun_acik || return 0
+	if [ "$EASKIDA" = 0 ]; then
+		dok_baslat
+		if [ "$SURE_SON" = 0 ]; then
+			SURE_SON=$(( $(upi) + UYANIK )); DOK_SON=$(dok_say)
+		else	# G117: her 5 sn'lik donguda; uyanik sure son dokunmadan baslar (kapanma son dokunma + 120..125 sn)
+			c=$(dok_say)
+			[ "$c" != "$DOK_SON" ] && { DOK_SON=$c; SURE_SON=$(( $(upi) + UYANIK )); }
+		fi
+	elif [ "$EASKIDA" = 1 ]; then
+		dok_durdur; SURE_SON=0
+	fi
+	return 0
+}
+sure_doldu() {
+	SURE_SON=0; ekran_oku
+	[ "$EHAZIR" = 1 ] || return 0
+	if dokun_acik; then
+		c=$(dok_say)
+		if [ "$c" != "$DOK_SON" ]; then DOK_SON=$c; SURE_SON=$(( $(upi) + UYANIK )); log "tus dokunma: sure yenilendi sayac=$c"; return 0; fi
+	fi
+	if [ "$KIP" = isik ]; then
+		[ "$ISIK" = 1 ] && isik_yap 0 uyanik-suresi-doldu
+	else
+		[ "$EASKIDA" = 0 ] && ekran_yap 0 uyanik-suresi-doldu
+	fi
+	return 0
+}
 tus_olay() {	# tus_olay <ad> <deger: 1 bas, 0 birak, 2 tekrar>
 	ekran_oku
+	if [ "$KIP" = isik ]; then	# G116: isik kipinde her tus basisi isigi yakar / sureyi yeniler
+		[ "$2" = 1 ] && [ "$EHAZIR" = 1 ] || return 0
+		[ "$ISIK" = 0 ] && isik_yap 1 "$1-yakti"
+		SURE_SON=$(( $(upi) + UYANIK ))
+		return 0
+	fi
 	case $2 in
 	1)
 		if [ "$EHAZIR" != 1 ]; then log "tus $1 basildi; politika hazir degil (a0=$(rd "$RUN/a0") askida=$EASKIDA)"; return 0; fi
@@ -521,20 +653,23 @@ tus_olay() {	# tus_olay <ad> <deger: 1 bas, 0 birak, 2 tekrar>
 tus_dinle() {
 	a=$(tus_aygit) || { log "tus: kk-tus girdi aygiti yok; cikiliyor"; exit 0; }
 	exec 3< "$a" || { log "tus: $a acilamadi"; exit 1; }
-	log "tus: dinleniyor aygit=$a uyanik=${UYANIK}s"
+	log "tus: dinleniyor aygit=$a uyanik=${UYANIK}s kip=$(ekran_kip) dokunmatik=$(dokun_acik && echo acik || echo kapali)"
+	DOK_SON=$(dok_say)
 	while :; do
+		ekran_oku; dok_esitle
 		bekle=3600
+		if dokun_acik || [ "$KIP" = isik ]; then
+			bekle=5
+			[ "$KIP" = isik ] && [ "$ISIK" = 0 ] && dokun_acik && bekle=1
+		fi
 		if [ "$SURE_SON" -gt 0 ]; then
-			bekle=$(( SURE_SON - $(upi) ))
-			if [ "$bekle" -le 0 ]; then
-				SURE_SON=0; ekran_oku
-				[ "$EHAZIR" = 1 ] && [ "$EASKIDA" = 0 ] && ekran_yap 0 uyanik-suresi-doldu
-				continue
-			fi
+			k=$(( SURE_SON - $(upi) ))
+			if [ "$k" -le 0 ]; then sure_doldu; continue; fi
+			[ "$k" -lt "$bekle" ] && bekle=$k
 		fi
 		# struct input_event (arm64, 24 B): 4+4 u16 zaman, tip, kod, deger (alt, üst)
 		e=$(timeout "$bekle" dd bs=24 count=1 <&3 2>/dev/null | od -An -v -tu2)
-		[ -n "$e" ] || { [ -n "$TUSD" ] && [ "$SURE_SON" = 0 ] && exit 0; continue; }
+		[ -n "$e" ] || { [ -n "$TUSD" ] && [ "$SURE_SON" = 0 ] && [ "$bekle" -ge 5 ] && exit 0; continue; }	# birim: isik kapali + dokunmatik (1 sn) bekler
 		set -- $e
 		[ $# -ge 11 ] && [ "$9" = 1 ] || continue
 		case ${10} in 116) t=guc;; 115) t=sesup;; 114) t=sesdn;; *) continue;; esac
@@ -557,12 +692,20 @@ uygula)
 	trap cikis EXIT
 	trap 'SINYAL=1; exit 143' INT TERM HUP
 	karar_hesapla debian; karar_log
-	if [ "$KARAR" != AC ]; then durum_log; exit 0; fi
+	# G118: A0 (ekran: i2c3 kapısı durumu + arka ışık + DPMS 0) cpuidle kararından bağımsız; yalnız ekran_ceza atlatır.
+	#   Hata -> cikis: 'asama=A0 DUR' (+ cpuidle kapat; zaten kapalı). Sonra cpuidle aşamaları eskisi gibi karara bağlı.
+	if [ "$KARAR" = KURU ]; then
+		:	# kk_idle=kuru: yalnız karar, hiçbir yazma yok (A0 dahil)
+	elif ekran_ceza; then
+		log "asama=A0 atlandi neden=$ECEZA up=$(up)"
+	else
+		ACIK_BASLADI=1
+		a0 || exit 1
+	fi
+	if [ "$KARAR" != AC ]; then BASARI=1; durum_log; exit 0; fi
 	hedef=$IZIN; [ "$C_SEV" -lt "$hedef" ] && hedef=$C_SEV
 	ACIK_BASLADI=1
-	# A0 (G48 P1): izin >= 1 (karar AC) ise A1'den önce; hata -> cikis: kapat + 'asama=A0 DUR'
-	[ "$hedef" -ge 1 ] || exit 0
-	a0 || exit 1
+	[ "$hedef" -ge 1 ] || { BASARI=1; durum_log; exit 0; }
 	k=1
 	while [ $k -le "$hedef" ]; do
 		asama $k || exit 1
@@ -580,6 +723,22 @@ durum)
 tus)
 	gecici; trap cikis EXIT
 	tus_dinle; exit 0;;
+ekran)	# G116: elle/uzaktan ekran (kip dpms: dpms + dokunmatik; kip isik: arka isik)
+	case ${2:-} in 0|1) ;; *) echo "kullanim: kk-idle-bekci ekran 0|1" >&2; exit 64;; esac
+	gecici; trap cikis EXIT
+	ekran_oku
+	[ "$EHAZIR" = 1 ] || { log "ekran $2: politika hazir degil (a0=$(rd "$RUN/a0") askida=$EASKIDA)"; exit 1; }
+	if [ "$KIP" = isik ]; then
+		if [ "$2" = 1 ] && [ "$EASKIDA" = 1 ]; then ekran_yap 1 elle || exit 1	# DPMS kapaliysa once ac (dokunmatik baslar)
+		else
+			[ "$EASKIDA" = 0 ] && dok_baslat
+			[ "$ISIK" = "$2" ] || isik_yap "$2" elle || exit 1
+		fi
+	elif [ "$2" = 1 ] && [ "$EASKIDA" = 0 ]; then dok_baslat
+	elif [ "$2" = 0 ] && [ "$EASKIDA" = 1 ]; then dok_durdur
+	else ekran_yap "$2" elle || exit 1
+	fi
+	exit 0;;
 sinifla)
 	[ $# -eq 2 ] || { echo "kullanim: kk-idle-bekci sinifla <dizin>" >&2; exit 64; }
 	gecici; trap cikis EXIT
@@ -587,5 +746,5 @@ sinifla)
 	echo "onceki=$ONCEKI bitis=$BITIS alt=$ALT yetim=$YETIM d=$ND bayat=$NB destek=$DESTEK seviye=$P_SEV geri=$P_GERI izin=$P_IZIN sayac=$P_SAYAC kaynak=$KAYNAK"
 	exit 0;;
 *)
-	echo "kullanim: kk-idle-bekci karar [initramfs|debian] | uygula | kapat | durum | tus | sinifla <dizin>" >&2; exit 64;;
+	echo "kullanim: kk-idle-bekci karar [initramfs|debian] | uygula | kapat | durum | tus | ekran 0|1 | sinifla <dizin>" >&2; exit 64;;
 esac

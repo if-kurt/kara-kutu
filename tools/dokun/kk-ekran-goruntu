@@ -1,0 +1,12 @@
+#!/bin/sh
+# kk-ekran-goruntu (G118, root): taranan çerçeve tamponunun RAM kopyası (kirin710-drm kare_al/kare; yalnız bellek okuması)
+# + konsol metni (/dev/vcs1). Çıktı: $1 dizini (varsayılan /dev/shm/kkeg): kare.bin, kare.txt (geometri), vcs1.txt.
+# Panel ışığı/görüntünün gerçekten yandığını kanıtlamaz (DPMS kapalıyken de tampon okunur); "yanıyor mu" için pil akımı + vblank.
+O=${1:-/dev/shm/kkeg}; D=/sys/bus/platform/drivers/kirin710-drm/e8600000.kirin710-drm
+mkdir -p "$O" || exit 1
+echo 1 > $D/kare_al || { echo "kare_al basarisiz (fb yok?)" >&2; exit 2; }
+cat $D/kare > "$O/kare.bin"
+dmesg | grep "kk: drm: KARE:" | tail -1 | sed 's/.*KARE: //' > "$O/kare.txt"
+echo 0 > $D/kare_al
+cat /dev/vcs1 > "$O/vcs1.txt" 2>/dev/null
+echo "askida=$(grep -o "askida=[01]" $D/durum | cut -d= -f2) $(cat "$O/kare.txt") boy=$(wc -c < "$O/kare.bin")"
