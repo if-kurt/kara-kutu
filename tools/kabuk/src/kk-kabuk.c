@@ -17,6 +17,7 @@
  * Kullanim: kk-kabuk [--konsol-yok] [--sure SN]  |  kk-kabuk --konsol-metin  |  kk-kabuk --dene
  * Sinama icin ortam: KK_FB KK_FB_SINAMA=1 KK_GIRDI=yol[:yol] KK_BL KK_DRM_DURUM KK_SARJ(dizin) KK_SENSOR
  *                    KK_WIRELESS KK_OPERSTATE KK_RUN KK_TEMA KK_SINAMA_LOG KK_SARJ_KIP KK_PARLAK_DOSYA
+ *                    KK_KABUK_KOK (usb: sysfs/configfs/var/run koku) KK_KABUK_USB_KIP (arac yolu)
  */
 #include <dirent.h>
 #include <errno.h>
@@ -29,10 +30,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/utsname.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -58,12 +62,18 @@ _Static_assert(sizeof(struct input_event) == 24, "input_event 24 bayt olmali");
 #define PAR_ARALIK_MS 100
 #define MAXG 4
 #define MAXSLOT 10
-#define KABUK_SURUM "G123-3"
+#define KABUK_SURUM "G125-5"
 #define KAP_VARSAYILAN 3291	/* mAh (FCC); sarj/kapasite_mah yoksa */
 #define NOMINAL_MV 3850	/* kalan enerji = kalan_mah x ~3,85 V */
 #define SAYFA_ARALIK_SN 4	/* sayfa acikken sensor/pil okumasi (<= 5 sn) */
 #define PAR_KALICI_MS 5000	/* surukleme bittikten sonra tek yazma */
 #define KIP_ONAY_MS 10000
+#define TIK_AKTIF_MS 1000	/* isik varken zamanlayici */
+#define TIK_PASIF_MS 250	/* karanlikta: uyanisi hizli yakala (uyanis gecikmesi <= 250 ms) */
+#define PIN_MIN 4
+#define PIN_MAX 8
+#define KILIT_HAK 5	/* ardisik yanlis PIN */
+#define KILIT_BEKLEME_MS 30000
 
 /* ---------------------------------------------------------------- yardimcilar */
 static const char *yol(const char *env, const char *varsayilan)
@@ -154,6 +164,22 @@ static void konsol_mod(int mod)
 		close(fd);
 }
 
+/* G125: konsol grafik kipte mi? KD_TEXT'e dusmusse (baska bir surec / VT sifirlamasi) geri al; 1 = duzeltildi.
+ * fbcon KD_TEXT'te fb'ye konsol yazisi cizer; uyanista "yazi ekrani" gorunmesinin tek kabuk-tarafi sebebi budur. */
+static int konsol_denetle(void)
+{
+	int m = KD_GRAPHICS;
+
+	if (g_tty < 0)
+		return 0;
+	if (ioctl(g_tty, KDGETMODE, &m) == 0 && m == KD_GRAPHICS)
+		return 0;
+	if (ioctl(g_tty, KDSETMODE, KD_GRAPHICS) < 0)
+		return 0;
+	fprintf(stderr, "kk-kabuk: konsol KD_TEXT idi, grafik kipe geri alindi\n");
+	return 1;
+}
+
 /* ---------------------------------------------------------------- ekran (fbdev) */
 static struct {
 	int fd;
@@ -203,6 +229,31 @@ static int fb_ac(void)
 		g_fb.p = NULL;
 		return -1;
 	}
+	return 0;
+}
+
+/* G125: karanlik gecisleri. Karanlikta fb siyaha boyanir (eski kare / konsol yazisi uyanista gorunmesin, kilit
+ * ekraninda onceki sayfa sizmasin); uyanista seyrek bir tarama (her 23. satir, her 4. piksel; ~27 bin okuma),
+ * fb'ye karanlikta baska birinin yazdigini (konsol yazisi) gosterir ve gunluge yazilir. */
+static void fb_siyah(void)
+{
+	if (g_fb.p && g_fb.boy)
+		memset(g_fb.p, 0, g_fb.boy);
+}
+
+static int fb_siyah_degil(void)
+{
+	uint32_t r, c;
+
+	if (!g_fb.p || !g_fb.w || !g_fb.h)
+		return 0;
+	for (r = 3; r < g_fb.h; r += 23)
+		for (c = 0; c < g_fb.w; c += 4) {
+			size_t off = (size_t)(r + g_fb.yoff) * g_fb.satir + (size_t)(c + g_fb.xoff) * 4;
+
+			if (off + 4 <= g_fb.boy && (*(volatile uint32_t *)(g_fb.p + off) & 0x00ffffff))
+				return 1;
+		}
 	return 0;
 }
 
@@ -965,6 +1016,498 @@ static int kip_kalici_yaz(int k)
 	return dosya_yaz(kip_kalici_dosya(), t);
 }
 
+/* ---------------------------------------------------------------- USB onyukleme: mantik (G124) */
+/* Kabuk yalniz kk-usb-kip'i fork+execv ile calistirir (kabuk ve system() yok); baska yazma yolu yok.
+ * Durum yalniz dosyadan okunur (aracin kendisi yoklanmaz): configfs mass_storage.usb0 baglantisi,
+ * lun.0/file, /sys/class/udc/<ad>/state, /run/kk-usb-kip.durum. Kokler KK_KABUK_KOK, arac KK_KABUK_USB_KIP. */
+#define USB_IMAJ_MAX 4
+#define USB_TARA_MAX 64
+#define USB_ISTEK_MS 20000
+#define USB_AD_MAX 96
+#define USB_AD_GOR_BAYT 32
+#define USB_ONAY_MS 10000
+
+struct usb_imaj {
+	char ad[USB_AD_MAX];	/* dosya adi (<ad>.img) */
+	char gor[USB_AD_MAX];	/* gorunen ad: <ad>.ad (<= 32 bayt) ya da dosya adi */
+	long long boyut;
+};
+
+struct usb_dur {
+	int msc;		/* configs/c.1/mass_storage.usb0 baglantisi var */
+	int bagli;		/* udc durumu configured (bilgisayar bagli) */
+	int yalniz;		/* /run/kk-usb-kip.durum: yalniz_msc=1 */
+	char dosya[160];	/* lun.0/file */
+};
+
+static const char *usb_kok(void) { return yol("KK_KABUK_KOK", ""); }
+static const char *usb_arac(void) { return yol("KK_KABUK_USB_KIP", "/usr/local/sbin/kk-usb-kip"); }
+
+/* sinirli kopya (kesme bilerek; bicim kesme uyarisi uretmez) */
+static void usb_kopya(char *o, size_t n, const char *s)
+{
+	size_t k = strlen(s);
+
+	if (!n)
+		return;
+	if (k >= n)
+		k = n - 1;
+	memcpy(o, s, k);
+	o[k] = 0;
+}
+
+static const char *usb_yol(char *b, size_t n, const char *alt)
+{
+	snprintf(b, n, "%s%s", usb_kok(), alt);
+	return b;
+}
+
+/* imaj adi: [A-Za-z0-9._-]+\.img, bastaki '.' ve ".." yok (arac ayni kurali uygular) */
+static int usb_ad_gecerli(const char *s)
+{
+	size_t n = s ? strlen(s) : 0, i;
+
+	if (n < 5 || n >= USB_AD_MAX || s[0] == '.' || strcmp(s + n - 4, ".img"))
+		return 0;
+	for (i = 0; i < n; i++) {
+		char c = s[i];
+
+		if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+		      c == '-'))
+			return 0;
+	}
+	return strstr(s, "..") == NULL;
+}
+
+/* <ad>.ad metninden gorunen ad: ilk satir, bas/son bosluk kirpilir, <= 32 bayt (UTF-8 sinirinda), kontrol karakteri bosluk */
+static void usb_ad_metni(const char *ham, char *o, size_t n)
+{
+	char b[160];
+	const char *s;
+	size_t k, i;
+
+	snprintf(b, sizeof(b), "%s", ham);
+	for (i = 0; b[i]; i++)
+		if (b[i] == '\n' || b[i] == '\r') {
+			b[i] = 0;
+			break;
+		}
+	s = b;
+	while (*s == ' ' || *s == '\t')
+		s++;
+	k = strlen(s);
+	if (k > USB_AD_GOR_BAYT) {
+		k = USB_AD_GOR_BAYT;
+		while (k && ((unsigned char)s[k] & 0xC0) == 0x80)
+			k--;
+	}
+	while (k && (s[k - 1] == ' ' || s[k - 1] == '\t'))
+		k--;
+	for (i = 0; i < k && i + 1 < n; i++)
+		o[i] = (unsigned char)s[i] < 0x20 ? ' ' : s[i];
+	o[i] = 0;
+}
+
+static void usb_gorunen(const char *dizin, const char *ad, char *o, size_t n)
+{
+	char y[300], b[160];
+
+	size_t k = strlen(ad) - 4;
+
+	usb_kopya(y, sizeof(y), dizin);
+	strncat(y, "/", sizeof(y) - strlen(y) - 1);
+	strncat(y, ad, k < sizeof(y) - strlen(y) - 1 ? k : sizeof(y) - strlen(y) - 1);
+	strncat(y, ".ad", sizeof(y) - strlen(y) - 1);
+	o[0] = 0;
+	if (oku(y, b, sizeof(b)) > 0)
+		usb_ad_metni(b, o, n);
+	if (!o[0])
+		snprintf(o, n, "%s", ad);
+}
+
+/* ondalik GB ("28,9 GB"); kucuk dosyalar MB/KB */
+static void usb_boyut_yazi(long long b, char *o, size_t n)
+{
+	if (b >= 1000000000LL) {
+		long long d = (b + 50000000LL) / 100000000LL;
+
+		snprintf(o, n, "%lld,%lld GB", d / 10, d % 10);
+	} else if (b >= 1000000LL) {
+		snprintf(o, n, "%lld MB", (b + 500000LL) / 1000000LL);
+	} else {
+		snprintf(o, n, "%lld KB", (b + 500LL) / 1000LL);
+	}
+}
+
+static int usb_cmp(const void *a, const void *b)
+{
+	const struct usb_imaj *x = a, *y = b;
+	int r = strcasecmp(x->ad, y->ad);
+
+	return r ? r : strcmp(x->ad, y->ad);
+}
+
+/* Dizin taramasi: gecerli ad, duz dosya (symlink degil), boyut > 0 ve 512'nin kati (arac ayni sartlari ister).
+ * Alfabetik ilk `maks` imaj; donus = sayi. */
+static int usb_tara(struct usb_imaj *l, int maks)
+{
+	char d[300], y[420];
+	struct usb_imaj *t;
+	struct dirent *e;
+	struct stat st;
+	DIR *dp;
+	int n = 0, i;
+
+	usb_yol(d, sizeof(d), "/var/lib/kk-onyukleme");
+	dp = opendir(d);
+	if (!dp)
+		return 0;
+	t = calloc(USB_TARA_MAX, sizeof(*t));
+	if (!t) {
+		closedir(dp);
+		return 0;
+	}
+	while ((e = readdir(dp)) && n < USB_TARA_MAX) {
+		if (!usb_ad_gecerli(e->d_name))
+			continue;
+		usb_kopya(y, sizeof(y), d);
+		strncat(y, "/", sizeof(y) - strlen(y) - 1);
+		strncat(y, e->d_name, sizeof(y) - strlen(y) - 1);
+		if (lstat(y, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (st.st_size % 512) != 0)
+			continue;
+		usb_kopya(t[n].ad, sizeof(t[n].ad), e->d_name);
+		t[n].boyut = (long long)st.st_size;
+		n++;
+	}
+	closedir(dp);
+	qsort(t, (size_t)n, sizeof(*t), usb_cmp);
+	if (n > maks)
+		n = maks;
+	for (i = 0; i < n; i++) {
+		usb_gorunen(d, t[i].ad, t[i].gor, sizeof(t[i].gor));
+		l[i] = t[i];
+	}
+	free(t);
+	return n;
+}
+
+static void usb_ilk_satir(char *b)
+{
+	char *e = strpbrk(b, "\r\n");
+
+	if (e)
+		*e = 0;
+}
+
+static int usb_yalniz_mi(const char *durum_metni)
+{
+	return durum_metni && strstr(durum_metni, "yalniz_msc=1") != NULL;
+}
+
+/* durum: yalniz dosya okumasi */
+static void usb_durum_oku(struct usb_dur *d)
+{
+	char y[360], b[200], ad[96];
+	struct stat st;
+	struct dirent *e;
+	DIR *dp;
+
+	memset(d, 0, sizeof(*d));
+	usb_yol(y, sizeof(y), "/sys/kernel/config/usb_gadget/kk/configs/c.1/mass_storage.usb0");
+	d->msc = lstat(y, &st) == 0;
+	usb_yol(y, sizeof(y), "/sys/kernel/config/usb_gadget/kk/functions/mass_storage.usb0/lun.0/file");
+	if (oku(y, b, sizeof(b)) > 0) {
+		usb_ilk_satir(b);
+		usb_kopya(d->dosya, sizeof(d->dosya), b);
+	}
+	ad[0] = 0;
+	usb_yol(y, sizeof(y), "/sys/class/udc");
+	dp = opendir(y);
+	if (dp) {
+		while ((e = readdir(dp)))
+			if (e->d_name[0] != '.') {
+				usb_kopya(ad, sizeof(ad), e->d_name);
+				break;
+			}
+		closedir(dp);
+	}
+	if (ad[0]) {
+		snprintf(y, sizeof(y), "%s/sys/class/udc/%s/state", usb_kok(), ad);
+		if (oku(y, b, sizeof(b)) > 0)
+			d->bagli = strncmp(b, "configured", 10) == 0;
+	}
+	usb_yol(y, sizeof(y), "/run/kk-usb-kip.durum");
+	if (oku(y, b, sizeof(b)) > 0)
+		d->yalniz = usb_yalniz_mi(b);
+}
+
+static int usb_acik(const struct usb_dur *d) { return d->msc && d->dosya[0]; }
+
+static const char *usb_taban(const char *p)
+{
+	const char *s = strrchr(p, '/');
+
+	return s ? s + 1 : p;
+}
+
+/* durum satiri: Hata > istek suruyor > Acik > Kapali */
+static void usb_metin(const struct usb_dur *d, int tur, const char *hata, const char *gor, char *o, size_t n)
+{
+	if (hata && hata[0])
+		snprintf(o, n, "Hata: %s", hata);
+	else if (tur == 1)
+		snprintf(o, n, "Açılıyor…");
+	else if (tur == 2)
+		snprintf(o, n, "Kapatılıyor…");
+	else if (usb_acik(d))
+		snprintf(o, n, "Açık: %s (%s)", gor, d->bagli ? "bilgisayar bağlı" : "bağlantı bekleniyor");
+	else
+		snprintf(o, n, "Kapalı");
+}
+
+/* argv: tur 1 = onyukleme <ad> [yalniz-msc]; tur 2 = ag. Dizi NULL ile biter; donus argc, gecersizse -1. */
+static int usb_argv_kur(const char **av, int tur, const char *ad, int yalniz)
+{
+	int n = 0;
+
+	av[n++] = usb_arac();
+	if (tur == 2) {
+		av[n++] = "ag";
+	} else if (tur == 1 && usb_ad_gecerli(ad)) {
+		av[n++] = "onyukleme";
+		av[n++] = ad;
+		if (yalniz)
+			av[n++] = "yalniz-msc";
+	} else {
+		return -1;
+	}
+	av[n] = NULL;
+	return n;
+}
+
+/* arac ciktisinin son dolu satiri; "HATA:" oneki atilir; kontrol karakteri bosluk; <= 90 bayt */
+static void usb_son_satir(const char *b, char *o, size_t n)
+{
+	const char *e = b + strlen(b), *s;
+	size_t k, i;
+
+	while (e > b && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ' || e[-1] == '\t'))
+		e--;
+	s = e;
+	while (s > b && s[-1] != '\n' && s[-1] != '\r')
+		s--;
+	if (!strncmp(s, "HATA:", 5)) {
+		s += 5;
+		while (s < e && *s == ' ')
+			s++;
+	}
+	k = (size_t)(e - s);
+	if (k > 90)
+		k = 90;
+	for (i = 0; i < k && i + 1 < n; i++)
+		o[i] = (unsigned char)s[i] < 0x20 ? ' ' : s[i];
+	o[i] = 0;
+}
+
+/* ---- istek (tek seferde bir) */
+static struct usb_imaj g_ui[USB_IMAJ_MAX];
+static int g_ui_n, g_ui_sec, g_ub_var;
+static char g_ui_secad[USB_AD_MAX];
+static struct usb_dur g_ud;
+static pid_t g_ub_pid;
+static int g_ub_fd = -1, g_ub_tur, g_ub_oldur, g_ub_bekle, g_ub_cik_n;
+static uint32_t g_ub_ms, g_ub_son_ms;
+static char g_ub_ad[USB_AD_MAX], g_ub_hata[96], g_ub_cikti[256];
+static void usb_ui(void);
+
+static void usb_log(const char *s)
+{
+	const char *p = getenv("KK_SINAMA_LOG");
+	FILE *f;
+
+	if (!p || !*p)
+		return;
+	f = fopen(p, "a");
+	if (f) {
+		fprintf(f, "usb: %s\n", s);
+		fclose(f);
+	}
+}
+
+static void usb_cikti_ekle(const char *b, ssize_t n)
+{
+	size_t m = sizeof(g_ub_cikti) - 1;
+
+	if ((size_t)n >= m) {
+		b += (size_t)n - m;
+		n = (ssize_t)m;
+		g_ub_cik_n = 0;
+	}
+	if ((size_t)g_ub_cik_n + (size_t)n > m) {
+		size_t at = (size_t)g_ub_cik_n + (size_t)n - m;
+
+		memmove(g_ub_cikti, g_ub_cikti + at, (size_t)g_ub_cik_n - at);
+		g_ub_cik_n -= (int)at;
+	}
+	memcpy(g_ub_cikti + g_ub_cik_n, b, (size_t)n);
+	g_ub_cik_n += (int)n;
+	g_ub_cikti[g_ub_cik_n] = 0;
+}
+
+static int usb_mesgul(void) { return g_ub_pid > 0 || g_ub_bekle; }
+
+static int usb_baslat(int tur, const char *ad, int yalniz)
+{
+	const char *av[5];
+	int p[2], fd;
+	pid_t pid;
+	char l[160];
+
+	if (usb_mesgul())
+		return -1;
+	if (usb_argv_kur(av, tur, ad, yalniz) < 0)
+		return -1;
+	g_ub_hata[0] = 0;
+	g_ub_cik_n = 0;
+	g_ub_cikti[0] = 0;
+	g_ub_oldur = 0;
+	if (pipe(p) < 0) {
+		snprintf(g_ub_hata, sizeof(g_ub_hata), "işlem başlatılamadı");
+		return -1;
+	}
+	pid = fork();
+	if (pid < 0) {
+		close(p[0]);
+		close(p[1]);
+		snprintf(g_ub_hata, sizeof(g_ub_hata), "işlem başlatılamadı");
+		return -1;
+	}
+	if (pid == 0) {	/* cocuk: kabuk yok; SIGPIPE varsayilan; stdout+stderr boruya; fd'ler kapali */
+		sigset_t bos;
+
+		signal(SIGPIPE, SIG_DFL);
+		sigemptyset(&bos);
+		sigprocmask(SIG_SETMASK, &bos, NULL);
+		dup2(p[1], 1);
+		dup2(p[1], 2);
+		fd = open("/dev/null", O_RDONLY);
+		if (fd >= 0)
+			dup2(fd, 0);
+		for (fd = 3; fd < 256; fd++)
+			close(fd);
+		execv(av[0], (char *const *)av);
+		_exit(127);
+	}
+	close(p[1]);
+	fcntl(p[0], F_SETFL, O_NONBLOCK);
+	fcntl(p[0], F_SETFD, FD_CLOEXEC);
+	g_ub_fd = p[0];
+	g_ub_pid = pid;
+	g_ub_tur = tur;
+	g_ub_bekle = 1;
+	g_ub_ms = mono_ms();
+	snprintf(g_ub_ad, sizeof(g_ub_ad), "%s", tur == 1 ? ad : "");
+	snprintf(l, sizeof(l), "calistir %s %s%s", tur == 2 ? "ag" : "onyukleme", tur == 1 ? ad : "",
+		 tur == 1 && yalniz ? " yalniz-msc" : "");
+	usb_log(l);
+	return 0;
+}
+
+static void usb_hata_ayarla(int st, int bitti)
+{
+	char s[96];
+
+	if (g_ub_oldur) {
+		snprintf(g_ub_hata, sizeof(g_ub_hata), "zaman aşımı");
+	} else if (bitti && WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+		return;
+	} else {
+		usb_son_satir(g_ub_cikti, s, sizeof(s));
+		if (s[0])
+			snprintf(g_ub_hata, sizeof(g_ub_hata), "%s", s);
+		else if (bitti && WIFEXITED(st))
+			snprintf(g_ub_hata, sizeof(g_ub_hata), "çıkış kodu %d", WEXITSTATUS(st));
+		else
+			snprintf(g_ub_hata, sizeof(g_ub_hata), "işlem sonlandı");
+	}
+	g_ub_bekle = 0;
+}
+
+/* cocugu bloklamadan topla (zamanlayicida; karanlikta da cagrilir ki zombi kalmasin) */
+static void usb_toplama(void)
+{
+	int st = 0;
+	pid_t r;
+	ssize_t n;
+	char b[128];
+
+	if (g_ub_pid <= 0)
+		return;
+	while (g_ub_fd >= 0 && (n = read(g_ub_fd, b, sizeof(b))) > 0)
+		usb_cikti_ekle(b, n);
+	r = waitpid(g_ub_pid, &st, WNOHANG);
+	if (r == 0) {
+		if (!g_ub_oldur && mono_ms() - g_ub_ms >= USB_ISTEK_MS) {
+			kill(g_ub_pid, SIGKILL);
+			g_ub_oldur = 1;
+		}
+		return;
+	}
+	while (g_ub_fd >= 0 && (n = read(g_ub_fd, b, sizeof(b))) > 0)
+		usb_cikti_ekle(b, n);
+	if (g_ub_fd >= 0)
+		close(g_ub_fd);
+	g_ub_fd = -1;
+	g_ub_pid = 0;
+	if (r < 0) {
+		snprintf(g_ub_hata, sizeof(g_ub_hata), "işlem sonucu alınamadı");
+		g_ub_bekle = 0;
+	} else {
+		usb_hata_ayarla(st, 1);
+	}
+	{
+		char l[160];
+
+		snprintf(l, sizeof(l), "bitti kod=%d hata=%s", r > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : -1, g_ub_hata);
+		usb_log(l);
+	}
+	usb_ui();
+}
+
+/* durum + liste okuma; beklenen duruma ulasildiysa istegi kapatir, 20 sn dolduysa "kip değişmedi" */
+static void usb_oku_simdi(void)
+{
+	struct usb_imaj yeni[USB_IMAJ_MAX];
+	int n, i;
+
+	memset(yeni, 0, sizeof(yeni));
+	n = usb_tara(yeni, USB_IMAJ_MAX);
+
+	memcpy(g_ui, yeni, (size_t)n * sizeof(yeni[0]));
+	g_ui_n = n;
+	for (i = 0; i < n; i++)
+		if (!strcmp(g_ui[i].ad, g_ui_secad))
+			break;
+	g_ui_sec = i < n ? i : 0;
+	usb_kopya(g_ui_secad, sizeof(g_ui_secad), n ? g_ui[g_ui_sec].ad : "");
+	usb_durum_oku(&g_ud);
+	g_ub_var = 1;
+	g_ub_son_ms = mono_ms();
+	if (g_ub_bekle) {
+		int es = g_ub_tur == 1 ? (usb_acik(&g_ud) && !strcmp(usb_taban(g_ud.dosya), g_ub_ad)) : !g_ud.msc;
+
+		if (es) {
+			g_ub_bekle = 0;
+			usb_log(g_ub_tur == 1 ? "durum: acik" : "durum: kapali");
+		} else if (g_ub_pid <= 0 && mono_ms() - g_ub_ms >= USB_ISTEK_MS) {
+			g_ub_bekle = 0;
+			snprintf(g_ub_hata, sizeof(g_ub_hata), "kip değişmedi");
+			usb_log("hata: kip degismedi");
+		}
+	}
+	usb_ui();
+}
+
 /* ---------------------------------------------------------------- saat / tarih (TZ yalniz kabukta) */
 static const char *k_ay[12] = { "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos",
 				"Eylül", "Ekim", "Kasım", "Aralık" };
@@ -998,12 +1541,378 @@ static void uptime_yazi(long sn, char *b, size_t n)
 	else snprintf(b, n, "%ld dk", d);
 }
 
+/* ---------------------------------------------------------------- sistem bilgisi (G125: yalniz procfs/statvfs) */
+struct sistem {
+	long up_sn;
+	char imaj[32], cekirdek[65], yuk[40];
+	int soc_var, soc_c, pil_var, pil_c10;
+	long long bel_top_kb, bel_mus_kb, disk_top, disk_bos;
+};
+
+static int meminfo_ayrisitir(const char *b, long long *top_kb, long long *mus_kb)
+{
+	const char *p;
+
+	*top_kb = *mus_kb = -1;
+	p = strstr(b, "MemTotal:");
+	if (p)
+		*top_kb = strtoll(p + 9, NULL, 10);
+	p = strstr(b, "MemAvailable:");
+	if (p)
+		*mus_kb = strtoll(p + 13, NULL, 10);
+	return *top_kb > 0 && *mus_kb >= 0;
+}
+
+/* "0.12 0.08 0.05 1/234 5678" -> "0,12 0,08 0,05" */
+static int yuk_ayrisitir(const char *b, char *o, size_t n)
+{
+	char t[3][16];
+	const char *p = b;
+	int i, k;
+
+	for (i = 0; i < 3; i++) {
+		while (*p == ' ')
+			p++;
+		k = 0;
+		while (*p && *p != ' ' && *p != '\n' && k < 9) {
+			if (!((*p >= '0' && *p <= '9') || *p == '.'))
+				return 0;
+			t[i][k++] = *p == '.' ? ',' : *p;
+			p++;
+		}
+		t[i][k] = 0;
+		if (!k)
+			return 0;
+	}
+	snprintf(o, n, "%.9s %.9s %.9s", t[0], t[1], t[2]);
+	return 1;
+}
+
+/* /etc/kk-gunluk: ilk satir = gunluk imaj no (ornek "21"); yok/bos/gecersiz -> "—" */
+static void gunluk_oku(char *o, size_t n)
+{
+	char b[64];
+	size_t i, k = 0;
+
+	snprintf(o, n, "—");
+	if (oku(yol("KK_GUNLUK", "/etc/kk-gunluk"), b, sizeof(b)) <= 0)
+		return;
+	for (i = 0; b[i] && b[i] != '\n' && k < 24 && k + 1 < n; i++)
+		if (b[i] >= 0x20 && b[i] < 0x7f)
+			o[k++] = b[i];
+	while (k && o[k - 1] == ' ')
+		k--;
+	o[k] = 0;
+	if (!k)
+		snprintf(o, n, "—");
+}
+
+static void sistem_topla(struct sistem *s)
+{
+	char b[2048];
+	struct statvfs sv;
+
+	memset(s, 0, sizeof(*s));
+	s->up_sn = uptime_sn();
+	gunluk_oku(s->imaj, sizeof(s->imaj));
+	s->bel_top_kb = s->bel_mus_kb = -1;
+	if (oku(yol("KK_MEMINFO", "/proc/meminfo"), b, sizeof(b)) > 0)
+		meminfo_ayrisitir(b, &s->bel_top_kb, &s->bel_mus_kb);
+	if (oku(yol("KK_LOADAVG", "/proc/loadavg"), b, sizeof(b)) <= 0 || !yuk_ayrisitir(b, s->yuk, sizeof(s->yuk)))
+		snprintf(s->yuk, sizeof(s->yuk), "—");
+	s->disk_top = s->disk_bos = -1;
+	if (statvfs(yol("KK_DISK", "/"), &sv) == 0) {
+		s->disk_top = (long long)sv.f_blocks * (long long)sv.f_frsize;
+		s->disk_bos = (long long)sv.f_bavail * (long long)sv.f_frsize;
+	}
+}
+
+#define SIS_N 9
+#define SIS_V 72
+static const char *const k_sis_ad[SIS_N] = { "Çalışma süresi", "Günlük imaj", "Çekirdek", "Kabuk", "SoC sıcaklığı",
+	"Pil sıcaklığı", "Yük ortalaması (1 / 5 / 15 dk)", "Bellek (boş / toplam)", "Kök disk (boş / toplam)" };
+
+/* Sistem sayfasi satir degerleri; cekirdek/soc/pil alanlarini cagiran doldurur */
+static void sistem_alanlar(const struct sistem *s, char v[SIS_N][SIS_V])
+{
+	char c[32], d[32];
+
+	uptime_yazi(s->up_sn, v[0], SIS_V);
+	snprintf(v[1], SIS_V, "%s", s->imaj);
+	snprintf(v[2], SIS_V, "%s", s->cekirdek[0] ? s->cekirdek : "—");
+	snprintf(v[3], SIS_V, "%s", KABUK_SURUM);
+	if (s->soc_var)
+		snprintf(v[4], SIS_V, "%d °C", s->soc_c);
+	else
+		snprintf(v[4], SIS_V, "—");
+	if (s->pil_var)
+		snprintf(v[5], SIS_V, "%s%d,%d °C", s->pil_c10 < 0 ? "−" : "", abs(s->pil_c10) / 10, abs(s->pil_c10) % 10);
+	else
+		snprintf(v[5], SIS_V, "—");
+	snprintf(v[6], SIS_V, "%s", s->yuk);
+	snprintf(v[7], SIS_V, "—");
+	if (s->bel_top_kb > 0) {
+		usb_boyut_yazi(s->bel_mus_kb * 1024, c, sizeof(c));
+		usb_boyut_yazi(s->bel_top_kb * 1024, d, sizeof(d));
+		snprintf(v[7], SIS_V, "%s / %s", c, d);
+	}
+	snprintf(v[8], SIS_V, "—");
+	if (s->disk_top > 0) {
+		usb_boyut_yazi(s->disk_bos, c, sizeof(c));
+		usb_boyut_yazi(s->disk_top, d, sizeof(d));
+		snprintf(v[8], SIS_V, "%s / %s", c, d);
+	}
+}
+
+/* masa sinamasi icin tek metin (satirlar \n ile) */
+static void sistem_metin(const struct sistem *s, char *o, size_t n)
+{
+	char v[SIS_N][SIS_V];
+	size_t k = 0;
+	int i;
+
+	sistem_alanlar(s, v);
+	o[0] = 0;
+	for (i = 0; i < SIS_N && k + 1 < n; i++)
+		k += (size_t)snprintf(o + k, n - k, "%s%s: %s", i ? "\n" : "", k_sis_ad[i], v[i]);
+}
+
+/* ---------------------------------------------------------------- kilit ekrani: SHA-256 + PIN ozeti (G125) */
+static const uint32_t k_sha_k[64] = {
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+};
+
+#define ROR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+
+static void sha_blok(uint32_t *h, const uint8_t *p)
+{
+	uint32_t w[64], a, b, c, d, e, f, g, hh, t1, t2;
+	int i;
+
+	for (i = 0; i < 16; i++)
+		w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+	for (i = 16; i < 64; i++) {
+		uint32_t s0 = ROR32(w[i - 15], 7) ^ ROR32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+		uint32_t s1 = ROR32(w[i - 2], 17) ^ ROR32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+
+		w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+	}
+	a = h[0]; b = h[1]; c = h[2]; d = h[3]; e = h[4]; f = h[5]; g = h[6]; hh = h[7];
+	for (i = 0; i < 64; i++) {
+		t1 = hh + (ROR32(e, 6) ^ ROR32(e, 11) ^ ROR32(e, 25)) + ((e & f) ^ (~e & g)) + k_sha_k[i] + w[i];
+		t2 = (ROR32(a, 2) ^ ROR32(a, 13) ^ ROR32(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+		hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+	}
+	h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+/* tek atis SHA-256 (girdi <= 4 KB); cikti 64 hex + NUL */
+static void sha256_hex(const void *m, size_t n, char *out)
+{
+	uint32_t h[8] = { 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 };
+	uint8_t blok[128];
+	const uint8_t *p = m;
+	size_t i, kalan = n % 64, tam = n - kalan, son;
+	uint64_t bit = (uint64_t)n * 8;
+
+	for (i = 0; i < tam; i += 64)
+		sha_blok(h, p + i);
+	memset(blok, 0, sizeof(blok));
+	memcpy(blok, p + tam, kalan);
+	blok[kalan] = 0x80;
+	son = kalan < 56 ? 64 : 128;
+	for (i = 0; i < 8; i++)
+		blok[son - 1 - i] = (uint8_t)(bit >> (8 * i));
+	sha_blok(h, blok);
+	if (son == 128)
+		sha_blok(h, blok + 64);
+	for (i = 0; i < 8; i++)
+		snprintf(out + 8 * i, 9, "%08x", h[i]);
+}
+
+/* OZET = sha256(TUZ_ASCII + PIN_ASCII) (TUZ'un 16 hex karakteri metin olarak; SSH'den: printf '%s%s' TUZ PIN | sha256sum) */
+static void kilit_ozet(const char *tuz, const char *pin, char *out)
+{
+	char b[64];
+
+	snprintf(b, sizeof(b), "%.16s%.12s", tuz, pin);
+	sha256_hex(b, strlen(b), out);
+	memset(b, 0, sizeof(b));
+}
+
+static int hex_mi(const char *s, size_t n)
+{
+	size_t i;
+
+	if (strlen(s) != n)
+		return 0;
+	for (i = 0; i < n; i++)
+		if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f')))
+			return 0;
+	return 1;
+}
+
+static int kilit_tuz_uret(char *out)
+{
+	uint8_t r[8];
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC), i;
+	ssize_t k;
+
+	if (fd < 0)
+		return -1;
+	k = read(fd, r, sizeof(r));
+	close(fd);
+	if (k != (ssize_t)sizeof(r))
+		return -1;
+	for (i = 0; i < 8; i++)
+		snprintf(out + 2 * i, 3, "%02x", r[i]);
+	return 0;
+}
+
+/* dosya: "ETKIN=0|1" + (PIN varsa) "TUZ=<hex16>" "OZET=<hex64>"; yok ya da bozuk -> kapali, PIN yok */
+static void kilit_ayrisitir(const char *b, int *etkin, char *tuz, char *ozet, int *pin_var)
+{
+	char v[80];
+
+	*etkin = 0;
+	*pin_var = 0;
+	tuz[0] = ozet[0] = 0;
+	if (alan_al(b, "ETKIN", v, sizeof(v)) && v[0] == '1' && !v[1])
+		*etkin = 1;
+	if (alan_al(b, "TUZ", v, sizeof(v)) && hex_mi(v, 16)) {
+		char t[17];
+
+		memcpy(t, v, 16);
+		t[16] = 0;
+		if (alan_al(b, "OZET", v, sizeof(v)) && hex_mi(v, 64)) {
+			memcpy(tuz, t, 17);
+			memcpy(ozet, v, 64);
+			ozet[64] = 0;
+			*pin_var = 1;
+		}
+	}
+}
+
+static int g_k_etkin, g_k_pin_var;
+static char g_k_tuz[17], g_k_ozet[65];
+
+static const char *kilit_yol(void)
+{
+	return yol("KK_KILIT", "/var/lib/kk-kok/kabuk-kilit");
+}
+
+static void kilit_yukle(void)
+{
+	char b[512];
+
+	if (oku(kilit_yol(), b, sizeof(b)) > 0)
+		kilit_ayrisitir(b, &g_k_etkin, g_k_tuz, g_k_ozet, &g_k_pin_var);
+	else {
+		g_k_etkin = g_k_pin_var = 0;
+		g_k_tuz[0] = g_k_ozet[0] = 0;
+	}
+}
+
+/* tmp + rename, mod 0600; 0 = tamam */
+static int kilit_kaydet(int etkin, int pin_var, const char *tuz, const char *ozet)
+{
+	const char *p = kilit_yol();
+	char gecici[320], b[200];
+	int fd, n;
+
+	snprintf(gecici, sizeof(gecici), "%s.tmp", p);
+	n = snprintf(b, sizeof(b), "ETKIN=%d\n", etkin ? 1 : 0);
+	if (pin_var)
+		n += snprintf(b + n, sizeof(b) - (size_t)n, "TUZ=%s\nOZET=%s\n", tuz, ozet);
+	fd = open(gecici, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return -1;
+	if (fchmod(fd, 0600) != 0 || write(fd, b, (size_t)n) != n || fsync(fd) != 0) {
+		close(fd);
+		unlink(gecici);
+		return -1;
+	}
+	close(fd);
+	if (rename(gecici, p) != 0) {
+		unlink(gecici);
+		return -1;
+	}
+	return 0;
+}
+
+static int kilit_pin_dogru(const char *pin)
+{
+	char o[65];
+	unsigned fark = 0;
+	int i;
+
+	if (!g_k_pin_var)
+		return 0;
+	kilit_ozet(g_k_tuz, pin, o);
+	for (i = 0; i < 64; i++)
+		fark |= (unsigned)(o[i] ^ g_k_ozet[i]);
+	memset(o, 0, sizeof(o));
+	return fark == 0;
+}
+
+/* yanlis sayaci: 5 ardisik yanlis -> 30 sn bekleme (bekleme sirasinda girdi islenmez); basarida sifirlanir */
+struct kilit_say {
+	int yanlis, bekliyor;
+	uint32_t bitis;
+};
+
+static int kilit_yanlis_isle(struct kilit_say *k, uint32_t simdi)	/* 1 = bekleme basladi */
+{
+	if (++k->yanlis >= KILIT_HAK) {
+		k->yanlis = 0;
+		k->bekliyor = 1;
+		k->bitis = simdi + KILIT_BEKLEME_MS;
+		return 1;
+	}
+	return 0;
+}
+
+static int kilit_bekle_sn(struct kilit_say *k, uint32_t simdi)	/* kalan sn (0 = bekleme yok) */
+{
+	int32_t kalan;
+
+	if (!k->bekliyor)
+		return 0;
+	kalan = (int32_t)(k->bitis - simdi);
+	if (kalan <= 0) {
+		k->bekliyor = 0;
+		return 0;
+	}
+	return (kalan + 999) / 1000;
+}
+
+static void kilit_log(const char *s)	/* yalniz masa sinamasi (KK_SINAMA_LOG); PIN hicbir yere yazilmaz */
+{
+	const char *p = getenv("KK_SINAMA_LOG");
+	FILE *f;
+
+	if (!p || !*p)
+		return;
+	f = fopen(p, "a");
+	if (f) {
+		fprintf(f, "kilit: %s\n", s);
+		fclose(f);
+	}
+}
+
 /* ---------------------------------------------------------------- tema */
 struct tema {
 	uint32_t zemin;
-	uint32_t kart[3], kart_bas[3], kenar;
+	uint32_t kart[4], kart_bas[4], kenar;
 	int kenar_w, chip_var;
-	uint32_t chip[3], simge;
+	uint32_t chip[4], simge;
 	uint32_t baslik_k, alt_k;	/* kart ici yazilar */
 	uint32_t sayfa_metin, sayfa_alt;
 	uint32_t pill_bg, pill_tx;
@@ -1015,8 +1924,8 @@ struct tema {
 static const struct tema k_tema[2] = {
 	{	/* A: koyu */
 		.zemin = 0x0E131A,
-		.kart = { 0x161E29, 0x161E29, 0x161E29 }, .kart_bas = { 0x0F1620, 0x0F1620, 0x0F1620 }, .kenar = 0x233041,
-		.kenar_w = 2, .chip_var = 1, .chip = { 0x22D3EE, 0x34D399, 0x94A3B8 }, .simge = 0x0B0F14,
+		.kart = { 0x161E29, 0x161E29, 0x161E29, 0x161E29 }, .kart_bas = { 0x0F1620, 0x0F1620, 0x0F1620, 0x0F1620 }, .kenar = 0x233041,
+		.kenar_w = 2, .chip_var = 1, .chip = { 0x22D3EE, 0x34D399, 0x94A3B8, 0xFBBF24 }, .simge = 0x0B0F14,
 		.baslik_k = 0xF1F5F9, .alt_k = 0x8B98A9, .sayfa_metin = 0xF1F5F9, .sayfa_alt = 0x8B98A9,
 		.pill_bg = 0x233041, .pill_tx = 0x8B98A9,
 		.vurgu = 0x34D399, .pasif = 0x2B3646, .soluk = 0x8B98A9,
@@ -1025,8 +1934,8 @@ static const struct tema k_tema[2] = {
 	},
 	{	/* B: renkli */
 		.zemin = 0x0D1F45,
-		.kart = { 0x22D3EE, 0x2DD4BF, 0x93C5FD }, .kart_bas = { 0x1BA9BE, 0x24AA99, 0x769ECA }, .kenar = 0,
-		.kenar_w = 0, .chip_var = 0, .chip = { 0, 0, 0 }, .simge = 0x0B1B33,
+		.kart = { 0x22D3EE, 0x2DD4BF, 0x93C5FD, 0xC4B5FD }, .kart_bas = { 0x1BA9BE, 0x24AA99, 0x769ECA, 0xA394D9 }, .kenar = 0,
+		.kenar_w = 0, .chip_var = 0, .chip = { 0, 0, 0, 0 }, .simge = 0x0B1B33,
 		.baslik_k = 0x0B1B33, .alt_k = 0x1E3A5F, .sayfa_metin = 0xF1F5F9, .sayfa_alt = 0x93C5FD,
 		.pill_bg = 0x0B1B33, .pill_tx = 0x93C5FD,
 		.vurgu = 0x2DD4BF, .pasif = 0x2B4A85, .soluk = 0x93C5FD,
@@ -1078,20 +1987,21 @@ static lv_obj_t *g_scr, *g_saat, *g_wbar[4], *g_pil_yazi, *g_pil_govde, *g_pil_u
 static lv_obj_t *g_simsek, *g_baslik, *g_tarih, *g_serit, *g_serit_et, *g_toast, *g_toast_et;
 static lv_obj_t *g_panel, *g_slider, *g_par_et, *g_par_yuzde, *g_wifi_et, *g_tut, *g_tema_et;
 static lv_obj_t *g_seg[2], *g_seg_et[2];
-static struct kart g_kart[3];
+static struct kart g_kart[4];
 static lv_timer_t *g_toast_t, *g_par_t;
 static int32_t g_panel_y = -PANEL_H, g_surukle_bas;
 static int g_surukle_acik;
 static struct wifi g_w;
 static struct pil g_p;
 static int g_cpu = -1000;
+static int g_klt_acik, g_kilitli;	/* kilit katmani gorunur / kilitli (PIN ayarlama akisinda gorunur ama kilitli degil) */
 
 /* sayfalar (G123): 0 ana, 1 ayarlar, 2 pil */
 static int g_sayfa, g_pil_geri;
 static int32_t g_surukle_yol;
-static lv_obj_t *g_pg_ayar, *g_pg_pil, *g_pil_alan;
+static lv_obj_t *g_pg_ayar, *g_pg_pil, *g_pg_sis, *g_pil_alan;
 static lv_obj_t *g_slider2, *g_par_yuzde2, *g_seg2[2], *g_seg2_et[2];
-#define NREG 64
+#define NREG 256
 static lv_obj_t *g_rk[NREG], *g_rm[NREG], *g_ra[NREG];	/* tema kayitlari: kart, ana yazi, ikincil yazi */
 static int g_nrk, g_nrm, g_nra;
 static lv_obj_t *g_ay_pil_v, *g_ay_wifi_v;
@@ -1325,6 +2235,8 @@ static void kart_cb(lv_event_t *e)
 		return;
 	if (i == 2)
 		sayfa_ac(1);	/* Ayarlar sayfasi */
+	else if (i == 3)
+		sayfa_ac(3);	/* USB onyukleme sayfasi */
 	else
 		toast_goster(i == 0 ? "Kablosuz ekran: yakında" : "Modem modu: yakında");
 }
@@ -1407,6 +2319,15 @@ static void simge_cizim(lv_event_t *e)
 		cizgi(ly, ox, oy, 60, 48, 40, 98, 8, c, 1);
 		cizgi(ly, ox, oy, 60, 48, 80, 98, 8, c, 1);
 		cizgi(ly, ox, oy, 49, 80, 71, 80, 7, c, 1);
+	} else if (tur == 3) {	/* usb: bellek cubugu */
+		cizgi(ly, ox, oy, 40, 56, 80, 56, 8, c, 1);
+		cizgi(ly, ox, oy, 40, 56, 40, 104, 8, c, 1);
+		cizgi(ly, ox, oy, 80, 56, 80, 104, 8, c, 1);
+		cizgi(ly, ox, oy, 40, 104, 80, 104, 8, c, 1);
+		cizgi(ly, ox, oy, 48, 24, 72, 24, 8, c, 1);
+		cizgi(ly, ox, oy, 48, 24, 48, 56, 8, c, 1);
+		cizgi(ly, ox, oy, 72, 24, 72, 56, 8, c, 1);
+		daire(ly, ox, oy, 60, 84, 8, 0, c);
 	} else {	/* ayarlar: disli */
 		/* 8 dis, 45 derecelik adimlar; cos/sin x 1000 tablosu (libm gerekmesin) */
 		static const int cs[8] = { 1000, 707, 0, -707, -1000, -707, 0, 707 };
@@ -1526,10 +2447,10 @@ static lv_obj_t *mk_dugme(lv_obj_t *ata, int x, int y, int w, int h, lv_event_cb
 
 static void ana_goster(int g)
 {
-	lv_obj_t *o[6] = { g_baslik, g_tarih, g_serit, g_kart[0].k, g_kart[1].k, g_kart[2].k };
+	lv_obj_t *o[7] = { g_baslik, g_tarih, g_serit, g_kart[0].k, g_kart[1].k, g_kart[2].k, g_kart[3].k };
 	int i;
 
-	for (i = 0; i < 6; i++) {
+	for (i = 0; i < 7; i++) {
 		if (g)
 			lv_obj_remove_flag(o[i], LV_OBJ_FLAG_HIDDEN);
 		else
@@ -1571,8 +2492,8 @@ static void kip_iste(int k)
 	g_kip_bek_ms = mono_ms();
 	snprintf(b, sizeof(b), "Şarj kipi %s olsun mu?", k == 2 ? "Mobil" : "Sunucu");
 	lv_label_set_text(g_kip_onay_et, b);
-	lv_label_set_text(g_kip_onay_alt, k == 2 ? "Pil %95'e kadar dolar. 10 sn içinde onaylanmazsa vazgeçilir."
-						 : "Pil %50–62 arasında tutulur. 10 sn içinde onaylanmazsa vazgeçilir.");
+	lv_label_set_text(g_kip_onay_alt, k == 2 ? "Pil %90–95 arasına kadar şarj olur. 10 sn içinde onaylanmazsa vazgeçilir."
+						 : "Şarj %50–62'de durur, pil boşalmaz. 10 sn içinde onaylanmazsa vazgeçilir.");
 	lv_obj_remove_flag(g_kip_onay, LV_OBJ_FLAG_HIDDEN);
 	lv_obj_set_y(g_kip_not, 540);
 }
@@ -1602,6 +2523,9 @@ static void kseg_cb(lv_event_t *e)
 static void kip_ok_cb(lv_event_t *e) { (void)e; if (tap_ok()) kip_onayla(); }
 static void kip_vaz_cb(lv_event_t *e) { (void)e; kip_vazgec(); }
 
+static lv_obj_t *g_pg_usb;
+static void usb_onay_vazgec(void);
+
 /* ---- sayfa gecisleri */
 static void sayfa_ac(int s)
 {
@@ -1609,6 +2533,8 @@ static void sayfa_ac(int s)
 		return;
 	if (g_sayfa == 2 && s != 2)
 		kip_vazgec();
+	if (g_sayfa == 3 && s != 3)
+		usb_onay_vazgec();
 	g_sayfa = s;
 	ana_goster(s == 0);
 	if (s == 1)
@@ -1619,18 +2545,28 @@ static void sayfa_ac(int s)
 		lv_obj_remove_flag(g_pg_pil, LV_OBJ_FLAG_HIDDEN);
 	else
 		lv_obj_add_flag(g_pg_pil, LV_OBJ_FLAG_HIDDEN);
+	if (s == 3)
+		lv_obj_remove_flag(g_pg_usb, LV_OBJ_FLAG_HIDDEN);
+	else
+		lv_obj_add_flag(g_pg_usb, LV_OBJ_FLAG_HIDDEN);
+	if (s == 4)
+		lv_obj_remove_flag(g_pg_sis, LV_OBJ_FLAG_HIDDEN);
+	else
+		lv_obj_add_flag(g_pg_sis, LV_OBJ_FLAG_HIDDEN);
 	if (s) {
 		if (g_pasif)
 			return;	/* karanlikta okuma yok; uyaninca tik_cb yeniler */
 		g_son_sensor = g_son_pil = uptime_sn();
 		sensor_yenile(1);
+		if (s == 3)
+			usb_oku_simdi();
 		lv_obj_invalidate(g_scr);
 	}
 }
 
 static void sayfa_geri(void)
 {
-	if (g_sayfa == 2 && g_pil_geri)
+	if ((g_sayfa == 2 && g_pil_geri) || g_sayfa == 4)
 		sayfa_ac(1);
 	else
 		sayfa_ac(0);
@@ -1652,7 +2588,7 @@ static void sw_cb(lv_event_t *e)
 	if (c == LV_EVENT_PRESSED) {
 		g_sw_x0 = p.x;
 		g_sw_y0 = p.y;
-		g_sw_aktif = g_sayfa > 0;
+		g_sw_aktif = g_sayfa > 0 && !g_klt_acik;
 		g_sw_oldu = 0;
 		return;
 	}
@@ -1674,6 +2610,13 @@ static void ay_pil_cb(lv_event_t *e)
 		return;
 	g_pil_geri = 1;
 	sayfa_ac(2);
+}
+
+static void ay_sis_cb(lv_event_t *e)
+{
+	(void)e;
+	if (tap_ok())
+		sayfa_ac(4);
 }
 
 static void ust_pil_cb(lv_event_t *e)
@@ -1730,6 +2673,714 @@ static void kart_baslik(lv_obj_t *k, const char *ad, int h, lv_obj_t **deger)
 	}
 }
 
+/* ---------------------------------------------------------------- USB onyukleme sayfasi (G124) */
+static lv_obj_t *g_ub_sat[USB_IMAJ_MAX], *g_ub_sat_ad[USB_IMAJ_MAX], *g_ub_sat_bo[USB_IMAJ_MAX];
+static lv_obj_t *g_ub_nokta[USB_IMAJ_MAX], *g_ub_bos, *g_ub_sw, *g_ub_sw_dugme, *g_ub_durum, *g_ub_dugme, *g_ub_dugme_et;
+static lv_obj_t *g_ub_onay, *g_ub_onay_et, *g_ub_onay_alt, *g_ub_ok, *g_ub_ok_et, *g_ub_vaz, *g_ub_vaz_et;
+static int g_ub_sw_acik, g_ub_onay_var, g_ub_onay_yalniz;
+static uint32_t g_ub_onay_ms;
+static char g_ub_onay_ad[USB_AD_MAX];
+
+#define USB_HATA_RENK 0xF87171
+
+/* ana ekran karti: imaj yoksa sonuk; mod aciksa vurgu renginde "Açık" rozeti */
+static void usb_kart_boya(void)
+{
+	const struct tema *t = &TM;
+	struct kart *k = &g_kart[3];
+	int yok = g_ui_n == 0 && !usb_acik(&g_ud), acik = g_ub_var && usb_acik(&g_ud);
+	lv_color_t zem = lv_color_hex(t->zemin);
+
+	if (!k->k)
+		return;
+	if (yok) {	/* sonuk: renkler zemine dogru karisir (nesne saydamligi kullanilmaz) */
+		lv_obj_set_style_bg_color(k->k, lv_color_mix(lv_color_hex(t->kart[3]), zem, 90), 0);
+		lv_obj_set_style_bg_color(k->k, lv_color_mix(lv_color_hex(t->kart_bas[3]), zem, 90), LV_STATE_PRESSED);
+		lv_obj_set_style_border_color(k->k, lv_color_mix(lv_color_hex(t->kenar), zem, 90), 0);
+		lv_obj_set_style_bg_color(k->chip, lv_color_mix(lv_color_hex(t->chip[3]), zem, 80), 0);
+		lv_obj_set_style_text_color(k->baslik, lv_color_mix(lv_color_hex(t->baslik_k), zem, 120), 0);
+		lv_obj_set_style_text_color(k->alt, lv_color_mix(lv_color_hex(t->alt_k), zem, 120), 0);
+		lv_obj_set_style_text_color(k->ok, lv_color_mix(lv_color_hex(t->alt_k), zem, 100), 0);
+	} else {
+		lv_obj_set_style_bg_color(k->k, lv_color_hex(t->kart[3]), 0);
+		lv_obj_set_style_bg_color(k->k, lv_color_hex(t->kart_bas[3]), LV_STATE_PRESSED);
+		lv_obj_set_style_border_color(k->k, lv_color_hex(t->kenar), 0);
+		lv_obj_set_style_bg_color(k->chip, lv_color_hex(t->chip[3]), 0);
+		yazi_renk(k->baslik, t->baslik_k);
+		yazi_renk(k->alt, t->alt_k);
+		yazi_renk(k->ok, t->alt_k);
+	}
+	lv_obj_set_style_bg_color(k->pill, lv_color_hex(t->vurgu), 0);
+	yazi_renk(k->pill_et, t->seg_acik_tx);
+	if (acik)
+		lv_obj_remove_flag(k->pill, LV_OBJ_FLAG_HIDDEN);
+	else
+		lv_obj_add_flag(k->pill, LV_OBJ_FLAG_HIDDEN);
+	lv_obj_invalidate(k->simge);
+}
+
+static void usb_boya(void)
+{
+	const struct tema *t = &TM;
+	int i, acik, devre, sw;
+
+	if (!g_pg_usb)
+		return;
+	acik = usb_acik(&g_ud);
+	devre = usb_mesgul() || (!acik && g_ui_n == 0);
+	sw = acik ? g_ud.yalniz : g_ub_sw_acik;
+	lv_obj_set_style_bg_color(g_pg_usb, lv_color_hex(t->zemin), 0);
+	for (i = 0; i < USB_IMAJ_MAX; i++) {
+		int sec = i == g_ui_sec;
+
+		lv_obj_set_style_bg_color(g_ub_sat[i], lv_color_hex(sec ? t->vurgu : t->seg_kapali), 0);
+		yazi_renk(g_ub_sat_ad[i], sec ? t->seg_acik_tx : t->sayfa_metin);
+		yazi_renk(g_ub_sat_bo[i], sec ? t->seg_acik_tx : t->sayfa_alt);
+		lv_obj_set_style_bg_color(g_ub_nokta[i], lv_color_hex(t->seg_acik_tx), 0);
+		lv_obj_set_style_bg_opa(g_ub_nokta[i], sec ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+	}
+	lv_obj_set_style_bg_color(g_ub_sw, lv_color_hex(sw ? t->vurgu : t->pasif), 0);
+	lv_obj_set_style_bg_color(g_ub_sw_dugme, lv_color_hex(sw ? t->seg_acik_tx : t->sayfa_metin), 0);
+	lv_obj_set_x(g_ub_sw_dugme, sw ? 130 - 56 - 6 : 6);
+	yazi_renk(g_ub_durum, g_ub_hata[0] ? USB_HATA_RENK : (acik && !usb_mesgul() ? t->vurgu : t->sayfa_alt));
+	lv_obj_set_style_bg_color(g_ub_dugme, lv_color_hex(devre ? t->seg_kapali : t->vurgu), 0);
+	yazi_renk(g_ub_dugme_et, devre ? t->sayfa_alt : t->seg_acik_tx);
+	lv_obj_set_style_bg_color(g_ub_ok, lv_color_hex(t->vurgu), 0);
+	yazi_renk(g_ub_ok_et, t->seg_acik_tx);
+	lv_obj_set_style_bg_color(g_ub_vaz, lv_color_hex(t->seg_kapali), 0);
+	yazi_renk(g_ub_vaz_et, t->sayfa_metin);
+	usb_kart_boya();
+}
+
+/* liste, durum satiri, ana kart alt yazisi; veri ya da istek degisince */
+static void usb_ui(void)
+{
+	char b[200], g[USB_AD_MAX + 4], bo[24];
+	int i, acik = usb_acik(&g_ud), tur = usb_mesgul() ? g_ub_tur : 0;
+
+	if (!g_pg_usb || !g_ub_var)
+		return;
+	for (i = 0; i < USB_IMAJ_MAX; i++) {
+		if (i < g_ui_n) {
+			lv_obj_remove_flag(g_ub_sat[i], LV_OBJ_FLAG_HIDDEN);
+			yazi_if(g_ub_sat_ad[i], g_ui[i].gor);
+			usb_boyut_yazi(g_ui[i].boyut, bo, sizeof(bo));
+			yazi_if(g_ub_sat_bo[i], bo);
+		} else {
+			lv_obj_add_flag(g_ub_sat[i], LV_OBJ_FLAG_HIDDEN);
+		}
+	}
+	if (g_ui_n)
+		lv_obj_add_flag(g_ub_bos, LV_OBJ_FLAG_HIDDEN);
+	else
+		lv_obj_remove_flag(g_ub_bos, LV_OBJ_FLAG_HIDDEN);
+	g[0] = 0;
+	if (acik) {
+		usb_kopya(g, sizeof(g), usb_taban(g_ud.dosya));
+		for (i = 0; i < g_ui_n; i++)
+			if (!strcmp(g_ui[i].ad, g))
+				snprintf(g, sizeof(g), "%s", g_ui[i].gor);
+	}
+	usb_metin(&g_ud, tur, g_ub_hata, g, b, sizeof(b));
+	yazi_if(g_ub_durum, b);
+	yazi_if(g_ub_dugme_et, acik ? "Kapat" : "Aç");
+	yazi_if(g_kart[3].alt, acik ? g : (g_ui_n ? g_ui[g_ui_sec].gor : "imaj yok"));
+	usb_boya();
+}
+
+/* ---- onay karti (sarj kipi onayinin aynisi: Onayla/Vazgec, 10 sn zaman asimi) */
+static void usb_onay_vazgec(void)
+{
+	g_ub_onay_var = 0;
+	if (!g_ub_onay)
+		return;
+	lv_obj_add_flag(g_ub_onay, LV_OBJ_FLAG_HIDDEN);
+	lv_obj_remove_flag(g_ub_dugme, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void usb_onay_zaman(uint32_t simdi)
+{
+	if (g_ub_onay_var && simdi - g_ub_onay_ms >= USB_ONAY_MS)
+		usb_onay_vazgec();
+}
+
+static void usb_onay_ac(void)
+{
+	char b[260];
+
+	if (!g_ub_onay || g_ui_n == 0 || usb_mesgul() || usb_acik(&g_ud))
+		return;
+	snprintf(g_ub_onay_ad, sizeof(g_ub_onay_ad), "%s", g_ui[g_ui_sec].ad);
+	g_ub_onay_yalniz = g_ub_sw_acik;
+	g_ub_onay_var = 1;
+	g_ub_onay_ms = mono_ms();
+	snprintf(b, sizeof(b), "%s salt okunur disk olarak bağlı bilgisayarda görünecek. %s", g_ui[g_ui_sec].gor,
+		 g_ub_onay_yalniz ? "USB ağı 20 dk kapanır." : "USB ağı açık kalır.");
+	lv_label_set_text(g_ub_onay_alt, b);
+	lv_obj_add_flag(g_ub_dugme, LV_OBJ_FLAG_HIDDEN);
+	lv_obj_remove_flag(g_ub_onay, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void usb_onayla(void)
+{
+	char ad[USB_AD_MAX];
+	int y = g_ub_onay_yalniz;
+
+	if (!g_ub_onay_var)
+		return;
+	snprintf(ad, sizeof(ad), "%s", g_ub_onay_ad);
+	usb_onay_vazgec();
+	usb_baslat(1, ad, y);
+	usb_ui();
+}
+
+static void usb_sat_cb(lv_event_t *e)
+{
+	int i = (int)(intptr_t)lv_event_get_user_data(e);
+
+	if (!tap_ok() || usb_mesgul() || usb_acik(&g_ud) || g_ub_onay_var || i >= g_ui_n)
+		return;
+	g_ui_sec = i;
+	snprintf(g_ui_secad, sizeof(g_ui_secad), "%s", g_ui[i].ad);
+	usb_ui();
+}
+
+static void usb_sw_cb(lv_event_t *e)
+{
+	(void)e;
+	if (!tap_ok() || usb_mesgul() || usb_acik(&g_ud) || g_ub_onay_var)
+		return;
+	g_ub_sw_acik = !g_ub_sw_acik;
+	usb_boya();
+}
+
+static void usb_dugme_cb(lv_event_t *e)
+{
+	(void)e;
+	if (!tap_ok() || usb_mesgul())
+		return;
+	if (usb_acik(&g_ud)) {
+		usb_baslat(2, "", 0);	/* Kapat: onay yok */
+		usb_ui();
+	} else {
+		usb_onay_ac();
+	}
+}
+
+static void usb_ok_cb(lv_event_t *e) { (void)e; if (tap_ok()) usb_onayla(); }
+static void usb_vaz_cb(lv_event_t *e) { (void)e; usb_onay_vazgec(); }
+
+static void usb_sayfa_kur(int W)
+{
+	lv_obj_t *k, *l;
+	int i;
+
+	g_pg_usb = sayfa_kap(g_scr, W, "USB önyükleme");
+	k = mk_kart(g_pg_usb, KENAR, 140, KART_W, 508);	/* imaj listesi (en cok 4 satir) */
+	for (i = 0; i < USB_IMAJ_MAX; i++) {
+		g_ub_sat[i] = mk_dugme(k, 24, 12 + i * 124, KART_W - 48, 112, usb_sat_cb, i);
+		lv_obj_add_flag(g_ub_sat[i], LV_OBJ_FLAG_HIDDEN);
+		g_ub_nokta[i] = kutu(g_ub_sat[i], 36, 36, 0, 18);
+		lv_obj_align(g_ub_nokta[i], LV_ALIGN_LEFT_MID, 28, 0);
+		g_ub_sat_ad[i] = etiket(g_ub_sat[i], f_k40, 0, "");
+		lv_label_set_long_mode(g_ub_sat_ad[i], LV_LABEL_LONG_DOT);
+		lv_obj_set_width(g_ub_sat_ad[i], 600);
+		lv_obj_align(g_ub_sat_ad[i], LV_ALIGN_LEFT_MID, 92, 0);
+		g_ub_sat_bo[i] = etiket(g_ub_sat[i], f_32, 0, "");
+		lv_obj_align(g_ub_sat_bo[i], LV_ALIGN_RIGHT_MID, -32, 0);
+	}
+	g_ub_bos = mk_et(k, f_k40, 1, "Önce imaj aktarılmalı");
+	lv_obj_center(g_ub_bos);
+
+	k = mk_kart(g_pg_usb, KENAR, 680, KART_W, 120);	/* Yalniz disk anahtari */
+	lv_obj_add_flag(k, LV_OBJ_FLAG_CLICKABLE);
+	lv_obj_add_event_cb(k, usb_sw_cb, LV_EVENT_CLICKED, NULL);
+	l = mk_et(k, f_k40, 0, "Yalnız disk");
+	lv_obj_align(l, LV_ALIGN_LEFT_MID, 40, 0);
+	g_ub_sw = kutu(k, 130, 68, 0, 34);
+	lv_obj_align(g_ub_sw, LV_ALIGN_RIGHT_MID, -40, 0);
+	g_ub_sw_dugme = kutu(g_ub_sw, 56, 56, 0, 28);
+	lv_obj_set_pos(g_ub_sw_dugme, 6, 6);
+	l = mk_et(g_pg_usb, f_28, 1, "Bilgisayar diski görmezse işe yarar. USB ağı kapanır; 20 dk sonra kendiliğinden geri gelir.");
+	lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(l, KART_W);
+	lv_obj_set_pos(l, KENAR, 820);
+
+	k = mk_kart(g_pg_usb, KENAR, 930, KART_W, 150);	/* durum satiri */
+	g_ub_durum = etiket(k, f_32, 0, "Kapalı");
+	lv_label_set_long_mode(g_ub_durum, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(g_ub_durum, KART_W - 80);
+	lv_obj_align(g_ub_durum, LV_ALIGN_LEFT_MID, 40, 0);
+
+	g_ub_dugme = mk_dugme(g_pg_usb, KENAR, 1110, KART_W, 130, usb_dugme_cb, 0);
+	g_ub_dugme_et = etiket(g_ub_dugme, f_k46, 0, "Aç");
+	lv_obj_center(g_ub_dugme_et);
+
+	g_ub_onay = mk_kart(g_pg_usb, KENAR, 1110, KART_W, 340);	/* onay karti */
+	lv_obj_add_flag(g_ub_onay, LV_OBJ_FLAG_HIDDEN);
+	g_ub_onay_et = mk_et(g_ub_onay, f_k40, 0, "USB önyükleme açılsın mı?");
+	lv_obj_set_pos(g_ub_onay_et, 32, 22);
+	g_ub_onay_alt = mk_et(g_ub_onay, f_28, 1, "");
+	lv_label_set_long_mode(g_ub_onay_alt, LV_LABEL_LONG_WRAP);
+	lv_obj_set_width(g_ub_onay_alt, KART_W - 64);
+	lv_obj_set_pos(g_ub_onay_alt, 32, 84);
+	g_ub_ok = mk_dugme(g_ub_onay, 32, 230, 436, 80, usb_ok_cb, 0);
+	g_ub_ok_et = etiket(g_ub_ok, f_k40, 0, "Onayla");
+	lv_obj_center(g_ub_ok_et);
+	g_ub_vaz = mk_dugme(g_ub_onay, 500, 230, 436, 80, usb_vaz_cb, 0);
+	g_ub_vaz_et = etiket(g_ub_vaz, f_k40, 0, "Vazgeç");
+	lv_obj_center(g_ub_vaz_et);
+}
+
+/* zamanlayici: istek toplama (karanlikta da) + okuma aralik: sayfa acikken 2 sn, istek varken 1 sn, kapaliyken 30 sn */
+static void usb_tik(void)
+{
+	uint32_t simdi = mono_ms();
+	uint32_t ara = usb_mesgul() ? 1000 : (g_sayfa == 3 ? 2000 : 30000);
+
+	if (g_ub_var && simdi - g_ub_son_ms + 300 < ara)
+		return;
+	usb_oku_simdi();
+}
+
+/* ---------------------------------------------------------------- kilit ekrani ve Sistem sayfasi (G125) */
+enum { KM_YUZ, KM_GIR, KM_AYAR1, KM_AYAR2 };
+static lv_obj_t *g_klt, *g_kl_yuz, *g_kl_pad, *g_kl_saat, *g_kl_tarih, *g_kl_ipucu;
+static lv_obj_t *g_kl_baslik, *g_kl_yildiz, *g_kl_mesaj, *g_kl_tus[13], *g_kl_tus_et[13];
+static lv_obj_t *g_kl_sw, *g_kl_knob, *g_kl_pd[2], *g_kl_pd_et[2];
+static int g_kl_mod, g_kl_y0, g_kl_bas, g_kl_bek_gost;
+static char g_kl_giris[PIN_MAX + 1], g_kl_ilk[PIN_MAX + 1];
+static struct kilit_say g_kl_say;
+
+static void sil_bellek(void *p, size_t n)
+{
+	volatile unsigned char *q = p;
+
+	while (n--)
+		*q++ = 0;
+}
+
+static void kilit_mesaj(const char *s)
+{
+	yazi_if(g_kl_mesaj, s);
+}
+
+static void kilit_yildiz_yaz(void)
+{
+	char b[PIN_MAX * 2 + 2];
+	size_t n = strlen(g_kl_giris), i, k = 0;
+
+	for (i = 0; i < n; i++) {
+		b[k++] = '*';
+		b[k++] = ' ';
+	}
+	if (k)
+		k--;
+	b[k] = 0;
+	yazi_if(g_kl_yildiz, k ? b : " ");
+}
+
+static void kilit_bekle_yaz(int sn)
+{
+	char b[96];
+
+	snprintf(b, sizeof(b), "Çok fazla yanlış deneme. %d sn bekleyin.", sn);
+	kilit_mesaj(b);
+	g_kl_bek_gost = 1;
+}
+
+static void kilit_goster(int mod)
+{
+	int sn;
+
+	g_kl_mod = mod;
+	sil_bellek(g_kl_giris, sizeof(g_kl_giris));
+	kilit_yildiz_yaz();
+	g_kl_bek_gost = 0;
+	lv_obj_remove_flag(g_klt, LV_OBJ_FLAG_HIDDEN);
+	g_klt_acik = 1;
+	if (mod == KM_YUZ) {
+		char saat[16], tarih[64];
+
+		zaman_yaz(time(NULL), saat, sizeof(saat), tarih, sizeof(tarih));
+		yazi_if(g_kl_saat, saat);
+		yazi_if(g_kl_tarih, tarih);
+		lv_obj_remove_flag(g_kl_yuz, LV_OBJ_FLAG_HIDDEN);
+		lv_obj_add_flag(g_kl_pad, LV_OBJ_FLAG_HIDDEN);
+		return;
+	}
+	lv_obj_add_flag(g_kl_yuz, LV_OBJ_FLAG_HIDDEN);
+	lv_obj_remove_flag(g_kl_pad, LV_OBJ_FLAG_HIDDEN);
+	yazi_if(g_kl_baslik, mod == KM_GIR ? "PIN girin" : (mod == KM_AYAR1 ? "Yeni PIN" : "PIN'i tekrar girin"));
+	yazi_if(g_kl_tus_et[12], mod == KM_GIR ? "Geri" : "Vazgeç");
+	if (mod == KM_GIR && (sn = kilit_bekle_sn(&g_kl_say, mono_ms())) > 0)
+		kilit_bekle_yaz(sn);
+	else
+		kilit_mesaj(mod == KM_GIR ? "" : (mod == KM_AYAR1 ? "4–8 rakam seçin" : "Aynı PIN'i yeniden girin"));
+}
+
+static void kilit_kapat(void)
+{
+	g_klt_acik = g_kilitli = 0;
+	g_kl_mod = KM_YUZ;
+	sil_bellek(g_kl_giris, sizeof(g_kl_giris));
+	sil_bellek(g_kl_ilk, sizeof(g_kl_ilk));
+	kilit_yildiz_yaz();
+	if (g_klt)
+		lv_obj_add_flag(g_klt, LV_OBJ_FLAG_HIDDEN);
+}
+
+/* ekran karardi: kilit etkinse kilit ekranini kur; PIN ayarlama akisi acik kaldiysa iptal */
+static void kilit_kilitle(void)
+{
+	if (!g_klt)
+		return;
+	if (g_klt_acik && !g_kilitli)
+		kilit_kapat();
+	if (!g_k_etkin)
+		return;
+	lv_anim_delete(g_panel, anim_y_cb);
+	panel_y_ayarla(-PANEL_H);
+	lv_obj_add_flag(g_panel, LV_OBJ_FLAG_HIDDEN);
+	g_surukle_acik = 0;
+	kip_vazgec();
+	usb_onay_vazgec();
+	sayfa_ac(0);
+	g_kilitli = 1;
+	kilit_goster(KM_YUZ);
+	kilit_log("kilitlendi");
+}
+
+static void kilit_onay(void)
+{
+	size_t n = strlen(g_kl_giris);
+
+	if (n < PIN_MIN) {
+		kilit_mesaj("En az 4 rakam girin");
+		return;
+	}
+	if (g_kl_mod == KM_GIR) {
+		if (kilit_bekle_sn(&g_kl_say, mono_ms()) > 0)
+			return;
+		if (kilit_pin_dogru(g_kl_giris)) {
+			g_kl_say.yanlis = 0;
+			kilit_log("pin dogru, acildi");
+			kilit_kapat();
+			return;
+		}
+		sil_bellek(g_kl_giris, sizeof(g_kl_giris));
+		kilit_yildiz_yaz();
+		if (kilit_yanlis_isle(&g_kl_say, mono_ms())) {
+			kilit_log("5 yanlis, bekleme basladi");
+			kilit_bekle_yaz(kilit_bekle_sn(&g_kl_say, mono_ms()));
+		} else {
+			kilit_log("pin yanlis");
+			kilit_mesaj("Yanlış PIN");
+		}
+	} else if (g_kl_mod == KM_AYAR1) {
+		memcpy(g_kl_ilk, g_kl_giris, sizeof(g_kl_ilk));
+		kilit_goster(KM_AYAR2);
+	} else if (g_kl_mod == KM_AYAR2) {
+		char tuz[17], ozet[65];
+
+		if (strcmp(g_kl_ilk, g_kl_giris)) {
+			sil_bellek(g_kl_ilk, sizeof(g_kl_ilk));
+			kilit_goster(KM_AYAR1);
+			kilit_mesaj("PIN'ler eşleşmedi, yeniden girin");
+			return;
+		}
+		if (kilit_tuz_uret(tuz) == 0) {
+			kilit_ozet(tuz, g_kl_ilk, ozet);
+			if (kilit_kaydet(g_k_etkin, 1, tuz, ozet) == 0) {
+				snprintf(g_k_tuz, sizeof(g_k_tuz), "%s", tuz);
+				snprintf(g_k_ozet, sizeof(g_k_ozet), "%s", ozet);
+				g_k_pin_var = 1;
+				kilit_log("pin ayarlandi");
+				kilit_kapat();
+				toast_goster("PIN ayarlandı");
+				return;
+			}
+		}
+		kilit_kapat();
+		toast_goster("PIN kaydedilemedi");
+	}
+}
+
+static void kilit_tus_cb(lv_event_t *e)
+{
+	int t = (int)(intptr_t)lv_event_get_user_data(e);
+	size_t n = strlen(g_kl_giris);
+
+	if (g_kl_mod == KM_YUZ)
+		return;
+	if (t == 12) {
+		if (g_kl_mod == KM_GIR)
+			kilit_goster(KM_YUZ);
+		else
+			kilit_kapat();
+		return;
+	}
+	if (g_kl_mod == KM_GIR && kilit_bekle_sn(&g_kl_say, mono_ms()) > 0)
+		return;
+	if (t == 11) {
+		kilit_onay();
+		return;
+	}
+	if (t <= 9) {
+		if (n < PIN_MAX) {
+			g_kl_giris[n] = (char)('0' + t);
+			g_kl_giris[n + 1] = 0;
+		}
+		if (n == 0 || g_kl_bek_gost)
+			kilit_mesaj(g_kl_mod == KM_GIR ? "" : (g_kl_mod == KM_AYAR1 ? "4–8 rakam seçin" : "Aynı PIN'i yeniden girin"));
+		g_kl_bek_gost = 0;
+	} else if (n) {
+		g_kl_giris[n - 1] = 0;
+	}
+	kilit_yildiz_yaz();
+}
+
+static void kilit_yukari(void)
+{
+	if (g_k_pin_var)
+		kilit_goster(KM_GIR);
+	else {
+		kilit_log("kaydirma, acildi");
+		kilit_kapat();
+	}
+}
+
+static void kilit_yuz_cb(lv_event_t *e)
+{
+	lv_indev_t *i = lv_indev_active();
+	lv_event_code_t c = lv_event_get_code(e);
+	lv_point_t p;
+
+	if (!i)
+		return;
+	lv_indev_get_point(i, &p);
+	if (c == LV_EVENT_PRESSED) {
+		g_kl_y0 = p.y;
+		g_kl_bas = 1;
+	} else if (c == LV_EVENT_RELEASED && g_kl_bas) {
+		g_kl_bas = 0;
+		if (g_kl_mod == KM_YUZ && g_kl_y0 - p.y > 300)
+			kilit_yukari();
+	}
+}
+
+/* her saniye (isik varken): bekleme geri sayimi ve kilit saati */
+static void kilit_tik(const char *saat, const char *tarih)
+{
+	int sn;
+
+	if (!g_klt_acik)
+		return;
+	if (g_kl_mod == KM_YUZ) {
+		yazi_if(g_kl_saat, saat);
+		yazi_if(g_kl_tarih, tarih);
+	} else if (g_kl_mod == KM_GIR) {
+		sn = kilit_bekle_sn(&g_kl_say, mono_ms());
+		if (sn > 0)
+			kilit_bekle_yaz(sn);
+		else if (g_kl_bek_gost) {
+			kilit_mesaj("Tekrar deneyebilirsiniz");
+			g_kl_bek_gost = 0;
+		}
+	}
+}
+
+static void kilit_ayar_boya(void)
+{
+	const struct tema *t = &TM;
+	int var = g_k_pin_var;
+
+	if (!g_kl_sw)
+		return;
+	lv_obj_set_style_bg_color(g_kl_sw, lv_color_hex(g_k_etkin ? t->vurgu : t->pasif), 0);
+	lv_obj_set_style_bg_color(g_kl_knob, lv_color_hex(t->sayfa_metin), 0);
+	lv_obj_set_pos(g_kl_knob, g_k_etkin ? 80 : 10, 10);
+	lv_obj_set_style_bg_color(g_kl_pd[0], lv_color_hex(t->seg_kapali), 0);
+	lv_obj_set_style_bg_color(g_kl_pd[1], lv_color_hex(t->seg_kapali), 0);
+	yazi_if(g_kl_pd_et[0], var ? "PIN değiştir" : "PIN ayarla");
+	yazi_renk(g_kl_pd_et[0], t->sayfa_metin);
+	yazi_renk(g_kl_pd_et[1], var ? t->sayfa_metin : t->sayfa_alt);
+}
+
+static void kilit_ust_boya(void)
+{
+	const struct tema *t = &TM;
+	int i;
+
+	if (!g_klt)
+		return;
+	lv_obj_set_style_bg_color(g_klt, lv_color_hex(t->zemin), 0);
+	for (i = 0; i < 13; i++) {
+		int ok = i == 11;
+
+		lv_obj_set_style_bg_color(g_kl_tus[i], lv_color_hex(ok ? t->vurgu : t->seg_kapali), 0);
+		yazi_renk(g_kl_tus_et[i], ok ? t->seg_acik_tx : t->sayfa_metin);
+	}
+}
+
+static void kl_sw_cb(lv_event_t *e)
+{
+	int yeni = !g_k_etkin;
+
+	(void)e;
+	if (!tap_ok())
+		return;
+	if (kilit_kaydet(yeni, g_k_pin_var, g_k_tuz, g_k_ozet) == 0) {
+		g_k_etkin = yeni;
+		kilit_log(yeni ? "kilit ekrani acildi" : "kilit ekrani kapandi");
+		toast_goster(yeni ? "Kilit ekranı açık" : "Kilit ekranı kapalı");
+	} else {
+		toast_goster("Kilit ayarı kaydedilemedi");
+	}
+	kilit_ayar_boya();
+}
+
+static void kl_pin_cb(lv_event_t *e)
+{
+	int i = (int)(intptr_t)lv_event_get_user_data(e);
+
+	if (!tap_ok())
+		return;
+	if (i == 0) {
+		kilit_goster(KM_AYAR1);
+	} else if (g_k_pin_var) {
+		if (kilit_kaydet(g_k_etkin, 0, "", "") == 0) {
+			g_k_pin_var = 0;
+			g_k_tuz[0] = g_k_ozet[0] = 0;
+			kilit_log("pin kaldirildi");
+			toast_goster("PIN kaldırıldı");
+		} else {
+			toast_goster("PIN kaldırılamadı");
+		}
+		kilit_ayar_boya();
+	}
+}
+
+static void kilit_kur(int W)
+{
+	static const char *ad[13] = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "Sil", "Tamam", "Geri" };
+	static const int dizi[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 11 };
+	lv_obj_t *top = lv_layer_top();
+	int i;
+
+	g_klt = kutu(top, W, 2312, 0, 0);
+	lv_obj_set_pos(g_klt, 0, 0);
+	lv_obj_add_flag(g_klt, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
+
+	g_kl_yuz = kutu(g_klt, W, 2312, 0, 0);
+	lv_obj_set_style_bg_opa(g_kl_yuz, LV_OPA_TRANSP, 0);
+	lv_obj_add_flag(g_kl_yuz, LV_OBJ_FLAG_CLICKABLE);
+	lv_obj_add_event_cb(g_kl_yuz, kilit_yuz_cb, LV_EVENT_ALL, NULL);
+	g_kl_saat = mk_et(g_kl_yuz, f_k120, 0, "--:--");
+	lv_obj_align(g_kl_saat, LV_ALIGN_TOP_MID, 0, 640);
+	g_kl_tarih = mk_et(g_kl_yuz, f_46, 1, "");
+	lv_obj_align(g_kl_tarih, LV_ALIGN_TOP_MID, 0, 800);
+	g_kl_ipucu = mk_et(g_kl_yuz, f_34, 1, "Açmak için yukarı kaydır");
+	lv_obj_align(g_kl_ipucu, LV_ALIGN_TOP_MID, 0, 1900);
+
+	g_kl_pad = kutu(g_klt, W, 2312, 0, 0);
+	lv_obj_set_style_bg_opa(g_kl_pad, LV_OPA_TRANSP, 0);
+	g_kl_baslik = mk_et(g_kl_pad, f_k64, 0, "PIN girin");
+	lv_obj_align(g_kl_baslik, LV_ALIGN_TOP_MID, 0, 250);
+	g_kl_mesaj = mk_et(g_kl_pad, f_34, 1, "");
+	lv_obj_set_width(g_kl_mesaj, KART_W);
+	lv_obj_set_style_text_align(g_kl_mesaj, LV_TEXT_ALIGN_CENTER, 0);
+	lv_obj_align(g_kl_mesaj, LV_ALIGN_TOP_MID, 0, 370);
+	g_kl_yildiz = mk_et(g_kl_pad, f_k64, 0, " ");
+	lv_obj_set_width(g_kl_yildiz, KART_W);
+	lv_obj_set_style_text_align(g_kl_yildiz, LV_TEXT_ALIGN_CENTER, 0);
+	lv_obj_align(g_kl_yildiz, LV_ALIGN_TOP_MID, 0, 480);
+	for (i = 0; i < 12; i++) {
+		int t = dizi[i];
+
+		g_kl_tus[t] = mk_dugme(g_kl_pad, KENAR + (i % 3) * 336, 640 + (i / 3) * 200, 296, 170, kilit_tus_cb, t);
+		g_kl_tus_et[t] = etiket(g_kl_tus[t], t <= 9 ? f_k64 : f_k46, 0, ad[t]);
+		lv_obj_center(g_kl_tus_et[t]);
+	}
+	g_kl_tus[12] = mk_dugme(g_kl_pad, KENAR, 1500, KART_W, 110, kilit_tus_cb, 12);
+	g_kl_tus_et[12] = etiket(g_kl_tus[12], f_k46, 0, ad[12]);
+	lv_obj_center(g_kl_tus_et[12]);
+	lv_obj_add_flag(g_kl_pad, LV_OBJ_FLAG_HIDDEN);
+	kilit_ust_boya();
+}
+
+/* Ayarlar > Ekran kartindaki kilit satirlari (karta eklenir) */
+static void kilit_ayar_kur(lv_obj_t *k)
+{
+	lv_obj_t *l;
+	int i;
+
+	l = mk_et(k, f_32, 1, "Kilit ekranı");
+	lv_obj_set_pos(l, 40, 462);
+	g_kl_sw = kutu(k, 150, 80, 0, 40);
+	lv_obj_add_flag(g_kl_sw, LV_OBJ_FLAG_CLICKABLE);
+	lv_obj_align(g_kl_sw, LV_ALIGN_TOP_RIGHT, -40, 440);
+	lv_obj_add_event_cb(g_kl_sw, kl_sw_cb, LV_EVENT_CLICKED, NULL);
+	g_kl_knob = kutu(g_kl_sw, 60, 60, 0, 30);
+	lv_obj_set_pos(g_kl_knob, 10, 10);
+	l = mk_et(k, f_28, 1, "Ekran karardıktan sonra açılışta kaydırma ister.");
+	lv_obj_set_pos(l, 40, 540);
+	for (i = 0; i < 2; i++) {
+		g_kl_pd[i] = kutu(k, 420, 90, 0, 34);
+		lv_obj_add_flag(g_kl_pd[i], LV_OBJ_FLAG_CLICKABLE);
+		lv_obj_set_pos(g_kl_pd[i], 40 + i * 468, 610);
+		lv_obj_add_event_cb(g_kl_pd[i], kl_pin_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+		g_kl_pd_et[i] = etiket(g_kl_pd[i], f_k40, 0, i ? "PIN kaldır" : "PIN ayarla");
+		lv_obj_center(g_kl_pd_et[i]);
+	}
+}
+
+/* ---- Sistem sayfasi (sayfa 4): yalniz procfs/statvfs ve onbellek; sayfa aciksa <= 5 sn */
+static lv_obj_t *g_sis_v[SIS_N];
+
+static void sistem_sayfa_kur(int W)
+{
+	lv_obj_t *k, *l;
+	int i;
+
+	g_pg_sis = sayfa_kap(g_scr, W, "Sistem");
+	k = mk_kart(g_pg_sis, KENAR, 140, KART_W, SIS_N * 112 + 40);
+	for (i = 0; i < SIS_N; i++) {
+		l = mk_et(k, f_28, 1, k_sis_ad[i]);
+		lv_obj_set_pos(l, 40, 24 + i * 112);
+		g_sis_v[i] = mk_et(k, f_k40, 0, "—");
+		lv_label_set_long_mode(g_sis_v[i], LV_LABEL_LONG_CLIP);
+		lv_obj_set_width(g_sis_v[i], KART_W - 80);
+		lv_obj_set_pos(g_sis_v[i], 40, 24 + i * 112 + 38);
+	}
+}
+
+static void sistem_sayfa_yenile(void)
+{
+	struct sistem s;
+	char v[SIS_N][SIS_V];
+	const char *lg = getenv("KK_SINAMA_LOG");
+	int i;
+
+	if (lg && *lg) {	/* yalniz masa sinamasi: sayfa acikken okuma sayisi */
+		FILE *f = fopen(lg, "a");
+
+		if (f) {
+			fputs("sistem: okundu\n", f);
+			fclose(f);
+		}
+	}
+	sistem_topla(&s);
+	snprintf(s.cekirdek, sizeof(s.cekirdek), "%s", g_surum_uname);
+	s.soc_var = g_cpu > -1000;
+	s.soc_c = g_cpu;
+	s.pil_var = g_p.var && g_p.c_var;
+	s.pil_c10 = g_p.c10;
+	sistem_alanlar(&s, v);
+	for (i = 0; i < SIS_N; i++)
+		yazi_if(g_sis_v[i], v[i]);
+}
+
 static void ayarlar_kur(int W)
 {
 	static const char *yak[3] = { "Bluetooth", "Ağ ve modem", "Güncellemeler" };
@@ -1745,7 +3396,7 @@ static void ayarlar_kur(int W)
 	l = mk_et(k, f_k64, 1, "›");
 	lv_obj_align(l, LV_ALIGN_RIGHT_MID, -36, -6);
 
-	k = mk_kart(g_pg_ayar, KENAR, 310, KART_W, 440);	/* Ekran */
+	k = mk_kart(g_pg_ayar, KENAR, 310, KART_W, 760);	/* Ekran */
 	l = mk_et(k, f_k40, 0, "Ekran");
 	lv_obj_set_pos(l, 40, 24);
 	l = mk_et(k, f_32, 1, "Parlaklık");
@@ -1769,21 +3420,20 @@ static void ayarlar_kur(int W)
 		g_seg2_et[i] = etiket(g_seg2[i], f_k40, 0, i ? "Renkli" : "Koyu");
 		lv_obj_center(g_seg2_et[i]);
 	}
+	kilit_ayar_kur(k);
 
-	k = mk_kart(g_pg_ayar, KENAR, 770, KART_W, 150);	/* Wi-Fi */
+	k = mk_kart(g_pg_ayar, KENAR, 1090, KART_W, 150);	/* Wi-Fi */
 	kart_baslik(k, "Wi-Fi", 150, &g_ay_wifi_v);
 
-	k = mk_kart(g_pg_ayar, KENAR, 940, KART_W, 270);	/* Sistem */
-	l = mk_et(k, f_k40, 0, "Sistem");
-	lv_obj_set_pos(l, 40, 24);
-	g_ay_sys = mk_et(k, f_32, 1, "");
-	lv_obj_set_pos(g_ay_sys, 40, 92);
-	lv_label_set_long_mode(g_ay_sys, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(g_ay_sys, KART_W - 80);
-	lv_obj_set_style_text_line_space(g_ay_sys, 14, 0);
+	k = mk_kart(g_pg_ayar, KENAR, 1260, KART_W, 150);	/* Sistem */
+	lv_obj_add_flag(k, LV_OBJ_FLAG_CLICKABLE);
+	lv_obj_add_event_cb(k, ay_sis_cb, LV_EVENT_CLICKED, NULL);
+	kart_baslik(k, "Sistem", 150, &g_ay_sys);
+	l = mk_et(k, f_k64, 1, "›");
+	lv_obj_align(l, LV_ALIGN_RIGHT_MID, -36, -6);
 
 	for (i = 0; i < 3; i++) {
-		k = mk_kart(g_pg_ayar, KENAR, 1230 + i * 120, KART_W, 100);	/* yakinda */
+		k = mk_kart(g_pg_ayar, KENAR, 1430 + i * 120, KART_W, 100);	/* yakinda */
 		kart_baslik(k, yak[i], 100, NULL);
 		l = mk_et(k, f_28, 1, "yakında");
 		lv_obj_align(l, LV_ALIGN_RIGHT_MID, -40, 0);
@@ -1832,7 +3482,7 @@ static void pil_sayfa_kur(int W)
 		g_kseg[i] = mk_dugme(g_kip_blok, i * 500, 70, 468, 170, kseg_cb, i);
 		g_kseg_ad[i] = etiket(g_kseg[i], f_k40, 0, i ? "Mobil" : "Sunucu");
 		lv_obj_set_pos(g_kseg_ad[i], 32, 36);
-		g_kseg_alt[i] = etiket(g_kseg[i], f_26, 0, i ? "%95'e kadar" : "%50–62, pil ömrü");
+		g_kseg_alt[i] = etiket(g_kseg[i], f_26, 0, i ? "%90–95 · taşınırken" : "%50–62 · pil ömrü için");
 		lv_obj_set_pos(g_kseg_alt[i], 32, 102);
 	}
 	g_kip_onay = kutu(g_kip_blok, KART_W, 250, 0, 36);
@@ -1852,7 +3502,7 @@ static void pil_sayfa_kur(int W)
 	g_kip_vaz_et = etiket(g_kip_vaz, f_k40, 0, "Vazgeç");
 	lv_obj_center(g_kip_vaz_et);
 	g_kip_not = mk_et(g_kip_blok, f_28, 1,
-			  "Sunucu'ya dönünce pil kendiliğinden inmez; Mobil'de uzun süre prizdeyse Sunucu önerilir.");
+			  "Sunucu kipi şarjı durdurur, pili boşaltmaz; pil pilde çalışınca iner.");
 	lv_label_set_long_mode(g_kip_not, LV_LABEL_LONG_WRAP);
 	lv_obj_set_width(g_kip_not, KART_W);
 	lv_obj_set_pos(g_kip_not, 0, 260);
@@ -1865,9 +3515,11 @@ static void sayfalar_kur(int W)
 
 	ayarlar_kur(W);
 	pil_sayfa_kur(W);
+	usb_sayfa_kur(W);
 	g_surum_uname[0] = 0;
 	if (uname(&u) == 0)
 		snprintf(g_surum_uname, sizeof(g_surum_uname), "%.64s", u.release);
+	sistem_sayfa_kur(W);
 }
 
 /* ---- sayfa icerigi */
@@ -1917,25 +3569,25 @@ static void pil_sayfa_yenile(void)
 
 		kapsama = guc_ort(mono64(), &mw, &ma);
 		w_yazi(anlik, b, sizeof(b));
-		satir(n++, "Anlık güç (~10 sn)", b);
+		satir(n++, "Anlık güç (10 sn ort.)", b);
 		if (kapsama >= 20000) {
 			int km = g_p.kalan_var ? g_p.kalan_mah : g_p.yuzde * kap / 100;
 			long dk = kalan_dk(km, mw);
 
 			w_yazi(mw, b, sizeof(b));
-			satir(n++, "5 dk ortalama", b);
+			satir(n++, "Son 5 dk ortalaması", b);
 			if (dk >= 0) {
 				sure_yazi(dk, c, sizeof(c));
 				snprintf(d, sizeof(d), "~%.60s", c);
 			} else {
 				snprintf(d, sizeof(d), "—");
 			}
-			satir(n++, "Kalan süre (≈ tahmin)", d);
+			satir(n++, "Kalan süre (şu anki kullanımla)", d);
 		} else {
-			satir(n++, "5 dk ortalama", "ölçülüyor…");
-			satir(n++, "Kalan süre (≈ tahmin)", "ölçülüyor…");
+			satir(n++, "Son 5 dk ortalaması", "ölçülüyor…");
+			satir(n++, "Kalan süre (şu anki kullanımla)", "ölçülüyor…");
 		}
-		yazi_if(g_pg_ipucu, "≈ ve ~ : son 5 dk ortalama güce göre tahmindir, ölçüm değildir.");
+		yazi_if(g_pg_ipucu, "Kalan süre tahmindir: şu anki kullanım (son 5 dk ortalaması) sürerse pilin yetmesi beklenen süre. Kullanım değişirse süre de değişir.");
 	} else {
 		int anlik = g_ema_ok ? yuvarla(g_ema_mw) : (int)((int64_t)g_p.mv * g_p.ibat / 1000);
 		int mamp = g_ema_ok ? yuvarla(g_ema_ma) : g_p.ibat;
@@ -1946,7 +3598,7 @@ static void pil_sayfa_yenile(void)
 		if (sn == 2 && g_p.kip) {
 			long dk = hedef_dk(&g_p, -mamp);
 
-			snprintf(c, sizeof(c), "Hedefe kalan (%%%d, ≈ tahmin)", hedef_yuzde(g_p.kip));
+			snprintf(c, sizeof(c), "Hedefe kalan süre (%%%d, tahmin)", hedef_yuzde(g_p.kip));
 			if (dk > 0) {
 				sure_yazi(dk, d, sizeof(d));
 				snprintf(b, sizeof(b), "~%s", d);
@@ -1955,15 +3607,16 @@ static void pil_sayfa_yenile(void)
 			}
 			satir(n++, c, b);
 		}
-		satir(n++, "Sistem tüketimi", "harici güçte ölçülemiyor");
 		while (n < 3)
 			satir(n++, NULL, NULL);
-		yazi_if(g_pg_ipucu, "Harici güçteyken pil dışındaki tüketim ölçülemez; yazılan güç yalnız pile giren ya da çıkandır.");
+		yazi_if(g_pg_ipucu, "Harici güçte sistem tüketimi ölçülemez; gösterilen: pile giren/çıkan güç.");
 	}
 	if (g_p.kip)
 		lv_obj_remove_flag(g_kip_blok, LV_OBJ_FLAG_HIDDEN);
 	else
 		lv_obj_add_flag(g_kip_blok, LV_OBJ_FLAG_HIDDEN);
+	yazi_if(g_kip_not, g_p.kip == 2 ? "Mobil kip pili %90–95'e kadar doldurur. Uzun süre prizdeyse Sunucu kipi pil ömrü için daha iyidir."
+					: "Sunucu kipi şarjı durdurur, pili boşaltmaz; pil pilde çalışınca iner.");
 	kseg_boya();
 }
 
@@ -1983,9 +3636,9 @@ static void ayar_sayfa_yenile(void)
 		snprintf(b, sizeof(b), "%s", g_w.bagli ? "Bağlı" : "Bağlı değil");
 	yazi_if(g_ay_wifi_v, b);
 	uptime_yazi(uptime_sn(), u, sizeof(u));
-	snprintf(b, sizeof(b), "Çekirdek: %s\nKabuk: %s\nÇalışma süresi: %s", g_surum_uname[0] ? g_surum_uname : "—",
-		 KABUK_SURUM, u);
+	snprintf(b, sizeof(b), "Çalışma süresi %s · %s", u, KABUK_SURUM);
 	yazi_if(g_ay_sys, b);
+	kilit_ayar_boya();
 }
 
 static void sayfa_yenile(void)
@@ -1994,6 +3647,8 @@ static void sayfa_yenile(void)
 		pil_sayfa_yenile();
 	else if (g_sayfa == 1)
 		ayar_sayfa_yenile();
+	else if (g_sayfa == 4)
+		sistem_sayfa_yenile();
 }
 
 static void sayfa_tema(void)
@@ -2012,6 +3667,10 @@ static void sayfa_tema(void)
 		yazi_renk(g_ra[i], t->sayfa_alt);
 	lv_obj_set_style_bg_color(g_pg_ayar, lv_color_hex(t->zemin), 0);
 	lv_obj_set_style_bg_color(g_pg_pil, lv_color_hex(t->zemin), 0);
+	lv_obj_set_style_bg_color(g_pg_sis, lv_color_hex(t->zemin), 0);
+	kilit_ust_boya();
+	kilit_ayar_boya();
+	usb_boya();
 	yazi_renk(g_pg_durum, t->vurgu);
 	lv_obj_set_style_bg_color(g_slider2, lv_color_hex(t->pasif), LV_PART_MAIN);
 	lv_obj_set_style_bg_color(g_slider2, lv_color_hex(t->vurgu), LV_PART_INDICATOR);
@@ -2032,8 +3691,8 @@ static void sayfa_tema(void)
 
 static void arayuz_kur(void)
 {
-	static const char *ad[3] = { "Kablosuz ekran", "Modem modu", "Ayarlar" };
-	static const char *alt[3] = { "Win+K ile yansıt", "SIM ile internet paylaş", "Parlaklık, Wi-Fi, sistem" };
+	static const char *ad[4] = { "Kablosuz ekran", "Modem modu", "Ayarlar", "USB önyükleme" };
+	static const char *alt[4] = { "Win+K ile yansıt", "SIM ile internet paylaş", "Parlaklık, Wi-Fi, sistem", "imaj yok" };
 	lv_obj_t *top = lv_layer_top(), *ust;
 	int W = (int)lv_display_get_horizontal_resolution(g_disp), i;
 
@@ -2075,16 +3734,18 @@ static void arayuz_kur(void)
 	lv_obj_add_event_cb(g_pil_alan, ust_pil_cb, LV_EVENT_CLICKED, NULL);
 
 	/* baslik + tarih */
-	g_baslik = etiket(g_scr, f_k64, 0, "Kara Kutu");
-	lv_obj_set_pos(g_baslik, KENAR, 190);
-	g_tarih = etiket(g_scr, f_34, 0, "");
-	lv_obj_set_pos(g_tarih, KENAR, 280);
+	g_baslik = etiket(g_scr, f_k120, 0, "--:--");
+	lv_obj_set_pos(g_baslik, KENAR, 140);
+	g_tarih = etiket(g_scr, f_46, 0, "");
+	lv_obj_set_pos(g_tarih, KENAR + 4, 296);
 
-	/* uc kart */
-	for (i = 0; i < 3; i++) {
-		kart_kur(g_scr, &g_kart[i], i, ad[i], alt[i], i < 2);
+	/* dort kart */
+	for (i = 0; i < 4; i++) {
+		kart_kur(g_scr, &g_kart[i], i, ad[i], alt[i], i < 2 || i == 3);
 		lv_obj_set_pos(g_kart[i].k, KENAR, 400 + i * (KART_H + 32));
 	}
+	lv_label_set_text(g_kart[3].pill_et, "Açık");
+	lv_obj_add_flag(g_kart[3].pill, LV_OBJ_FLAG_HIDDEN);
 
 	/* durum seridi */
 	g_serit = kutu(g_scr, KART_W, 84, 0, 42);
@@ -2131,6 +3792,8 @@ static void arayuz_kur(void)
 	lv_obj_set_pos(g_wifi_et, KENAR, 600);
 	g_tut = kutu(g_panel, 180, 14, 0, 7);
 	lv_obj_align(g_tut, LV_ALIGN_BOTTOM_MID, 0, -36);
+
+	kilit_kur(W);	/* en ustte: panel ve toast'in da ustunde */
 }
 
 static void cubuk_boya(void)
@@ -2166,7 +3829,7 @@ static void tema_uygula(void)
 	lv_obj_set_style_border_color(g_pil_govde, lv_color_hex(t->sayfa_alt), 0);
 	lv_obj_set_style_bg_color(g_pil_govde, lv_color_hex(bar), 0);
 	lv_obj_set_style_bg_color(g_pil_uc, lv_color_hex(t->sayfa_alt), 0);
-	for (i = 0; i < 3; i++) {
+	for (i = 0; i < 4; i++) {
 		struct kart *k = &g_kart[i];
 
 		lv_obj_set_style_bg_color(k->k, lv_color_hex(t->kart[i]), 0);
@@ -2184,6 +3847,7 @@ static void tema_uygula(void)
 		}
 		lv_obj_invalidate(k->simge);
 	}
+	usb_kart_boya();
 	lv_obj_set_style_bg_color(g_serit, lv_color_hex(t->serit_bg), 0);
 	yazi_renk(g_serit_et, t->sayfa_alt);
 	lv_obj_set_style_bg_color(g_toast, lv_color_hex(t->toast_bg), 0);
@@ -2318,6 +3982,8 @@ static void uyanik_sil(void)
 /* ---------------------------------------------------------------- 1 sn'lik is */
 static int g_dk = -1;
 static unsigned g_tur;
+static lv_timer_t *g_tik_t;
+static int g_fb_uyari;	/* karanlikta fb'ye baska birinin yazdigi: gunluge en cok 5 kez */
 
 static void tik_cb(lv_timer_t *t)
 {
@@ -2332,27 +3998,47 @@ static void tik_cb(lv_timer_t *t)
 	if (pasif != g_pasif) {
 		g_pasif = pasif;
 		lv_display_enable_invalidation(g_disp, !pasif);
-		if (!pasif) {	/* uyanis: her seyi yeniden ciz, olcumleri tazele */
+		lv_timer_set_period(g_tik_t, pasif ? TIK_PASIF_MS : TIK_AKTIF_MS);
+		if (pasif) {	/* karardi: fb siyah (eski kare / konsol yazisi uyanista gorunmesin), kilit kurulur */
+			konsol_denetle();
+			kilit_kilitle();
+			fb_siyah();
+			g_fb_uyari = 0;
+		} else {	/* uyanis: konsol grafik kipte mi, her seyi yeniden ciz, olcumleri tazele */
+			if (konsol_denetle() || fb_siyah_degil())
+				fprintf(stderr, "kk-kabuk: uyanista fb ya da konsol kirliydi, yeniden cizildi\n");
 			lv_obj_invalidate(lv_screen_active());
 			lv_obj_invalidate(lv_layer_top());
+			lv_refr_now(g_disp);
 			g_dk = -1;
 			g_son_sensor = 0;
+			g_ub_son_ms = 0;
 		}
+	} else if (pasif && ask == 0 && g_fb_uyari < 5 && (konsol_denetle() || fb_siyah_degil())) {
+		/* karanlikta fb'ye ya da konsola baska biri yazdi: tekrar siyaha al, gunluge yaz (tani) */
+		fprintf(stderr, "kk-kabuk: karanlikta fb/konsol degisti, siyaha alindi\n");
+		g_fb_uyari++;
+		fb_siyah();
 	}
 	/* girdi taramasi: isik varken 2 sn'de bir, kapaliyken 10 sn'de bir */
-	if (++g_tur % (pasif ? 10 : 2) == 0)
+	if (++g_tur % (pasif ? (10000 / TIK_PASIF_MS) : 2) == 0)
 		girdi_tara();
 	par_kalici_tik(mono_ms());	/* surukleme bittikten 5 sn sonra tek yazma */
 	kip_zaman(mono_ms());
+	usb_toplama();	/* cocuk islem karanlikta da toplanir (zombi kalmaz) */
+	usb_onay_zaman(mono_ms());
 	if (pasif)
 		return;	/* isik kapali / askida: cizim, etiket ve sensor yok */
+	usb_tik();
 	zaman_yaz(zt, saat, sizeof(saat), tarih, sizeof(tarih));
 	dk = (int)((zt / 60) & 0x7fffffff);
 	if (dk != g_dk) {
 		g_dk = dk;
 		yazi_if(g_saat, saat);
+		yazi_if(g_baslik, saat);
 		yazi_if(g_tarih, tarih);
 	}
+	kilit_tik(saat, tarih);
 	if (up - g_son_sensor >= (g_sayfa ? SAYFA_ARALIK_SN : (g_panel_y > -PANEL_H ? 5 : 30))) {
 		int pil_de = g_sayfa || up - g_son_pil >= 30 || !g_son_pil;
 
@@ -2371,7 +4057,7 @@ static int g_dn, g_dh;
 
 static int dene(void)
 {
-	static const uint32_t k_tr[] = { 0xE7, 0x11F, 0x131, 0x130, 0xF6, 0x15F, 0xFC, 0xC7, 0x11E, 0xD6, 0x15E, 0xDC, 0x2212, 0x203A, 0xB7, 0xB0, 0x26A1, 0x2248, 0x2039, 0x2013 };
+	static const uint32_t k_tr[] = { 0xE7, 0x11F, 0x131, 0x130, 0xF6, 0x15F, 0xFC, 0xC7, 0x11E, 0xD6, 0x15E, 0xDC, 0x2212, 0x203A, 0xB7, 0xB0, 0x26A1, 0x2248, 0x2039, 0x2013, 0x2026 };
 	int dbm = 0, soluk, i, v, onceki = -1;
 	struct wifi w;
 	struct pil p;
@@ -2565,11 +4251,241 @@ static int dene(void)
 			DENE(0, "gecici dizin");
 		}
 	}
+	/* USB onyukleme: ad dogrulama, .ad, boyut, durum, argv, tarama */
+	{
+		char dir[] = "/tmp/kkusbdeneXXXXXX", y[300], o[200], tmp[200];
+		const char *av[6];
+		struct usb_imaj l[USB_IMAJ_MAX];
+		struct usb_dur d;
+		FILE *f;
+		int n, i;
+		struct stat st;
+
+		DENE(usb_ad_gecerli("Win-PE_1.2.img") && usb_ad_gecerli("a.img") && usb_ad_gecerli("A.b-c_d.img"), "usb ad: gecerli");
+		DENE(!usb_ad_gecerli("") && !usb_ad_gecerli(".img") && !usb_ad_gecerli(".x.img") && !usb_ad_gecerli("a..img"),
+		     "usb ad: bos/nokta/..");
+		DENE(!usb_ad_gecerli("a/b.img") && !usb_ad_gecerli("../a.img") && !usb_ad_gecerli("a b.img") && !usb_ad_gecerli("a.iso") &&
+			     !usb_ad_gecerli("a.img\n") && !usb_ad_gecerli("a;b.img") && !usb_ad_gecerli("a$b.img") && !usb_ad_gecerli(NULL),
+		     "usb ad: ayirici/uzanti/NULL");
+		DENE(!usb_ad_gecerli("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.img"),
+		     "usb ad: cok uzun");
+
+		usb_ad_metni("  Windows PE \t \nikinci satir", o, sizeof(o));
+		DENE(!strcmp(o, "Windows PE"), "usb .ad: bas/son kirpma + tek satir");
+		usb_ad_metni("abcdefghijklmnopqrstuvwxyz0123456789ABCDEF", o, sizeof(o));
+		DENE(strlen(o) == 32 && !strncmp(o, "abcdefghij", 10), "usb .ad: 32 bayt siniri");
+		usb_ad_metni("a\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F\xC4\x9F",
+			     o, sizeof(o));
+		DENE(strlen(o) == 31 && ((unsigned char)o[30] == 0x9F), "usb .ad: UTF-8 ortasindan kesilmez");
+		usb_ad_metni("\n", o, sizeof(o));
+		DENE(o[0] == 0, "usb .ad: bos satir -> bos");
+
+		usb_boyut_yazi(28900000000LL, o, sizeof(o));
+		DENE(!strcmp(o, "28,9 GB"), "usb boyut: 28,9 GB");
+		usb_boyut_yazi(1000000000LL, o, sizeof(o));
+		DENE(!strcmp(o, "1,0 GB"), "usb boyut: 1,0 GB");
+		usb_boyut_yazi(500000000LL, o, sizeof(o));
+		DENE(!strcmp(o, "500 MB"), "usb boyut: MB");
+		usb_boyut_yazi(1536LL, o, sizeof(o));
+		DENE(!strcmp(o, "2 KB"), "usb boyut: KB");
+
+		DENE(usb_yalniz_mi("onyukleme x.img yalniz_msc=1 2026") && !usb_yalniz_mi("onyukleme x.img yalniz_msc=0 2026") &&
+			     !usb_yalniz_mi("ag 2026") && !usb_yalniz_mi(NULL),
+		     "usb durum dosyasi: yalniz_msc");
+		usb_son_satir("kk-usb-kip: istek\nHATA: UDC ayrilamadi\n\n", o, sizeof(o));
+		DENE(!strcmp(o, "UDC ayrilamadi"), "usb arac cikti: son dolu satir, HATA: atilir");
+		usb_son_satir("", o, sizeof(o));
+		DENE(o[0] == 0, "usb arac cikti: bos");
+
+		if (mkdtemp(dir)) {
+			setenv("KK_KABUK_KOK", dir, 1);
+			setenv("KK_KABUK_USB_KIP", "/yok/kk-usb-kip", 1);
+			DENE(usb_tara(l, USB_IMAJ_MAX) == 0, "usb tara: dizin yok -> 0");
+			snprintf(y, sizeof(y), "%s/var", dir); mkdir(y, 0755);
+			snprintf(y, sizeof(y), "%s/var/lib", dir); mkdir(y, 0755);
+			snprintf(y, sizeof(y), "%s/var/lib/kk-onyukleme", dir); mkdir(y, 0755);
+			DENE(usb_tara(l, USB_IMAJ_MAX) == 0, "usb tara: bos dizin -> 0");
+			/* gecerli: b.img (1024), a.img (2048) + a.ad; gecersiz: c.img (1000), d.txt, .gizli.img, e.img symlink, f.img bos */
+			snprintf(y, sizeof(y), "%s/var/lib/kk-onyukleme/b.img", dir);
+			f = fopen(y, "w"); if (f) { char z[1024] = { 0 }; fwrite(z, 1, sizeof(z), f); fclose(f); }
+			snprintf(y, sizeof(y), "%s/var/lib/kk-onyukleme/a.img", dir);
+			f = fopen(y, "w"); if (f) { char z[2048] = { 0 }; fwrite(z, 1, sizeof(z), f); fclose(f); }
+			snprintf(y, sizeof(y), "%s/var/lib/kk-onyukleme/a.ad", dir);
+			f = fopen(y, "w"); if (f) { fputs("  Windows PE  \n", f); fclose(f); }
+			snprintf(y, sizeof(y), "%s/var/lib/kk-onyukleme/c.img", dir);
+			f = fopen(y, "w"); if (f) { char z[1000] = { 0 }; fwrite(z, 1, sizeof(z), f); fclose(f); }
+			snprintf(y, sizeof(y), "%s/var/lib/kk-onyukleme/d.txt", dir);
+			f = fopen(y, "w"); if (f) { fputs("x", f); fclose(f); }
+			snprintf(y, sizeof(y), "%s/var/lib/kk-onyukleme/.gizli.img", dir);
+			f = fopen(y, "w"); if (f) { char z[512] = { 0 }; fwrite(z, 1, sizeof(z), f); fclose(f); }
+			snprintf(y, sizeof(y), "%s/var/lib/kk-onyukleme/f.img", dir);
+			f = fopen(y, "w"); if (f) fclose(f);
+			snprintf(tmp, sizeof(tmp), "%s/var/lib/kk-onyukleme/a.img", dir);
+			snprintf(y, sizeof(y), "%s/var/lib/kk-onyukleme/e.img", dir);
+			if (symlink(tmp, y)) { /* sembolik baglanti sinamasi */ }
+			n = usb_tara(l, USB_IMAJ_MAX);
+			DENE(n == 2, "usb tara: yalniz gecerli duz dosyalar (2)");
+			DENE(n == 2 && !strcmp(l[0].ad, "a.img") && !strcmp(l[1].ad, "b.img"), "usb tara: alfabetik, ilk = varsayilan");
+			DENE(n == 2 && !strcmp(l[0].gor, "Windows PE") && !strcmp(l[1].gor, "b.img"), "usb tara: .ad varsa gorunen ad, yoksa dosya adi");
+			DENE(n == 2 && l[0].boyut == 2048 && l[1].boyut == 1024, "usb tara: boyutlar");
+			for (i = 0; i < 6; i++) {
+				snprintf(y, sizeof(y), "%s/var/lib/kk-onyukleme/z%d.img", dir, i);
+				f = fopen(y, "w"); if (f) { char z[512] = { 0 }; fwrite(z, 1, sizeof(z), f); fclose(f); }
+			}
+			DENE(usb_tara(l, USB_IMAJ_MAX) == 4, "usb tara: en cok 4 satir");
+			DENE(usb_tara(l, 1) == 1 && !strcmp(l[0].ad, "a.img"), "usb tara: sinir 1");
+
+			/* durum: configfs baglantisi + lun dosyasi + udc durumu + durum dosyasi */
+			usb_durum_oku(&d);
+			DENE(!d.msc && !d.bagli && !d.yalniz && !d.dosya[0] && !usb_acik(&d), "usb durum: dosya yok -> kapali");
+			{
+				static const char *ag[] = { "/sys", "/sys/kernel", "/sys/kernel/config", "/sys/kernel/config/usb_gadget",
+					"/sys/kernel/config/usb_gadget/kk", "/sys/kernel/config/usb_gadget/kk/configs",
+					"/sys/kernel/config/usb_gadget/kk/configs/c.1", "/sys/kernel/config/usb_gadget/kk/functions",
+					"/sys/kernel/config/usb_gadget/kk/functions/mass_storage.usb0",
+					"/sys/kernel/config/usb_gadget/kk/functions/mass_storage.usb0/lun.0", "/sys/class", "/sys/class/udc",
+					"/sys/class/udc/fake.dwc3", "/run" };
+				for (i = 0; i < (int)(sizeof(ag) / sizeof(ag[0])); i++) {
+					snprintf(y, sizeof(y), "%s%s", dir, ag[i]);
+					mkdir(y, 0755);
+				}
+			}
+			snprintf(y, sizeof(y), "%s/sys/kernel/config/usb_gadget/kk/functions/mass_storage.usb0/lun.0/file", dir);
+			f = fopen(y, "w"); if (f) { fputs("/var/lib/kk-onyukleme/a.img\n", f); fclose(f); }
+			usb_durum_oku(&d);
+			DENE(!d.msc && !usb_acik(&d), "usb durum: baglanti yoksa kapali (dosya yazili olsa da)");
+			snprintf(tmp, sizeof(tmp), "%s/sys/kernel/config/usb_gadget/kk/functions/mass_storage.usb0", dir);
+			snprintf(y, sizeof(y), "%s/sys/kernel/config/usb_gadget/kk/configs/c.1/mass_storage.usb0", dir);
+			if (symlink(tmp, y)) { /* baglanti */ }
+			snprintf(y, sizeof(y), "%s/sys/class/udc/fake.dwc3/state", dir);
+			f = fopen(y, "w"); if (f) { fputs("not attached\n", f); fclose(f); }
+			usb_durum_oku(&d);
+			DENE(d.msc && usb_acik(&d) && !d.bagli && !strcmp(usb_taban(d.dosya), "a.img"), "usb durum: acik, baglanti bekleniyor");
+			f = fopen(y, "w"); if (f) { fputs("configured\n", f); fclose(f); }
+			snprintf(y, sizeof(y), "%s/run/kk-usb-kip.durum", dir);
+			f = fopen(y, "w"); if (f) { fputs("onyukleme a.img yalniz_msc=1 2026-12-20T00:00:00Z\n", f); fclose(f); }
+			usb_durum_oku(&d);
+			DENE(d.msc && d.bagli && d.yalniz, "usb durum: bilgisayar bagli, yalniz disk");
+			usb_metin(&d, 0, "", "Windows PE", o, sizeof(o));
+			DENE(!strcmp(o, "Açık: Windows PE (bilgisayar bağlı)"), "usb metin: acik + bagli");
+			d.bagli = 0;
+			usb_metin(&d, 0, "", "Windows PE", o, sizeof(o));
+			DENE(!strcmp(o, "Açık: Windows PE (bağlantı bekleniyor)"), "usb metin: acik + bekleniyor");
+			usb_metin(&d, 1, "", "x", o, sizeof(o));
+			DENE(!strcmp(o, "Açılıyor…"), "usb metin: acilirken");
+			usb_metin(&d, 0, "UDC ayrilamadi", "x", o, sizeof(o));
+			DENE(!strcmp(o, "Hata: UDC ayrilamadi"), "usb metin: hata onceliklidir");
+			memset(&d, 0, sizeof(d));
+			usb_metin(&d, 0, "", "x", o, sizeof(o));
+			DENE(!strcmp(o, "Kapalı"), "usb metin: kapali");
+
+			DENE(usb_argv_kur(av, 1, "a.img", 0) == 3 && !strcmp(av[0], "/yok/kk-usb-kip") && !strcmp(av[1], "onyukleme") &&
+				     !strcmp(av[2], "a.img") && !av[3],
+			     "usb argv: onyukleme <ad>");
+			DENE(usb_argv_kur(av, 1, "a.img", 1) == 4 && !strcmp(av[3], "yalniz-msc") && !av[4], "usb argv: yalniz-msc");
+			DENE(usb_argv_kur(av, 2, "", 0) == 2 && !strcmp(av[1], "ag") && !av[2], "usb argv: ag");
+			DENE(usb_argv_kur(av, 1, "../x.img", 0) < 0 && usb_argv_kur(av, 1, "x.sh", 0) < 0 && usb_argv_kur(av, 1, "a b.img", 0) < 0,
+			     "usb argv: gecersiz ad reddi");
+			DENE(usb_argv_kur(av, 3, "a.img", 0) < 0, "usb argv: bilinmeyen tur reddi");
+			unsetenv("KK_KABUK_USB_KIP");
+			DENE(usb_argv_kur(av, 2, "", 0) == 2 && !strcmp(av[0], "/usr/local/sbin/kk-usb-kip"), "usb argv: varsayilan arac yolu");
+			unsetenv("KK_KABUK_KOK");
+			DENE(!strcmp(usb_yol(o, sizeof(o), "/sys/class/udc"), "/sys/class/udc"), "usb yol: varsayilan kok bos");
+			snprintf(tmp, sizeof(tmp), "rm -rf %s", dir);
+			if (system(tmp)) { /* gecici dizin */ }
+			(void)st;
+		} else {
+			DENE(0, "usb gecici dizin");
+		}
+	}
 	/* UI yokken guvenli (dene modunda nesne yok) */
 	toast_goster("x");
 	kip_vazgec();
 	kip_iste(2);
 	DENE(g_kip_bek == 0, "kip_iste: arayuz yokken etkisiz");
+
+	/* G125: SHA-256 (RFC 6234 vektorleri) + kilit ozeti */
+	{
+		char h[65], o2[65], tuz[17], oz[65];
+		int et, pv;
+		struct kilit_say ks = { 0, 0, 0 };
+		char sm[640];
+		struct sistem si;
+		long long tk, mk;
+
+		sha256_hex("", 0, h);
+		DENE(!strcmp(h, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"), "sha256: bos");
+		sha256_hex("abc", 3, h);
+		DENE(!strcmp(h, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), "sha256: abc");
+		sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq", 56, h);
+		DENE(!strcmp(h, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"), "sha256: 56 bayt (iki blok dolgusu)");
+		kilit_ozet("a1b2c3d4e5f60718", "4821", h);
+		DENE(!strcmp(h, "475a442e2865418f26fffff03fb133d9975c8d03d64f4561d3e1a224307d34d0"), "kilit ozet: tuz+pin (sha256sum ile ayni)");
+		kilit_ozet("a1b2c3d4e5f60718", "12345678", h);
+		DENE(!strcmp(h, "9838b4096a98f9f57c6a5eb6f2c0be4df9455190833bbfcec5879db17d4e4c6a"), "kilit ozet: 8 hane");
+		kilit_ozet("a1b2c3d4e5f60719", "4821", o2);
+		kilit_ozet("a1b2c3d4e5f60718", "4821", h);
+		DENE(strcmp(h, o2) != 0, "kilit ozet: tuz degisince ozet degisir");
+		DENE(hex_mi("a1b2c3d4e5f60718", 16) && !hex_mi("A1B2C3D4E5F60718", 16) && !hex_mi("a1b2", 16) && !hex_mi("g1b2c3d4e5f60718", 16),
+		     "hex_mi");
+		DENE(kilit_tuz_uret(tuz) == 0 && hex_mi(tuz, 16), "kilit tuz: 16 hex");
+		DENE(kilit_tuz_uret(oz) == 0 && strcmp(tuz, oz) != 0, "kilit tuz: iki cagri farkli");
+
+		/* dosya ayristirma */
+		kilit_ayrisitir("", &et, tuz, oz, &pv);
+		DENE(!et && !pv, "kilit dosya: bos = kapali, PIN yok");
+		kilit_ayrisitir("ETKIN=1\n", &et, tuz, oz, &pv);
+		DENE(et && !pv, "kilit dosya: acik, PIN yok");
+		kilit_ayrisitir("ETKIN=1\nTUZ=a1b2c3d4e5f60718\nOZET=475a442e2865418f26fffff03fb133d9975c8d03d64f4561d3e1a224307d34d0\n", &et, tuz, oz, &pv);
+		DENE(et && pv && !strcmp(tuz, "a1b2c3d4e5f60718") && !strncmp(oz, "475a442e", 8) && strlen(oz) == 64, "kilit dosya: acik + PIN");
+		kilit_ayrisitir("ETKIN=0\nTUZ=a1b2c3d4e5f60718\nOZET=475a\n", &et, tuz, oz, &pv);
+		DENE(!et && !pv && !tuz[0], "kilit dosya: kisa ozet = PIN yok");
+		kilit_ayrisitir("ETKIN=2\nTUZ=zz\n", &et, tuz, oz, &pv);
+		DENE(!et && !pv, "kilit dosya: bozuk deger = kapali");
+
+		/* yanlis sayaci + bekleme */
+		DENE(kilit_bekle_sn(&ks, 1000) == 0, "kilit: bekleme yok");
+		for (i = 0; i < KILIT_HAK - 1; i++)
+			DENE(kilit_yanlis_isle(&ks, 1000) == 0 && kilit_bekle_sn(&ks, 1000) == 0, "kilit: ilk 4 yanlista bekleme yok");
+		DENE(kilit_yanlis_isle(&ks, 1000) == 1, "kilit: 5. yanlista bekleme baslar");
+		DENE(kilit_bekle_sn(&ks, 1000) == 30 && kilit_bekle_sn(&ks, 16000) == 15 && kilit_bekle_sn(&ks, 30999) == 1,
+		     "kilit: 30 sn geri sayim");
+		DENE(kilit_bekle_sn(&ks, 31000) == 0 && kilit_bekle_sn(&ks, 40000) == 0, "kilit: bekleme biter");
+		DENE(kilit_yanlis_isle(&ks, 40000) == 0, "kilit: sayac sifirlandi");
+		ks.yanlis = 0; ks.bekliyor = 1; ks.bitis = 5;	/* mono_ms sarmasi: 2^32 civari */
+		DENE(kilit_bekle_sn(&ks, 0xFFFFFF00u) == 1, "kilit: zaman sarmasi");
+
+		/* sistem sayfasi ayristiricilari */
+		DENE(meminfo_ayrisitir("MemTotal:        3898920 kB\nMemFree:  100 kB\nMemAvailable:    2500000 kB\n", &tk, &mk) && tk == 3898920 &&
+			     mk == 2500000,
+		     "meminfo");
+		DENE(!meminfo_ayrisitir("MemTotal: 5 kB\n", &tk, &mk), "meminfo: MemAvailable yok");
+		DENE(yuk_ayrisitir("0.52 0.40 0.31 1/234 5678\n", sm, sizeof(sm)) && !strcmp(sm, "0,52 0,40 0,31"), "loadavg");
+		DENE(!yuk_ayrisitir("x y z\n", sm, sizeof(sm)) && !yuk_ayrisitir("0.5 0.4\n", sm, sizeof(sm)), "loadavg: bozuk");
+		memset(&si, 0, sizeof(si));
+		si.up_sn = 3 * 3600 + 5 * 60;
+		snprintf(si.imaj, sizeof(si.imaj), "21");
+		snprintf(si.cekirdek, sizeof(si.cekirdek), "6.12.117-kk");
+		si.soc_var = 1; si.soc_c = 47;
+		si.pil_var = 1; si.pil_c10 = 312;
+		snprintf(si.yuk, sizeof(si.yuk), "0,52 0,40 0,31");
+		si.bel_top_kb = 3898920; si.bel_mus_kb = 2500000;
+		si.disk_top = 21000000000LL; si.disk_bos = 14500000000LL;
+		sistem_metin(&si, sm, sizeof(sm));
+		DENE(strstr(sm, "Çalışma süresi: 3 sa 5 dk") && strstr(sm, "Günlük imaj: 21") && strstr(sm, "Çekirdek: 6.12.117-kk") &&
+			     strstr(sm, "SoC sıcaklığı: 47 °C") && strstr(sm, "Pil sıcaklığı: 31,2 °C") &&
+			     strstr(sm, "Yük ortalaması (1 / 5 / 15 dk): 0,52 0,40 0,31") && strstr(sm, "Bellek (boş / toplam): 2,6 GB / 4,0 GB") &&
+			     strstr(sm, "Kök disk (boş / toplam): 14,5 GB / 21,0 GB"),
+		     "sistem metni: tam");
+		si.soc_var = 0; si.pil_var = 0; si.bel_top_kb = -1; si.disk_top = -1; si.imaj[0] = 0;
+		sistem_metin(&si, sm, sizeof(sm));
+		DENE(strstr(sm, "SoC sıcaklığı: —") && strstr(sm, "Pil sıcaklığı: —") && strstr(sm, "Bellek (boş / toplam): —") &&
+			     strstr(sm, "Kök disk (boş / toplam): —"),
+		     "sistem metni: eksik veri '—'");
+		si.pil_var = 1; si.pil_c10 = -35;
+		sistem_metin(&si, sm, sizeof(sm));
+		DENE(strstr(sm, "Pil sıcaklığı: −3,5 °C"), "sistem metni: eksi sicaklik");
+	}
 
 	/* Turkce glifler (normal + kalin yazi tipi) */
 	for (v = 0; v < 2; v++)
@@ -2648,13 +4564,14 @@ int main(int argc, char **argv)
 
 	g_ti = tema_oku();
 	g_par_kalici = par_dosya_oku();
+	kilit_yukle();
 	arayuz_kur();
 	tema_uygula();
 	g_pasif = drm_askida() || parlak_oku() == 0;
 	if (g_pasif)
 		lv_display_enable_invalidation(g_disp, false);
 	girdi_tara();
-	lv_timer_create(tik_cb, 1000, NULL);
+	g_tik_t = lv_timer_create(tik_cb, TIK_AKTIF_MS, NULL);
 	tik_cb(NULL);	/* ilk degerler */
 
 	if (konsol)

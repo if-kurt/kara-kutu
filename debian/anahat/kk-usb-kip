@@ -1,0 +1,100 @@
+#!/bin/sh
+# kk-usb-kip: USB gadget kipi (G124). Acilista her zaman NCM (initramfs init kurar); bu arac yalniz kullanici istediginde degistirir.
+#   kk-usb-kip durum
+#   kk-usb-kip ag                               -> yalniz NCM (MSC islevi kaldirilir, dosya kapanir)
+#   kk-usb-kip onyukleme <ad.img> [yalniz-msc]  -> NCM + salt okunur MSC (bilesik); yalniz-msc: NCM cikarilir, SURE sn sonra ag'a doner
+# Imaj yalniz $DIZIN altindan, duz dosya, ad [A-Za-z0-9._-]+.img. LUN: ro=1 removable=1 cdrom=0 (hedef PC imaji degistiremez).
+# UDC ayir/bagla; her adim geri okunur; hata olursa ag'a donulur. Her degisiklik journal'a (kk-usb-kip) yazilir.
+# SSH (NCM) gecis sirasinda koptugu icin is kendini systemd-run ile ayri birimde calistirir.
+set -u
+G=/sys/kernel/config/usb_gadget/kk
+DIZIN=${KK_USB_DIZIN:-/var/lib/kk-onyukleme}
+SURE=${KK_USB_MSC_SURE:-1200}
+MSC=$G/functions/mass_storage.usb0
+C=$G/configs/c.1
+DURUM=/run/kk-usb-kip.durum
+
+log() { logger -t kk-usb-kip -- "$*" 2>/dev/null; echo "kk-usb-kip: $*"; }
+oku() { cat "$1" 2>/dev/null | head -1; }
+yaz() { printf '%s\n' "$2" > "$1" 2>/dev/null; }
+udc_ad() { ls /sys/class/udc 2>/dev/null | head -1; }
+udc_durum() { oku /sys/class/udc/$(udc_ad)/state; }
+durum_yaz() { yaz $DURUM "$*"; }
+
+kullanim() { echo "kullanim: kk-usb-kip durum | ag | onyukleme <ad.img> [yalniz-msc]" >&2; exit 64; }
+
+durum() {
+	k=ag; [ -L $C/mass_storage.usb0 ] && k=onyukleme
+	n=0; [ -L $C/ncm.usb0 ] && n=1
+	f=; [ -d $MSC ] && f=$(oku $MSC/lun.0/file)
+	echo "kip=$k ncm=$n udc=$(oku $G/UDC) durum=$(udc_durum) imaj=${f:-yok} ro=$( [ -d $MSC ] && oku $MSC/lun.0/ro || echo -) son=$(oku $DURUM)"
+}
+
+ayir() { yaz $G/UDC ""; i=0; while [ -n "$(oku $G/UDC)" ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done; [ -z "$(oku $G/UDC)" ]; }
+bagla() { u=$(udc_ad); [ -n "$u" ] || return 1; yaz $G/UDC "$u"; [ "$(oku $G/UDC)" = "$u" ]; }
+
+ag_yap() {
+	ayir || { log "HATA: UDC ayrilamadi"; return 1; }
+	[ -L $C/mass_storage.usb0 ] && rm -f $C/mass_storage.usb0
+	if [ -d $MSC ]; then yaz $MSC/lun.0/file ""; rmdir $MSC 2>/dev/null || log "UYARI: mass_storage.usb0 silinemedi"; fi
+	[ -L $C/ncm.usb0 ] || ln -s $G/functions/ncm.usb0 $C/ || { log "HATA: ncm baglanamadi"; return 1; }
+	bagla || { log "HATA: UDC baglanamadi"; return 1; }
+	[ ! -L $C/mass_storage.usb0 ] && [ -L $C/ncm.usb0 ] || { log "HATA: geri okuma (ag)"; return 1; }
+	systemctl stop kk-usb-kip-geri.timer >/dev/null 2>&1
+	durum_yaz "ag $(date -u +%FT%TZ)"; log "kip ag (yalniz NCM); udc $(udc_durum)"
+}
+
+onyukleme_yap() {
+	ad=$1; yalniz=$2; f=$DIZIN/$ad
+	ayir || { log "HATA: UDC ayrilamadi"; return 1; }
+	[ -d $MSC ] || mkdir $MSC || { log "HATA: mass_storage.usb0 olusturulamadi (cekirdekte yok?)"; bagla; return 1; }
+	yaz $MSC/stall 1
+	yaz $MSC/lun.0/file ""
+	yaz $MSC/lun.0/ro 1; yaz $MSC/lun.0/removable 1; yaz $MSC/lun.0/cdrom 0; yaz $MSC/lun.0/nofua 1
+	yaz $MSC/lun.0/inquiry_string "KaraKutuOnyukleme       1.0 "	# SCSI: satici 8 + urun 16 + surum 4
+	yaz $MSC/lun.0/file "$f"
+	[ "$(oku $MSC/lun.0/ro)" = 1 ] && [ "$(oku $MSC/lun.0/removable)" = 1 ] && [ "$(oku $MSC/lun.0/cdrom)" = 0 ] && [ "$(oku $MSC/lun.0/file)" = "$f" ] \
+		|| { log "HATA: LUN geri okuma (ro=$(oku $MSC/lun.0/ro) file=$(oku $MSC/lun.0/file))"; ag_yap; return 1; }
+	[ -L $C/mass_storage.usb0 ] || ln -s $MSC $C/ || { log "HATA: MSC config'e baglanamadi"; ag_yap; return 1; }
+	[ "$yalniz" = 1 ] && rm -f $C/ncm.usb0
+	bagla || { log "HATA: UDC baglanamadi"; ag_yap; return 1; }
+	if [ "$yalniz" = 1 ]; then
+		systemctl stop kk-usb-kip-geri.timer >/dev/null 2>&1
+		systemd-run --quiet --unit=kk-usb-kip-geri --on-active=$SURE /usr/local/sbin/kk-usb-kip ag >/dev/null 2>&1 \
+			|| log "UYARI: geri donus zamanlayicisi kurulamadi"
+	fi
+	i=0; while [ "$(udc_durum)" != configured ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
+	durum_yaz "onyukleme $ad yalniz_msc=$yalniz $(date -u +%FT%TZ)"
+	log "kip onyukleme: $ad ($(stat -c %s "$f") B) ro=1 removable=1 ncm=$( [ -L $C/ncm.usb0 ] && echo 1 || echo 0 ) udc $(udc_durum)$( [ "$yalniz" = 1 ] && echo "; $SURE sn sonra ag")"
+}
+
+[ $# -ge 1 ] || kullanim
+case $1 in
+durum) durum; exit 0;;
+ag) [ $# = 1 ] || kullanim;;
+onyukleme)
+	[ $# = 2 ] || [ $# = 3 ] || kullanim
+	[ $# = 3 ] && [ "$3" != yalniz-msc ] && kullanim
+	case $2 in *[!A-Za-z0-9._-]*|.*|*..*) echo "HATA: imaj adi gecersiz" >&2; exit 64;; *.img) ;; *) echo "HATA: imaj adi .img ile bitmeli" >&2; exit 64;; esac
+	f=$DIZIN/$2
+	[ -f "$f" ] && [ ! -L "$f" ] || { echo "HATA: $f duz dosya degil" >&2; exit 66; }
+	b=$(stat -c %s "$f"); [ "$b" -gt 0 ] && [ $((b % 512)) = 0 ] || { echo "HATA: imaj boyu 512'nin kati degil ($b)" >&2; exit 65; };;
+*) kullanim;;
+esac
+[ "$(id -u)" = 0 ] || { echo "HATA: root gerekir (sudo)" >&2; exit 77; }
+[ -d $G ] && [ -d $G/functions/ncm.usb0 ] || { echo "HATA: gadget kk/ncm.usb0 yok" >&2; exit 69; }
+
+# Gecis NCM'yi (ve uzerindeki SSH'i) kopardigi icin is ayri birimde calisir; cagiran hemen doner.
+if [ -z "${KK_USB_KIP_BIRIM:-}" ]; then
+	systemctl is-active --quiet kk-usb-kip-is.service && { echo "HATA: baska bir gecis suruyor" >&2; exit 75; }
+	systemd-run --quiet --collect --unit=kk-usb-kip-is --setenv=KK_USB_KIP_BIRIM=1 \
+		--setenv=KK_USB_MSC_SURE=$SURE --setenv=KK_USB_DIZIN=$DIZIN /usr/local/sbin/kk-usb-kip "$@" \
+		|| { echo "HATA: systemd-run" >&2; exit 70; }
+	echo "kk-usb-kip: gecis baslatildi ($*); sonuc: kk-usb-kip durum / journalctl -t kk-usb-kip"
+	exit 0
+fi
+
+case $1 in
+ag) log "istek: ag"; ag_yap;;
+onyukleme) log "istek: onyukleme $2 ${3:-}"; onyukleme_yap "$2" "$( [ "${3:-}" = yalniz-msc ] && echo 1 || echo 0 )";;
+esac

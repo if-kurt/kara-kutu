@@ -12,6 +12,7 @@
 - Uyarı tarayıcısı küçük harfli "failed" mmc satırlarını kaçırır; cihaz pstore'unu ayrıca elle incele.
 - mke2fs 1.47 normal dosyada ZERO_RANGE kullanır (extent'ler yeniden unwritten olur); önlemek için `UNIX_IO_NOZEROOUT=1`.
 - 4.9'da `wpa_cli` kk'ın PATH'inde yok (`/usr/sbin/wpa_cli`; `sudo -n` ile bulunur) (G56).
+- Dokunmatik SPI hızı DT özelliği `karakutu,spi-hedef-hz`'ten gelir. Günlük imajlar 10 MHz'tir (günlük 21'den beri derleme betiğinin varsayılanı; `KK_NVT_HZ` yalnız deney için). Daha eski betiklerle günlük imajı yeniden üretirken `KK_NVT_HZ=10000000` verilmezse DTB 1 MHz çıkar ve sha tutmaz.
 - busybox `chattr` hata verse de 0 döner; sonucu `lsattr` ile doğrula.
 - `kk-anahat-ssh` komut sınırı 1000 karakter.
 - Reddedilen discard istekleri de diskstats `discard_io`'ya sayılır; "discard 0" ölçütü her discard girişimini yakalar (G50).

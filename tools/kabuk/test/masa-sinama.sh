@@ -4,7 +4,9 @@
 #   Kosu 1 = gunluk 20 kurgusu (sarj/{durum,kip,yuzde,kalan_mah,kapasite_mah} var): ana ekran, panel, tema, FIFO,
 #            pil sayfasi (pilde/harici/sarjda), kip onayi, Ayarlar, geri, kalici parlaklik, karanlik, askida.
 #   Kosu 2 = gunluk 19 kurgusu (yalniz sarj/durum): kip bolumu gizli, yuzde OCV kestirimi.
-#   cikti: $T/*.png, $T/sonuc.txt ; PNG'ler GORUNTU dizinine de kopyalanir (masa-{A,B}-*.png)
+#   Kosu 3 = USB onyukleme (G124): sahte kk-usb-kip + sahte configfs; A ve B temalari (usb_kosusu).
+#   Kosu 4 = kilit ekrani, PIN, Sistem sayfasi, konsol/uyanis (G125; kilit_kosusu, A ve B).
+#   SADECE=usb -> yalniz kosu 3; SADECE=kilit -> yalniz kosu 4 (kisa yol). cikti: $T/*.png, $T/sonuc.txt ; PNG'ler GORUNTU dizinine de kopyalanir (masa-{A,B}-*.png)
 set -u
 K=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${1:-$K/build-host/kk-kabuk}
@@ -113,6 +115,7 @@ sayfalar() {
 	O dokun $GERI_X $GERI_Y 100; sleep 1.5
 }
 
+if [ -z "${SADECE:-}" ]; then
 # ================= KOSU 1: gunluk 20 kurgusu =================
 "$BIN" --sure 400 > "$T/kabuk.log" 2>&1 &
 P=$!
@@ -185,12 +188,20 @@ sayfalar A 1
 # --- karanlikta pil sayfasi: okuma/cizim yok
 O dokun $PIL_X $PIL_Y 100; sleep 1.5
 sarj_yaz "$D_PILDE" pil; sleep 5.5
-cp "$T/fb.raw" "$T/fb.kar0"
 echo 0 > "$T/bl"; sleep 2.5
+cp "$T/fb.raw" "$T/fb.kar0"
+echo "karanlik: fb tamamen siyah (tek renk beklenir): $(T_ 0 0 1080 2312)" >> "$S"
 sarj_yaz "$D_SARJ" harici; echo 99 > "$T/sarj/yuzde"; sleep 9
 cp "$T/fb.raw" "$T/fb.kar1"
 cmp -s "$T/fb.kar0" "$T/fb.kar1" && echo "karanlik: pil sayfasi acikken fb degismedi (iyi)" >> "$S" || echo "karanlik: fb DEGISTI" >> "$S"
-echo 881 > "$T/bl"; sleep 6
+# konsol yazisi benzetimi: karanlikta fb'ye baska biri yazar -> kabuk <= 1 sn'de siyaha geri alir
+head -c 500000 /dev/zero | tr '\000' '\377' | dd of="$T/fb.raw" bs=4096 seek=600 conv=notrunc status=none
+sleep 1.5
+echo "karanlik: fb'ye yazilan konsol benzeri veri siyaha alindi (tek renk beklenir): $(T_ 0 0 1080 2312)" >> "$S"
+echo "karanlik: tani gunlugu: $(grep -c 'karanlikta fb/konsol degisti' "$T/kabuk.log") satir (1 beklenir)" >> "$S"
+echo 881 > "$T/bl"; sleep 0.9
+echo "uyanis: 0,9 sn sonra ekran cizildi (tek renk DEGIL beklenir): $(T_ 0 0 1080 2312)" >> "$S"
+sleep 5.1
 png "$T/A-pil-uyanma.png"
 O dokun $GERI_X $GERI_Y 100; sleep 1.2
 
@@ -230,4 +241,298 @@ for tm in A B; do
 done
 for s in pil-kip-onay ayarlar-pil ayarlar-par; do cp "$T/A-$s.png" "$GORUNTU/masa-A-$s.png"; done
 cp "$T/A-pil-g19.png" "$GORUNTU/masa-A-pil-g19.png"
+fi
+
+# ================= KOSU 3: USB onyukleme (G124) =================
+UK=0; UH=0
+kontrol() { if [ "$2" = 1 ]; then UK=$((UK + 1)); echo "[$TMU] usb TAMAM: $1" >> "$S"; else UH=$((UH + 1)); echo "[$TMU] usb HATA: $1" >> "$S"; fi; }
+cagri_say() { [ -s "$T/usb/cagri.log" ] && wc -l < "$T/usb/cagri.log" || echo 0; }
+cagri_son() { tail -n 1 "$T/usb/cagri.log" 2>/dev/null; }
+usb_log_say() { grep -c "$1" "$T/par.log" 2>/dev/null || echo 0; }
+# ekran sabitleri (sayfa y0=120): USB karti (540,1266); satir i merkezi y=328+124i; anahtar (540,860); Ac/Kapat (540,1295);
+#   onay: Onayla (306,1500) Vazgec (774,1500); geri (80,180)
+USB_X=540; USB_Y=1266
+usb_kosusu() {
+	local TMU=$1 U="$T/usb" KOK="$T/usbkok" P N0
+	rm -rf "$U" "$KOK"; mkdir -p "$U"
+	mkdir -p "$KOK/var/lib/kk-onyukleme" "$KOK/sys/kernel/config/usb_gadget/kk/configs/c.1" \
+		"$KOK/sys/kernel/config/usb_gadget/kk/functions" "$KOK/sys/class/udc/fake.dwc3" "$KOK/run"
+	echo "not attached" > "$KOK/sys/class/udc/fake.dwc3/state"
+	echo "not attached" > "$U/udcdurum"; echo ok > "$U/mod"; : > "$U/cagri.log"
+	export KK_KABUK_KOK="$KOK" KK_KABUK_USB_KIP="$K/test/sahte-kk-usb-kip.sh" SAHTE_USB_DIR="$U" KK_SARJ="$T/sarj"
+	rm -f "$T/sarj-kip" "$T/ekran-parlaklik"; echo "$TMU" > "$T/tema"; echo 881 > "$T/bl"; : > "$T/par.log"
+	sarj_yaz "$D_HARICI" harici; echo 57 > "$T/sarj/yuzde"
+	: > "$T/fb.raw"
+	"$BIN" --sure 400 > "$T/kabuk-usb-$TMU.log" 2>&1 &
+	P=$!
+	sleep 3
+	# --- 1. imaj yok: ana kart sonuk, "imaj yok"; sayfa "Once imaj aktarilmali"; Ac etkisiz
+	png "$T/usb-$TMU-ana-yok.png"
+	echo "[$TMU] usb ana (kart yok): centik x440-640 y0-120: $(T_ 440 0 200 120)" >> "$S"
+	O dokun $USB_X $USB_Y 100; sleep 1.5
+	png "$T/usb-$TMU-sayfa-yok.png"
+	echo "[$TMU] usb sayfa (imaj yok): centik: $(T_ 440 0 200 120)" >> "$S"
+	O dokun 540 1295 100; sleep 1.0
+	kontrol "imaj yokken Ac etkisiz (calistirma 0, onay yok)" $([ "$(cagri_say)" = 0 ] && echo 1 || echo 0)
+	png "$T/usb-$TMU-sayfa-yok2.png"
+	kontrol "imaj yok: Ac sonrasi sayfa ayni (onay acilmadi)" $(cmp -s "$T/usb-$TMU-sayfa-yok.png" "$T/usb-$TMU-sayfa-yok2.png" && echo 1 || echo 0)
+	O dokun 80 180 100; sleep 1.2
+	# --- 2. bir imaj (28,9 GB seyrek dosya + .ad)
+	truncate -s 28900000256 "$KOK/var/lib/kk-onyukleme/winpe.img"
+	printf '  Windows PE  \n' > "$KOK/var/lib/kk-onyukleme/winpe.ad"
+	O dokun $USB_X $USB_Y 100; sleep 2.5
+	png "$T/usb-$TMU-sayfa-kapali.png"
+	O dokun 80 180 100; sleep 1.5
+	png "$T/usb-$TMU-ana-kapali.png"
+	echo "[$TMU] usb ana (imaj var): centik: $(T_ 440 0 200 120)" >> "$S"
+	# Ac -> onay -> Vazgec: calistirma yok
+	O dokun $USB_X $USB_Y 100; sleep 2.2
+	O dokun 540 1295 100; sleep 1.0
+	png "$T/usb-$TMU-onay.png"
+	O dokun 774 1500 100; sleep 1.0
+	kontrol "Ac > Vazgec: calistirma 0" $([ "$(cagri_say)" = 0 ] && echo 1 || echo 0)
+	# Ac -> zaman asimi (10 sn): calistirma yok
+	O dokun 540 1295 100; sleep 11.5
+	kontrol "Ac > onay zaman asimi: calistirma 0" $([ "$(cagri_say)" = 0 ] && echo 1 || echo 0)
+	# Ac -> Onayla: tek calistirma, dogru arguman
+	O dokun 540 1295 100; sleep 0.8
+	O dokun 306 1500 100; sleep 1.2
+	png "$T/usb-$TMU-sayfa-aciliyor.png"
+	sleep 5
+	kontrol "Ac > Onayla: tek calistirma" $([ "$(cagri_say)" = 1 ] && echo 1 || echo 0)
+	kontrol "arguman: onyukleme winpe.img" $([ "$(cagri_son)" = "onyukleme winpe.img" ] && echo 1 || echo 0)
+	kontrol "durum: acik (log)" $([ "$(usb_log_say 'durum: acik')" -ge 1 ] && echo 1 || echo 0)
+	png "$T/usb-$TMU-sayfa-acik-bekleniyor.png"
+	echo configured > "$KOK/sys/class/udc/fake.dwc3/state"; sleep 3.5
+	png "$T/usb-$TMU-sayfa-acik.png"
+	O dokun 80 180 100; sleep 1.5
+	png "$T/usb-$TMU-ana-acik.png"
+	echo "[$TMU] usb ana (acik): centik: $(T_ 440 0 200 120)" >> "$S"
+	# Acikken Kapat: onaysiz, ag
+	O dokun $USB_X $USB_Y 100; sleep 2.5
+	O dokun 540 1295 100; sleep 5
+	kontrol "Acikken Kapat: calistirma 2, arguman ag" $([ "$(cagri_say)" = 2 ] && [ "$(cagri_son)" = ag ] && echo 1 || echo 0)
+	kontrol "Kapat onay istemedi (ag sonrasi kapali: baglanti yok)" $([ ! -L "$KOK/sys/kernel/config/usb_gadget/kk/configs/c.1/mass_storage.usb0" ] && echo 1 || echo 0)
+	png "$T/usb-$TMU-sayfa-kapali2.png"
+	# Yalniz disk: anahtar + onay metni + arguman
+	O dokun 540 860 100; sleep 1.0
+	png "$T/usb-$TMU-sayfa-yalniz.png"
+	O dokun 540 1295 100; sleep 0.8
+	png "$T/usb-$TMU-onay-yalniz.png"
+	O dokun 306 1500 100; sleep 6
+	kontrol "yalniz disk: arguman onyukleme winpe.img yalniz-msc" $([ "$(cagri_say)" = 3 ] && [ "$(cagri_son)" = "onyukleme winpe.img yalniz-msc" ] && echo 1 || echo 0)
+	png "$T/usb-$TMU-sayfa-yalniz-acik.png"
+	# --- karanlikta: sayfa acik, durum degisir, fb degismez; zombi kalmaz
+	echo 0 > "$T/bl"; sleep 2.5
+	cp "$T/fb.raw" "$T/fb.u0"
+	echo configured > "$KOK/sys/class/udc/fake.dwc3/state"; sleep 5
+	cp "$T/fb.raw" "$T/fb.u1"
+	cmp -s "$T/fb.u0" "$T/fb.u1" && kontrol "karanlik: USB sayfasi acikken fb degismedi" 1 || kontrol "karanlik: USB sayfasi acikken fb degismedi" 0
+	echo 881 > "$T/bl"; sleep 3
+	O dokun 540 1295 100; sleep 6	# Kapat
+	kontrol "yalniz diskten Kapat: calistirma 4, arguman ag" $([ "$(cagri_say)" = 4 ] && [ "$(cagri_son)" = ag ] && echo 1 || echo 0)
+	O dokun 540 1295 100; sleep 0.8; O dokun 306 1500 100; sleep 0.5
+	echo 0 > "$T/bl"; sleep 8
+	kontrol "karanlikta biten cocuk toplandi (zombi 0)" $([ "$(ps -o stat= --ppid $P 2>/dev/null | grep -c Z)" = 0 ] && echo 1 || echo 0)
+	kontrol "karanlikta calistirma 5 (tek)" $([ "$(cagri_say)" = 5 ] && echo 1 || echo 0)
+	echo 881 > "$T/bl"; sleep 4
+	png "$T/usb-$TMU-sayfa-uyanma.png"
+	O dokun 540 1295 100; sleep 6	# Kapat (isi bitir)
+	# --- arac hatasi: cikis 1 -> Hata satiri
+	echo hata > "$U/mod"
+	O dokun 540 1295 100; sleep 0.8; O dokun 306 1500 100; sleep 2.5
+	png "$T/usb-$TMU-sayfa-hata.png"
+	kontrol "arac cikis 1: log bitti kod=1 hata=UDC ayrilamadi" $([ "$(usb_log_say 'bitti kod=1 hata=UDC ayrilamadi')" = 1 ] && echo 1 || echo 0)
+	if [ "$TMU" = A ]; then
+		# kip degismedi (cikis 0, agac ayni): 20 sn sonra Hata
+		echo bos > "$U/mod"
+		O dokun 80 180 100; sleep 1.2; O dokun $USB_X $USB_Y 100; sleep 2.5
+		O dokun 540 1295 100; sleep 0.8; O dokun 306 1500 100; sleep 24
+		png "$T/usb-$TMU-sayfa-degismedi.png"
+		kontrol "cikis 0 ama kip degismedi: 20 sn sonra hata (log)" $([ "$(usb_log_say 'hata: kip degismedi')" = 1 ] && echo 1 || echo 0)
+		# asili arac: 20 sn'de oldurulur
+		echo asili > "$U/mod"
+		O dokun 540 1295 100; sleep 0.8; O dokun 306 1500 100; sleep 24
+		png "$T/usb-$TMU-sayfa-asili.png"
+		kontrol "asili arac: zaman asimi (log bitti ... zaman asimi)" $([ "$(usb_log_say 'zaman aşımı')" = 1 ] && echo 1 || echo 0)
+		kontrol "asili arac sonrasi zombi yok" $([ "$(ps -o stat= --ppid $P 2>/dev/null | grep -c Z)" = 0 ] && echo 1 || echo 0)
+	fi
+	kill $P 2>/dev/null; wait $P 2>/dev/null
+	pkill -f "[s]ahte-kk-usb-kip.sh" 2>/dev/null
+	kontrol "cikista kabuk bitti (run/uyanik-tut yok)" $([ ! -e "$T/run/uyanik-tut" ] && echo 1 || echo 0)
+	rm -rf "$KOK"
+}
+if [ -z "${SADECE:-}" ] || [ "${SADECE:-}" = usb ]; then
+TMU=A; usb_kosusu A
+TMU=B; usb_kosusu B
+unset KK_KABUK_KOK KK_KABUK_USB_KIP SAHTE_USB_DIR
+echo "usb sinama: $UK tamam, $UH hata" >> "$S"
+mkdir -p "$GORUNTU"
+for f in "$T"/usb-*.png; do cp "$f" "$GORUNTU/masa-$(basename "$f")"; done
+fi
+
+# ================= KOSU 4: kilit ekrani, PIN, Sistem sayfasi (G125) =================
+KK_=0; KH_=0
+kk_kontrol() { if [ "$2" = 1 ]; then KK_=$((KK_ + 1)); echo "[$TMK] kilit TAMAM: $1" >> "$S"; else KH_=$((KH_ + 1)); echo "[$TMK] kilit HATA: $1" >> "$S"; fi; }
+lsay() { local n; n=$(grep -c "$1" "$T/par.log" 2>/dev/null); echo "${n:-0}"; }
+karart() { echo 0 > "$T/bl"; sleep 2.5; }
+uyan() { echo 881 > "$T/bl"; sleep 1.5; }
+# sayi tuslari (kilit tus takimi): 1-9, 0, S=Sil, T=Tamam, G=Geri/Vazgec
+tus() {
+	local d
+	for d in "$@"; do
+		case $d in
+		1) O dokun 204 725 80;; 2) O dokun 540 725 80;; 3) O dokun 876 725 80;;
+		4) O dokun 204 925 80;; 5) O dokun 540 925 80;; 6) O dokun 876 925 80;;
+		7) O dokun 204 1125 80;; 8) O dokun 540 1125 80;; 9) O dokun 876 1125 80;;
+		0) O dokun 540 1325 80;; S) O dokun 204 1325 80;; T) O dokun 876 1325 80;; G) O dokun 540 1555 80;;
+		esac
+		sleep 0.5
+	done
+}
+kilit_kosusu() {
+	local TMK=$1 P tuz oz bek n0 n1
+	export KK_KILIT="$T/kilit" KK_GUNLUK="$T/gunluk" KK_MEMINFO="$T/meminfo" KK_LOADAVG="$T/loadavg" KK_DISK="$T"
+	rm -f "$T/kilit" "$T/kilit.tmp"
+	printf '21\n' > "$T/gunluk"
+	printf 'MemTotal:        3898920 kB\nMemFree:          100000 kB\nMemAvailable:    2500000 kB\n' > "$T/meminfo"
+	printf '0.52 0.40 0.31 1/234 5678\n' > "$T/loadavg"
+	rm -f "$T/sarj-kip" "$T/ekran-parlaklik"; echo "$TMK" > "$T/tema"; echo 881 > "$T/bl"; : > "$T/par.log"
+	export KK_SARJ="$T/sarj"; echo "devralindi=1 askida=0 dpms=1" > "$T/drm"
+	sarj_yaz "$D_HARICI" harici; echo 57 > "$T/sarj/yuzde"
+	: > "$T/fb.raw"
+	"$BIN" --sure 600 > "$T/kabuk-kilit-$TMK.log" 2>&1 &
+	P=$!
+	sleep 3
+	png "$T/kilit-$TMK-ana.png"; cp "$T/fb.raw" "$T/fb.k0"
+	echo "[$TMK] kilit ana: centik x440-640 y0-120: $(T_ 440 0 200 120) ; buyuk saat kutusu (y130-330): $(T_ 0 130 1080 200)" >> "$S"
+	# --- kapaliyken karanlik/uyanis: kilit ekrani gelmez, ana ekran ayni
+	karart; echo "[$TMK] karanlik: fb tek renk: $(T_ 0 0 1080 2312)" >> "$S"
+	uyan; cp "$T/fb.raw" "$T/fb.k1"
+	kk_kontrol "kilit kapali: uyanista ana ekran (kilit yok)" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.k0" "$T/fb.k1" 130 700)" = ayni ] && [ "$(lsay 'kilitlendi')" = 0 ] && echo 1 || echo 0)
+	# --- Sistem sayfasi (Ayarlar > Sistem)
+	O dokun 540 1000 100; sleep 1.5
+	png "$T/kilit-$TMK-ayarlar.png"
+	O dokun 540 1455 100; sleep 1.5
+	png "$T/kilit-$TMK-sistem.png"
+	echo "[$TMK] sistem sayfasi: centik: $(T_ 440 0 200 120)" >> "$S"
+	n0=$(lsay 'sistem: okundu')
+	sleep 9.5; n1=$(lsay 'sistem: okundu')
+	kk_kontrol "sistem sayfasi acikken ~4 sn'de bir okur (9,5 sn'de 2-3 okuma: $((n1 - n0)))" $([ $((n1 - n0)) -ge 2 ] && [ $((n1 - n0)) -le 3 ] && echo 1 || echo 0)
+	cp "$T/fb.raw" "$T/fb.s0"
+	printf '1.90 1.20 0.80 3/300 9999\n' > "$T/loadavg"; sleep 5.5
+	kk_kontrol "sistem sayfasi: yuk ortalamasi degisince <= 5 sn'de ekran guncellendi" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.s0" "$T/fb.raw" 120 2312)" != ayni ] && echo 1 || echo 0)
+	png "$T/kilit-$TMK-sistem2.png"
+	karart; n0=$(lsay 'sistem: okundu'); sleep 9; n1=$(lsay 'sistem: okundu')
+	kk_kontrol "karanlikta sistem sayfasi okuma yok" $([ "$n0" = "$n1" ] && echo 1 || echo 0)
+	uyan
+	O dokun $GERI_X $GERI_Y 100; sleep 1.5	# Sistem > Ayarlar
+	n0=$(lsay 'sistem: okundu'); sleep 9; n1=$(lsay 'sistem: okundu')
+	kk_kontrol "sistem sayfasi kapaliyken okuma yok" $([ "$n0" = "$n1" ] && echo 1 || echo 0)
+	# --- Kilit ekrani anahtari (PIN yok)
+	O dokun 909 910 100; sleep 1.0
+	png "$T/kilit-$TMK-ayarlar-kilit.png"
+	kk_kontrol "anahtar acildi: dosya ETKIN=1, PIN yok, kip 600" $([ "$(cat "$T/kilit" 2>/dev/null)" = "ETKIN=1" ] && [ "$(stat -c %a "$T/kilit")" = 600 ] && [ ! -e "$T/kilit.tmp" ] && echo 1 || echo 0)
+	O dokun $GERI_X $GERI_Y 100; sleep 1.2
+	karart; uyan
+	png "$T/kilit-$TMK-yuz.png"; cp "$T/fb.raw" "$T/fb.yuz"
+	kk_kontrol "kilit etkin: karanlik sonrasi kilit ekrani (log kilitlendi)" $([ "$(lsay 'kilitlendi')" = 1 ] && echo 1 || echo 0)
+	echo "[$TMK] kilit yuzu: buyuk saat kutusu (y600-900): $(T_ 0 600 1080 300) ; ipucu (y1850-2000): $(T_ 0 1850 1080 150) ; centik: $(T_ 440 0 200 120)" >> "$S"
+	# altindaki ekran dokunusu almaz; kisa kaydirma acmaz; panel inmez
+	O dokun 540 1000 100; sleep 1.0
+	O kaydir 540 1900 540 1800 300; sleep 1.0
+	O kaydir 540 60 540 760 500; sleep 1.2
+	O kaydir 100 1000 800 1000 400; sleep 1.0
+	kk_kontrol "kilitliyken dokunus/kisa kaydirma/panel/geri jesti kilidi acmaz" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.yuz" "$T/fb.raw" 1000 2312)" = ayni ] && [ "$(lsay 'kaydirma, acildi')" = 0 ] && echo 1 || echo 0)
+	O kaydir 540 1900 540 1000 400; sleep 1.5
+	png "$T/kilit-$TMK-acik.png"
+	kk_kontrol "yukari kaydirma (PIN yok): kilit acildi" $([ "$(lsay 'kaydirma, acildi')" = 1 ] && echo 1 || echo 0)
+	O dokun 540 1000 100; sleep 1.5
+	kk_kontrol "kilit acildiktan sonra ana ekran calisir (Ayarlar acildi)" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.yuz" "$T/fb.raw" 0 2312)" != ayni ] && echo 1 || echo 0)
+	# --- PIN ayarla
+	O dokun 306 1085 100; sleep 1.2
+	png "$T/kilit-$TMK-pin-yeni.png"
+	tus 1 2 T
+	png "$T/kilit-$TMK-pin-kisa.png"
+	tus S S 4 8 2 1
+	png "$T/kilit-$TMK-pin-yildiz.png"
+	tus T
+	png "$T/kilit-$TMK-pin-tekrar.png"
+	tus 4 8 2 2 T
+	png "$T/kilit-$TMK-pin-eslesmedi.png"
+	kk_kontrol "PIN eslesmedi: dosyada PIN yok" $([ "$(cat "$T/kilit")" = "ETKIN=1" ] && echo 1 || echo 0)
+	tus 4 8 2 1 T 4 8 2 1 T
+	sleep 0.8
+	tuz=$(sed -n 's/^TUZ=//p' "$T/kilit"); oz=$(sed -n 's/^OZET=//p' "$T/kilit")
+	bek=$(printf '%s%s' "$tuz" 4821 | sha256sum | cut -d' ' -f1)
+	kk_kontrol "PIN ayarlandi: ETKIN=1, TUZ 16 hex, OZET = sha256(TUZ+PIN)" $([ "${#tuz}" = 16 ] && [ "$oz" = "$bek" ] && grep -q '^ETKIN=1$' "$T/kilit" && echo 1 || echo 0)
+	kk_kontrol "PIN dosyasi 600, gecici dosya kalmadi, PIN dosyada yok" $([ "$(stat -c %a "$T/kilit")" = 600 ] && [ ! -e "$T/kilit.tmp" ] && ! grep -q 4821 "$T/kilit" && echo 1 || echo 0)
+	kk_kontrol "PIN gunluge/kabuk ciktisina yazilmadi" $(! grep -q 4821 "$T/par.log" "$T/kabuk-kilit-$TMK.log" && echo 1 || echo 0)
+	png "$T/kilit-$TMK-ayarlar-pinli.png"
+	O dokun $GERI_X $GERI_Y 100; sleep 1.2
+	# --- PIN ile kilit: yanlis, dogru, geri
+	karart; uyan
+	O kaydir 540 1900 540 1000 400; sleep 1.5
+	png "$T/kilit-$TMK-pin-gir.png"
+	tus 1 T
+	tus 5 5
+	png "$T/kilit-$TMK-pin-gir2.png"
+	tus S S 1 1 1 1 T
+	png "$T/kilit-$TMK-pin-yanlis.png"
+	kk_kontrol "yanlis PIN: reddedildi, kilit acilmadi" $([ "$(lsay 'pin yanlis')" = 1 ] && [ "$(lsay 'pin dogru')" = 0 ] && echo 1 || echo 0)
+	tus G
+	kk_kontrol "Geri: PIN ekranindan kilit yuzune donuldu" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.yuz" "$T/fb.raw" 1850 2000)" = ayni ] && echo 1 || echo 0)
+	O kaydir 540 1900 540 1000 400; sleep 1.2
+	tus 4 8 2 1 T
+	sleep 0.8
+	png "$T/kilit-$TMK-pin-acildi.png"
+	kk_kontrol "dogru PIN: kilit acildi" $([ "$(lsay 'pin dogru')" = 1 ] && echo 1 || echo 0)
+	# --- karanlikta dokunma kilitliyken dugmeye basmaz
+	karart; uyan; cp "$T/fb.raw" "$T/fb.yuz2"
+	karart
+	O dokun 876 1325 100; sleep 0.3; O dokun 876 1325 100; sleep 0.3
+	uyan
+	kk_kontrol "kilitliyken karanlikta dokunus dugmeye basmaz (kilit yuzu degismedi, pin dogru sayisi 1)" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.yuz2" "$T/fb.raw" 1850 2000)" = ayni ] && [ "$(lsay 'pin dogru')" = 1 ] && echo 1 || echo 0)
+	# --- 5 yanlis: 30 sn bekleme
+	O kaydir 540 1900 540 1000 400; sleep 1.2
+	tus 1 1 1 1 T 1 1 1 1 T 1 1 1 1 T 1 1 1 1 T 1 1 1 1 T
+	png "$T/kilit-$TMK-bekleme.png"
+	kk_kontrol "5 yanlis: bekleme basladi (log)" $([ "$(lsay '5 yanlis, bekleme basladi')" = 1 ] && echo 1 || echo 0)
+	tus 4 8 2 1 T
+	kk_kontrol "bekleme sirasinda dogru PIN de reddedilir" $([ "$(lsay 'pin dogru')" = 1 ] && echo 1 || echo 0)
+	sleep 31
+	png "$T/kilit-$TMK-bekleme-bitti.png"
+	tus 4 8 2 1 T
+	sleep 0.8
+	kk_kontrol "bekleme bitince dogru PIN acar" $([ "$(lsay 'pin dogru')" = 2 ] && echo 1 || echo 0)
+	# --- PIN ayarlama akisi karardiginda iptal; anahtar kapatma; PIN kaldir
+	O dokun 540 1000 100; sleep 1.5
+	O dokun 306 1085 100; sleep 1.0
+	karart; uyan
+	png "$T/kilit-$TMK-pin-iptal.png"
+	kk_kontrol "PIN ayarlama akisi karanlikta iptal (kilit yuzu geldi, etkin)" $([ "$(lsay 'kilitlendi')" -ge 4 ] && echo 1 || echo 0)
+	O kaydir 540 1900 540 1000 400; sleep 1.2
+	tus 4 8 2 1 T
+	sleep 0.8
+	O dokun 540 1000 100; sleep 1.5
+	O dokun 909 910 100; sleep 1.0
+	kk_kontrol "anahtar kapandi: ETKIN=0, TUZ/OZET korunur" $([ "$(sed -n 1p "$T/kilit")" = "ETKIN=0" ] && grep -q '^TUZ=' "$T/kilit" && grep -q '^OZET=' "$T/kilit" && echo 1 || echo 0)
+	karart; uyan
+	n0=$(lsay 'kilitlendi')
+	png "$T/kilit-$TMK-kapali-uyanis.png"
+	kk_kontrol "kilit kapaliyken karanlik sonrasi kilit yok" $([ "$(lsay 'kilitlendi')" = "$n0" ] && [ "$($PY "$K/test/tara.py" "$T/fb.raw" 0 1850 1080 150)" != bos ] && echo 1 || echo 0)
+	O dokun 774 1085 100; sleep 1.0
+	kk_kontrol "PIN kaldir: dosyada yalniz ETKIN=0" $([ "$(cat "$T/kilit")" = "ETKIN=0" ] && echo 1 || echo 0)
+	O dokun 909 910 100; sleep 1.0
+	kk_kontrol "yeniden aciksa ETKIN=1, PIN yok" $([ "$(cat "$T/kilit")" = "ETKIN=1" ] && echo 1 || echo 0)
+	kill $P 2>/dev/null; wait $P 2>/dev/null
+	kk_kontrol "cikista run/uyanik-tut yok" $([ ! -e "$T/run/uyanik-tut" ] && echo 1 || echo 0)
+	unset KK_KILIT KK_GUNLUK KK_MEMINFO KK_LOADAVG KK_DISK
+}
+TMK=A; kilit_kosusu A
+TMK=B; kilit_kosusu B
+echo "kilit sinama: $KK_ tamam, $KH_ hata" >> "$S"
+mkdir -p "$GORUNTU"
+for f in "$T"/kilit-*.png; do cp "$f" "$GORUNTU/masa-$(basename "$f")"; done
+
 cat "$S"; echo "--- kabuk.log:"; head -20 "$T/kabuk.log"; echo "--- kabuk19.log:"; head -10 "$T/kabuk19.log"
