@@ -1,0 +1,13 @@
+[Unit]
+Description=Kara Kutu charge mode from /var/lib/kk-kok/sarj-kip (sunucu|mobil)
+ConditionPathExists=/var/lib/kk-kok/sarj-kip
+ConditionPathExists=/sys/bus/i2c/devices/0-006b/sarj/kip
+
+[Service]
+Type=oneshot
+# The kernel defines the modes and logs every change; user space only selects one.
+ExecStart=/bin/sh -c 'k=$(sed -n "1s/^KIP=//p" /var/lib/kk-kok/sarj-kip); case "$k" in sunucu|mobil) echo "$k" > /sys/bus/i2c/devices/0-006b/sarj/kip;; *) echo "kk-sarj-kip: gecersiz kip dosyasi" >&2; exit 1;; esac'
+StandardOutput=null
+
+[Install]
+WantedBy=multi-user.target

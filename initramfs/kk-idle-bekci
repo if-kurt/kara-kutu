@@ -66,9 +66,10 @@ NVTD=${KK_IDLE_NVT:-}	# G116: bos = /sys/bus/platform/drivers/kk-nvt/*/ (baslat 
 #   ort <= 30 -> harici, ort >= 80 -> pil (sürücünün "VBUS yok" cikarimi), arada onceki ($RUN/guc); veri yok/az -> belirsiz.
 #   harici -> isik kipi, pil/belirsiz -> dpms.
 #   G122 cihaz: USB'de yogun yukte (giris akim sinirini asinca) ort >= 80, sarj penceresinde ort < 0 -> salinim. Bu yuzden
-#   harici <-> pil gecisi ancak yeni sinif GUC_ONAY sn (180) KESINTISIZ surerse ($RUN/guc-aday "sinif baslangic"); veri yok -> hemen belirsiz.
+#   harici <-> pil gecisi ancak yeni sinif GUC_ONAY sn (180; belirsizden ilk sinif GUC_ILK 30) KESINTISIZ surerse ($RUN/guc-aday "sinif baslangic"); veri yok -> hemen belirsiz.
 KORF=${KK_IDLE_KORUMA:-/sys/bus/platform/devices/kk-pil-koruma/pil/durum}
 GUC_ONAY=${KK_IDLE_GUC_ONAY_SN:-180}
+GUC_ILK=${KK_IDLE_GUC_ILK_SN:-30}	# G123: belirsiz -> ilk sinif (acilis) icin onay; 180 sn yalniz harici <-> pil gecisinde
 guc_durum() {
 	l=$(rd "$KORF"); o=$(alan ort "$l"); n=${l#* okuma }; [ "$n" = "$l" ] && n=0; n=${n%% *}
 	case ${o#-} in ''|*[!0-9]*) o=;; esac
@@ -82,7 +83,8 @@ guc_durum() {
 	elif [ "$r" = arada ] || [ "$r" = "$g0" ]; then rm -f "$RUN/guc-aday" 2>/dev/null
 	else
 		set -- $(rd "$RUN/guc-aday"); u=$(upi)
-		if [ "${1:-}" = "$r" ] && [ $((u - $(n0 "${2:-}"))) -ge "$GUC_ONAY" ]; then g=$r; rm -f "$RUN/guc-aday" 2>/dev/null
+		on=$GUC_ONAY; [ "$g0" = belirsiz ] && on=$GUC_ILK
+		if [ "${1:-}" = "$r" ] && [ $((u - $(n0 "${2:-}"))) -ge "$on" ]; then g=$r; rm -f "$RUN/guc-aday" 2>/dev/null
 		elif [ "${1:-}" != "$r" ]; then mkdir -p "$RUN" 2>/dev/null; echo "$r $u" > "$RUN/guc-aday" 2>/dev/null; fi
 	fi
 	[ "$g" = "$(rd "$RUN/guc")" ] || { mkdir -p "$RUN" 2>/dev/null; echo "$g" > "$RUN/guc" 2>/dev/null; log "guc=$g ort=${o:-yok} okuma=$n" >&2; }	# stdout komut ikamesinde
@@ -97,6 +99,7 @@ ISIKHERF=${KK_IDLE_ISIK_HER:-/var/lib/kk-kok/isik-uyandir}	# G121: ilk satir "HE
 uyandir_kip() { [ "$(sed -n '1s/^HER=//p' "$ISIKHERF" 2>/dev/null)" = 1 ] && echo her || echo cift; }
 uyandir_say() { if [ "$1" = her ]; then dok_say; else n0 "$(rd "$RUN/cift-say")"; fi; }
 A0BEK=${KK_IDLE_A0_BEKLE_SN:-30}
+A0GUC=${KK_IDLE_A0_GUC_SN:-45}	# G123: A0 oncesi ilk guc sinifi icin en cok bekleme (sn)
 SYAZ=${KK_IDLE_SYSFS_YAZ:-}	# YALNIZ birim: A0 tetik yazmalarını donanım modeline yönlendirir
 
 sayi() { case ${1:-x} in *[!0-9]*) return 1;; esac; [ ${#1} -le 4 ]; }
@@ -454,6 +457,11 @@ a0() {
 		fi
 	fi
 	r=0
+	# G123: kip dosyasi yok/oto ve guc henuz belirsizse ilk sinifi en cok A0GUC sn bekle (ilk onay GUC_ILK sn): harici
+	#   ise A0 dogrudan isik kipine gecer, panel acilista bir kez kapanip acilmaz. Sure dolarsa belirsiz = dpms (eskisi gibi).
+	gb=0
+	case $(sed -n '1s/^KIP=//p' "$KIPF" 2>/dev/null) in isik|dpms) ;; *)
+		while [ "$(guc_durum)" = belirsiz ] && [ $gb -lt "$A0GUC" ]; do gb=$((gb + 2)); sleep 2; done;; esac
 	if [ -e "$DPMSK" ] || [ "$(ekran_kip)" = isik ]; then	# G116: kip isik = yalniz arka isik (panel uyanik)
 		kip=arka-isik
 		[ $zaten = 1 ] || { syaz "$BLD" 0; r=$?; }
@@ -471,7 +479,7 @@ a0() {
 	fi
 	e=$(hata_say); sayi "$e" || { GNEDEN=s1-okunamadi; return 1; }
 	[ "$e" -le "$e0" ] || { GNEDEN=hata-satiri; return 1; }
-	log "asama=A0 tamam up=$(up) kip=$kip bekleme=${i}s 04=$g4 05=$g5 ldi=$lc askida=$as kapi=$kdur parlaklik=$par"
+	log "asama=A0 tamam up=$(up) kip=$kip guc=$(rd "$RUN/guc") guc_bekleme=${gb}s bekleme=${i}s 04=$g4 05=$g5 ldi=$lc askida=$as kapi=$kdur parlaklik=$par"
 	return 0
 }
 ACIK_BASLADI=0; YAZILDI=0; BASARI=0; SINYAL=0; AKTIF=0; GNEDEN=; KILIT=0; A0YAZ=0
