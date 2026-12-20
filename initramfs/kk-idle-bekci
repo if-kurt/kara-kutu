@@ -68,28 +68,74 @@ NVTD=${KK_IDLE_NVT:-}	# G116: bos = /sys/bus/platform/drivers/kk-nvt/*/ (baslat 
 #   G122 cihaz: USB'de yogun yukte (giris akim sinirini asinca) ort >= 80, sarj penceresinde ort < 0 -> salinim. Bu yuzden
 #   harici <-> pil gecisi ancak yeni sinif GUC_ONAY sn (180; belirsizden ilk sinif GUC_ILK 30) KESINTISIZ surerse ($RUN/guc-aday "sinif baslangic"); veri yok -> hemen belirsiz.
 KORF=${KK_IDLE_KORUMA:-/sys/bus/platform/devices/kk-pil-koruma/pil/durum}
-GUC_ONAY=${KK_IDLE_GUC_ONAY_SN:-180}
-GUC_ILK=${KK_IDLE_GUC_ILK_SN:-30}	# G123: belirsiz -> ilk sinif (acilis) icin onay; 180 sn yalniz harici <-> pil gecisinde
-guc_durum() {
+# G126 (plan): guc algisi sirasi (hepsi YALNIZ OKUMA):
+#   1. VBUS: <sarj>/vbus (hi6523 STATUS0 b7 buck_ok; politika 5 sn'de bir okur) 1 -> harici, 0 -> pil, ANINDA.
+#   2. UDC "configured" -> harici, anında. (Ana hatta VBUS oturum bildirimi yok: USB cikinca UDC "configured" kalabilir, G125
+#      cihaz gozlemi; bu yuzden UDC yalniz VBUS bilinmiyorken ve yalniz "harici" yonunde kullanilir.)
+#   3. Yedek: kk-pil-koruma ort (<= 30 harici, >= 80 pil, arada onceki) GUC_ONAY sn (30) kesintisiz onayla; veri yok -> belirsiz.
+#   Salinim korumasi: GUC_SAL sn (60) icinde en cok 2 sinif degisimi; fazlasi o pencere dolana dek bastirilir (log 1 kez).
+VBUSF=${KK_IDLE_VBUS:-/sys/bus/i2c/devices/0-006b/sarj/vbus}
+UDCD=${KK_IDLE_UDC:-/sys/class/udc}
+GUC_ONAY=${KK_IDLE_GUC_ONAY_SN:-30}
+GUC_ILK=${KK_IDLE_GUC_ILK_SN:-30}
+GUC_SAL=${KK_IDLE_GUC_SAL_SN:-60}
+guc_ham() {	# -> "<harici|pil|arada|belirsiz> <vbus|udc|ort> <anlik 1|0> <ort|->"
+	v=$(rd "$VBUSF")
+	case $v in 1) echo "harici vbus 1 -"; return 0;; 0) echo "pil vbus 1 -"; return 0;; esac
+	for u in "$UDCD"/*; do [ "$(rd "$u/state")" = configured ] && { echo "harici udc 1 -"; return 0; }; done
 	l=$(rd "$KORF"); o=$(alan ort "$l"); n=${l#* okuma }; [ "$n" = "$l" ] && n=0; n=${n%% *}
 	case ${o#-} in ''|*[!0-9]*) o=;; esac
+	if [ -z "$o" ] || [ "$(n0 "$n")" -lt 5 ]; then echo "belirsiz ort 1 -"
+	elif [ "$o" -le 30 ]; then echo "harici ort 0 $o"
+	elif [ "$o" -ge 80 ]; then echo "pil ort 0 $o"
+	else echo "arada ort 0 $o"; fi
+}
+guc_salinim() {	# $1 = simdi (upi); 0 -> degisime izin, 1 -> bastir. $RUN/guc-gecis: son degisimlerin zamanlari
+	set -- "$1" $(rd "$RUN/guc-gecis"); u=$1; shift; k=0
+	for t in "$@"; do [ $((u - $(n0 "$t"))) -lt "$GUC_SAL" ] && k=$((k + 1)); done
+	[ "$k" -lt 2 ]
+}
+guc_durum() {
+	set -- $(guc_ham); r=$1; kay=$2; an=$3; o=$4
 	g0=$(rd "$RUN/guc"); case $g0 in harici|pil|belirsiz) ;; *) g0=belirsiz;; esac
-	if [ -z "$o" ] || [ "$(n0 "$n")" -lt 5 ]; then r=belirsiz
-	elif [ "$o" -le 30 ]; then r=harici
-	elif [ "$o" -ge 80 ]; then r=pil
-	else r=arada; fi
-	g=$g0
+	g=$g0; u=$(upi)
 	if [ "$r" = belirsiz ]; then g=belirsiz; rm -f "$RUN/guc-aday" 2>/dev/null
 	elif [ "$r" = arada ] || [ "$r" = "$g0" ]; then rm -f "$RUN/guc-aday" 2>/dev/null
+	elif [ "$an" = 1 ]; then g=$r; rm -f "$RUN/guc-aday" 2>/dev/null
 	else
-		set -- $(rd "$RUN/guc-aday"); u=$(upi)
+		set -- $(rd "$RUN/guc-aday")
 		on=$GUC_ONAY; [ "$g0" = belirsiz ] && on=$GUC_ILK
 		if [ "${1:-}" = "$r" ] && [ $((u - $(n0 "${2:-}"))) -ge "$on" ]; then g=$r; rm -f "$RUN/guc-aday" 2>/dev/null
 		elif [ "${1:-}" != "$r" ]; then mkdir -p "$RUN" 2>/dev/null; echo "$r $u" > "$RUN/guc-aday" 2>/dev/null; fi
 	fi
-	[ "$g" = "$(rd "$RUN/guc")" ] || { mkdir -p "$RUN" 2>/dev/null; echo "$g" > "$RUN/guc" 2>/dev/null; log "guc=$g ort=${o:-yok} okuma=$n" >&2; }	# stdout komut ikamesinde
+	if [ "$g" != "$g0" ] && [ "$g0" != belirsiz ] && [ "$g" != belirsiz ] && ! guc_salinim "$u"; then
+		[ -e "$RUN/guc-bastir" ] || { : > "$RUN/guc-bastir" 2>/dev/null; log "guc salinim-bastirildi $g0->$g kaynak=$kay (${GUC_SAL} sn'de 2 degisim)" >&2; }
+		g=$g0
+	else
+		[ "$g" != "$g0" ] && rm -f "$RUN/guc-bastir" 2>/dev/null
+	fi
+	if [ "$g" != "$(rd "$RUN/guc")" ]; then
+		mkdir -p "$RUN" 2>/dev/null; echo "$g" > "$RUN/guc" 2>/dev/null
+		if [ "$g0" != belirsiz ] && [ "$g" != belirsiz ]; then	# salinim sayaci yalniz harici <-> pil degisimleri
+			pg=$(rd "$RUN/guc-gecis"); pg=${pg##* }; echo "$pg $u" > "$RUN/guc-gecis" 2>/dev/null	# son 2 degisim
+		fi
+		log "guc=$g kaynak=$kay ort=${o:--}" >&2	# stdout komut ikamesinde
+	fi
 	echo "$g"
 }
+# G126 (plan): uyanik sure guce gore: pilde 30 sn, harici 120 sn; $UYF ("PIL=<sn>" / "HARICI=<sn>" satirlari, 5..3600) ile degisir.
+#   KK_IDLE_UYANIK_SN verilirse (birim) ikisi de o.
+UYF=${KK_IDLE_UYANIK_DOSYA:-/var/lib/kk-kok/uyanik-sn}
+uyanik_sn() {	# $1 = guc sinifi
+	[ -n "${KK_IDLE_UYANIK_SN:-}" ] && { echo "$KK_IDLE_UYANIK_SN"; return 0; }
+	if [ "$1" = harici ]; then a=HARICI; v=120; else a=PIL; v=30; fi
+	d=$(sed -n "s/^$a=//p" "$UYF" 2>/dev/null | head -n 1)
+	case ${d:-x} in *[!0-9]*) ;; *) [ "$d" -ge 5 ] && [ "$d" -le 3600 ] && v=$d;; esac
+	echo "$v"
+}
+# G126 (plan): imaj etiketi derlemede bu dosyaya (initramfs) gomulur; acilista /run/kk-gunluk'a yazilir (kabuk okur).
+GUNLUK_ETIKET="22 (G126)"
+gunluk_yaz() { [ -n "$GUNLUK_ETIKET" ] && printf '%s\n' "$GUNLUK_ETIKET" > "${KK_IDLE_GUNLUK_DOSYA:-/run/kk-gunluk}" 2>/dev/null; return 0; }
 ekran_kip() {
 	k=$(sed -n '1s/^KIP=//p' "$KIPF" 2>/dev/null)
 	case $k in isik|dpms) echo "$k";; *) [ "$(guc_durum)" = harici ] && echo isik || echo dpms;; esac
@@ -533,7 +579,7 @@ cikis() {
 #   Dokunma sayaci (<nvt>/dokunma, acilistan beri inisler) sure dolunca okunur; son bakistan beri arttiysa sure yenilenir.
 #   Tetik ya da isik kipi varken dongu en cok 5 sn bekler (isik kapali + dokunmatik: 1 sn).
 #   Yazmalar YALNIZ tyaz: <drm>/dpms 0|1, <bl> 0|1..7020, <nvt>/baslat 1, <nvt>/durdur 1.
-UYANIK=${KK_IDLE_UYANIK_SN:-120}
+UYANIK=$(uyanik_sn "$(rd "$RUN/guc")")	# G126: ekran_oku her turda guce gore yeniler
 TUSD=${KK_IDLE_TUS_DEV:-}	# YALNIZ birim: girdi aygıtı (FIFO)
 tyaz() {
 	case "$1:$2" in "$DRMD/dpms:0"|"$DRMD/dpms:1"|"$BLD:0") ;;
@@ -556,6 +602,7 @@ ekran_oku() {	# -> EASKIDA (0|1|-), EHAZIR (1 = eylem serbest), KIP (dpms|isik),
 	EHAZIR=0
 	[ "$(alan devralindi "$dd")" = 1 ] && [ "$(rd "$RUN/a0")" = 1 ] && [ ! -e "$DPMSK" ] && EHAZIR=1
 	KIP=$(ekran_kip)
+	GUC=$(rd "$RUN/guc"); UYANIK=$(uyanik_sn "$GUC")	# G126
 	ISIK=$(n0 "$(rd "$BLD")"); [ "$ISIK" -gt 0 ] && ISIK=1
 	return 0
 }
@@ -697,7 +744,20 @@ sure_doldu() {
 tus_olay() {	# tus_olay <ad> <deger: 1 bas, 0 birak, 2 tekrar>
 	ekran_oku
 	if [ "$KIP" = isik ]; then	# G116: isik kipinde her tus basisi isigi yakar / sureyi yeniler
-		[ "$2" = 1 ] && [ "$EHAZIR" = 1 ] || return 0
+		[ "$EHAZIR" = 1 ] || return 0
+		if [ "$1" = guc ]; then	# G126 (plan a): harici gucte guc tusu -> isik kipi karartma (panel + dokunmatik acik; cift dokunma uyandirir)
+			case $2 in
+			1)	if [ "$ISIK" = 0 ]; then isik_yap 1 guc-yakti && SURE_SON=$(( $(upi) + UYANIK )); PW_UYANDIRDI=1
+				else PW_BAS=$(ucs); PW_UYANDIRDI=0; fi;;
+			0)	if [ "$PW_UYANDIRDI" = 1 ]; then PW_UYANDIRDI=0; return 0; fi
+				[ "$PW_BAS" -gt 0 ] || return 0
+				sure=$(( $(ucs) - PW_BAS )); PW_BAS=0
+				if [ "$sure" -ge 200 ]; then log "tus guc uzun-basis ${sure}cs -> yazilimda islenmez"; return 0; fi
+				[ "$ISIK" = 1 ] && isik_yap 0 "guc-kisa-${sure}cs" && SURE_SON=0;;
+			esac
+			return 0
+		fi
+		[ "$2" = 1 ] || return 0
 		[ "$ISIK" = 0 ] && isik_yap 1 "$1-yakti"
 		SURE_SON=$(( $(upi) + UYANIK ))
 		return 0
@@ -766,10 +826,16 @@ tus_dinle() {
 		fi
 	fi
 	log "tus: dinleniyor aygit=$a olay=$OLAYF uyanik=${UYANIK}s kip=$(ekran_kip) dokunmatik=$(dokun_acik && echo acik || echo kapali)"
-	DOK_SON=$(dok_say)
+	DOK_SON=$(dok_say); GUC_ONCEKI=
+	gunluk_yaz
 	while :; do
 		ekran_oku; dok_esitle; uyanik_tut
+		if [ "$GUC" != "$GUC_ONCEKI" ]; then	# G126: pile geciste kalan uyanik sure en cok UYANIK (30 sn)
+			[ "$GUC" = pil ] && [ "$SURE_SON" -gt $(( $(upi) + UYANIK )) ] && { SURE_SON=$(( $(upi) + UYANIK )); log "tus guc=pil: uyanik sure ${UYANIK}s'ye kisaldi"; }
+			GUC_ONCEKI=$GUC
+		fi
 		bekle=3600
+		[ -e "$VBUSF" ] && bekle=5	# G126: guc sinifi degisimi en gec 5 sn'de gorulur
 		if dokun_acik || [ "$KIP" = isik ]; then
 			bekle=5
 			[ "$KIP" = isik ] && [ "$ISIK" = 0 ] && dokun_acik && [ "$(uyandir_kip)" = her ] && bekle=1	# G122: cift olay ile gelir

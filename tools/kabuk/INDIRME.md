@@ -12,6 +12,10 @@
 - Çıktı (G125, 5. tur, aarch64, strip'li): 1931448 B, sha256 `139d272a77c0b1b42a849c1b48a83391f26c2369bc58aed63d197d38782be150`
   - En yüksek sembol sürümü GLIBC_2.34 (≤ 2.36); NEEDED yalnız libc.so.6 + ld-linux-aarch64.so.1. Derleme uyarısı 0 (host ve aarch64). `--dene` 588 denetim, 0 hata.
   - Yeni indirme yok (yazı tipleri ve LVGL aynı).
+- Çıktı (G126, 6. tur, aarch64, strip'li): 1947832 B, sha256 `334ba7957321a20268d83450ca8353cd91a340f3b2bae0e23e145a4647baa27a`
+  - En yüksek sembol sürümü GLIBC_2.34 (≤ 2.36); NEEDED yalnız libc.so.6 + ld-linux-aarch64.so.1. Derleme uyarısı 0. `--dene` 633 denetim, 0 hata.
+  - Yeni indirme yok.
+- Önceki tur (G125): 1931448 B, `139d272a77c0b1b42a849c1b48a83391f26c2369bc58aed63d197d38782be150`.
 - Önceki tur (G124): 1906872 B, `10c27e6a84427ffa916e4124a191d645cf0d806a9599f3c785f5f8604e6fdacb`.
 - Önceki tur (G123): 1878200 B, `cf673be9021b1f8300210ec4e3bbe7027094a9846915c5852a74d8f5b08e8be5`.
 - Önceki tur (G122): 1861800 B, `769adc7ade9322a1b078f5b50cdc6453de3a13cc0d8acf4437c6b8f3b63b2afa`.

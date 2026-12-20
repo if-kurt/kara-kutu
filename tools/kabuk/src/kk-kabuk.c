@@ -3,7 +3,7 @@
  * kk-kabuk: Kara Kutu arayuz kabugu (LVGL v9.2.2, fbdev + evdev).
  *
  *  - Ekran: /dev/fb0 mmap (XRGB8888); FBIOBLANK / DPMS / DRM master YOK. Yalniz okuma ioctl'leri.
- *  - Konsol: /dev/tty0 KDSETMODE KD_GRAPHICS (cikista KD_TEXT); --konsol-yok ile kapatilir.
+ *  - Konsol: /dev/tty0 (etkin VT) imlec kapali + KDSETMODE KD_GRAPHICS (cikista KD_TEXT + imlec acik); --konsol-yok ile kapatilir.
  *  - Girdi: "kk-nvt-dokun" ve "kk-dokun-taklit" evdev (MT-B, ilk yuva), 2 sn'de bir yeniden taranir.
  *    Arka isik kapaliyken (brightness == 0) baslayan dokunus, tum parmaklar kalkana kadar yutulur.
  *  - Bekci: /run/kk-idle/uyanik-tut ilk satir = bitis (uptime sn) = simdi + 120; yalniz son girdiden
@@ -18,6 +18,7 @@
  * Sinama icin ortam: KK_FB KK_FB_SINAMA=1 KK_GIRDI=yol[:yol] KK_BL KK_DRM_DURUM KK_SARJ(dizin) KK_SENSOR
  *                    KK_WIRELESS KK_OPERSTATE KK_RUN KK_TEMA KK_SINAMA_LOG KK_SARJ_KIP KK_PARLAK_DOSYA
  *                    KK_KABUK_KOK (usb: sysfs/configfs/var/run koku) KK_KABUK_USB_KIP (arac yolu)
+ *                    KK_TTY (konsol aygiti) KK_GUNLUK (/run/kk-gunluk) KK_SDIO_DURUM (/run/kk-wifi/sdio-durum)
  */
 #include <dirent.h>
 #include <errno.h>
@@ -62,7 +63,7 @@ _Static_assert(sizeof(struct input_event) == 24, "input_event 24 bayt olmali");
 #define PAR_ARALIK_MS 100
 #define MAXG 4
 #define MAXSLOT 10
-#define KABUK_SURUM "G125-5"
+#define KABUK_SURUM "G126-6"
 #define KAP_VARSAYILAN 3291	/* mAh (FCC); sarj/kapasite_mah yoksa */
 #define NOMINAL_MV 3850	/* kalan enerji = kalan_mah x ~3,85 V */
 #define SAYFA_ARALIK_SN 4	/* sayfa acikken sensor/pil okumasi (<= 5 sn) */
@@ -70,6 +71,7 @@ _Static_assert(sizeof(struct input_event) == 24, "input_event 24 bayt olmali");
 #define KIP_ONAY_MS 10000
 #define TIK_AKTIF_MS 1000	/* isik varken zamanlayici */
 #define TIK_PASIF_MS 250	/* karanlikta: uyanisi hizli yakala (uyanis gecikmesi <= 250 ms) */
+#define UYARI_RENK 0xFBBF24	/* uyari: kehribar (durum cubugu "!" ve Sistem uyari karti) */
 #define PIN_MIN 4
 #define PIN_MAX 8
 #define KILIT_HAK 5	/* ardisik yanlis PIN */
@@ -148,20 +150,50 @@ static int alan_al(const char *b, const char *ad, char *dg, size_t n)
 /* ---------------------------------------------------------------- konsol */
 static int g_tty = -1;
 
-static void konsol_mod(int mod)
-{
-	int fd = open("/dev/tty0", O_RDWR | O_NOCTTY | O_CLOEXEC);
+/* konsol_mod sonuc dallari (masa sinamasi --dene hangi dalin calistigini denetler) */
+enum { KONSOL_TAMAM = 0, KONSOL_ATLA = 1, KONSOL_ACILMADI = 2, KONSOL_IOCTL = 3 };
+static int g_kd_sahte, g_kd_son = -1;	/* yalniz --dene: KDSETMODE yerine sahte cagri (gercek tty yok) */
 
-	if (fd < 0) {
-		fprintf(stderr, "kk-kabuk: /dev/tty0 acilamadi: %s\n", strerror(errno));
-		return;
+static int kd_ayarla(int fd, int mod)
+{
+	if (g_kd_sahte) {
+		g_kd_son = mod;
+		return 0;
 	}
-	if (ioctl(fd, KDSETMODE, mod) < 0)
-		fprintf(stderr, "kk-kabuk: KDSETMODE: %s\n", strerror(errno));
-	if (mod == KD_GRAPHICS && g_tty < 0)
+	return ioctl(fd, KDSETMODE, mod);
+}
+
+/* mod = KD_GRAPHICS: imlec kapat (\033[?25l) + grafik kip; KD_TEXT: metin kip + imlec ac (\033[?25h).
+ * KD_GRAPHICS tek basina fbcon'u susturur (fbcon_is_inactive: vc_mode != KD_TEXT -> putcs/cursor cizmez);
+ * imlec kodu yalniz ioctl'den once gecen kisa pencereyi kapatir ve zararsizdir. Basarisizlikta tek satir log, kabuk surer. */
+static int konsol_mod(int mod)
+{
+	const char *yl = yol("KK_TTY", "/dev/tty0");
+	int fd, r;
+
+	if (getenv("KK_FB_SINAMA") && !getenv("KK_TTY"))	/* masa: gercek tty yok */
+		return KONSOL_ATLA;
+	fd = open(yl, O_RDWR | O_NOCTTY | O_CLOEXEC);
+	if (fd < 0) {
+		fprintf(stderr, "kk-kabuk: konsol: %s acilamadi: %s (konsol kipi degismedi)\n", yl, strerror(errno));
+		return KONSOL_ACILMADI;
+	}
+	if (mod == KD_GRAPHICS && write(fd, "\033[?25l", 6) < 0) {
+		/* imlec kodu yazilamadi: onemsiz, grafik kip yine denenir */
+	}
+	r = kd_ayarla(fd, mod);
+	if (r < 0)
+		fprintf(stderr, "kk-kabuk: konsol: KDSETMODE %s: %s (kabuk surer)\n", mod == KD_GRAPHICS ? "KD_GRAPHICS" : "KD_TEXT",
+			strerror(errno));
+	if (mod == KD_TEXT && write(fd, "\033[?25h", 6) < 0) {
+		/* onemsiz */
+	}
+	if (r == 0 && mod == KD_GRAPHICS && g_tty < 0) {
 		g_tty = fd;	/* acik kalir; surec olunce bile KD_GRAPHICS kalir -> --konsol-metin */
-	else
-		close(fd);
+		return KONSOL_TAMAM;
+	}
+	close(fd);
+	return r < 0 ? KONSOL_IOCTL : KONSOL_TAMAM;
 }
 
 /* G125: konsol grafik kipte mi? KD_TEXT'e dusmusse (baska bir surec / VT sifirlamasi) geri al; 1 = duzeltildi.
@@ -510,7 +542,9 @@ static void girdi_tara(void)
 }
 
 /* ---------------------------------------------------------------- sensorler */
-struct wifi { int bagli, dbm_var, dbm; };
+/* /run/kk-wifi/sdio-durum (tek satir): "kip=2 dustu=0 sayi=0"; dustu=1 -> SDIO guvenli kip (yavas) */
+struct sdio_d { int var, kip, dustu, sayi; };
+struct wifi { int bagli, dbm_var, dbm; struct sdio_d sdio; };
 struct pil {
 	int var, mv, ocv, yuzde, sarj, c_var, c10;	/* c10: onda bir derece */
 	int kest;			/* 1: yuzde OCV tablosundan kestirim (sarj/yuzde yok ya da henuz -1) */
@@ -518,6 +552,55 @@ struct pil {
 	int kalan_var, kalan_mah, kap_mah;
 	int kip;			/* 0 yok (sarj/kip yok), 1 sunucu, 2 mobil */
 };
+
+/* dustu zorunlu (0/1); kip ve sayi yoksa -1 / 0. Bozuk ya da eksik -> var=0 (uyari yok). */
+static int sdio_ayrisitir(const char *b, struct sdio_d *d)
+{
+	char v[16], *e;
+	long x;
+
+	memset(d, 0, sizeof(*d));
+	d->kip = -1;
+	if (!alan_al(b, "dustu", v, sizeof(v)))
+		return 0;
+	x = strtol(v, &e, 10);
+	if (e == v || *e || (x != 0 && x != 1))
+		return 0;
+	d->dustu = (int)x;
+	if (alan_al(b, "sayi", v, sizeof(v))) {
+		x = strtol(v, &e, 10);
+		if (e == v || *e || x < 0 || x > 99)
+			return 0;
+		d->sayi = (int)x;
+	}
+	if (alan_al(b, "kip", v, sizeof(v))) {
+		x = strtol(v, &e, 10);
+		if (e != v && !*e && x >= 0 && x <= 9)
+			d->kip = (int)x;
+	}
+	d->var = 1;
+	return 1;
+}
+
+static void sdio_oku(struct sdio_d *d)
+{
+	char b[128];
+
+	memset(d, 0, sizeof(*d));
+	d->kip = -1;
+	if (oku(yol("KK_SDIO_DURUM", "/run/kk-wifi/sdio-durum"), b, sizeof(b)) > 0)
+		sdio_ayrisitir(b, d);
+}
+
+/* uyari metni: 1 = uyari var (ust + alt satir). sayi <= 1 -> yeniden denenecek; >= 2 -> kalici */
+static int sdio_uyari_metin(const struct sdio_d *d, char *ust, size_t un, char *alt, size_t an)
+{
+	if (!d->var || !d->dustu)
+		return 0;
+	snprintf(ust, un, "Wi-Fi yavaş kipte (SDIO güvenli kip)");
+	snprintf(alt, an, "%s", d->sayi >= 2 ? "Kalıcı; elle düzeltme gerekir." : "24 sa sonra yeniden denenecek.");
+	return 1;
+}
 
 /* /proc/net/wireless "wlan0: durum kalite seviye gurultu ..." -> dBm. Seviye 0 / aralik disi = yok. */
 static int wifi_ayrisitir(const char *b, int *dbm)
@@ -557,6 +640,7 @@ static void wifi_oku(struct wifi *w)
 	char b[1024];
 
 	memset(w, 0, sizeof(*w));
+	sdio_oku(&w->sdio);
 	if (oku(yol("KK_OPERSTATE", "/sys/class/net/wlan0/operstate"), b, sizeof(b)) > 0)
 		w->bagli = strncmp(b, "up", 2) == 0;
 	if (w->bagli && oku(yol("KK_WIRELESS", "/proc/net/wireless"), b, sizeof(b)) > 0)
@@ -1547,6 +1631,7 @@ struct sistem {
 	char imaj[32], cekirdek[65], yuk[40];
 	int soc_var, soc_c, pil_var, pil_c10;
 	long long bel_top_kb, bel_mus_kb, disk_top, disk_bos;
+	struct sdio_d sdio;
 };
 
 static int meminfo_ayrisitir(const char *b, long long *top_kb, long long *mus_kb)
@@ -1588,16 +1673,17 @@ static int yuk_ayrisitir(const char *b, char *o, size_t n)
 	return 1;
 }
 
-/* /etc/kk-gunluk: ilk satir = gunluk imaj no (ornek "21"); yok/bos/gecersiz -> "—" */
+/* /run/kk-gunluk (bekci acilista yazar): tek satir, <= 32 bayt (ornek "22 (G126)"); yok/bos/gecersiz -> "—".
+ * Yalniz yazdirilabilir ASCII; en cok n-1 (<= 31) karakter, sondaki bosluklar atilir. */
 static void gunluk_oku(char *o, size_t n)
 {
 	char b[64];
 	size_t i, k = 0;
 
 	snprintf(o, n, "—");
-	if (oku(yol("KK_GUNLUK", "/etc/kk-gunluk"), b, sizeof(b)) <= 0)
+	if (oku(yol("KK_GUNLUK", "/run/kk-gunluk"), b, sizeof(b)) <= 0)
 		return;
-	for (i = 0; b[i] && b[i] != '\n' && k < 24 && k + 1 < n; i++)
+	for (i = 0; b[i] && b[i] != '\n' && k + 1 < n; i++)
 		if (b[i] >= 0x20 && b[i] < 0x7f)
 			o[k++] = b[i];
 	while (k && o[k - 1] == ' ')
@@ -1615,6 +1701,7 @@ static void sistem_topla(struct sistem *s)
 	memset(s, 0, sizeof(*s));
 	s->up_sn = uptime_sn();
 	gunluk_oku(s->imaj, sizeof(s->imaj));
+	sdio_oku(&s->sdio);
 	s->bel_top_kb = s->bel_mus_kb = -1;
 	if (oku(yol("KK_MEMINFO", "/proc/meminfo"), b, sizeof(b)) > 0)
 		meminfo_ayrisitir(b, &s->bel_top_kb, &s->bel_mus_kb);
@@ -1667,7 +1754,7 @@ static void sistem_alanlar(const struct sistem *s, char v[SIS_N][SIS_V])
 /* masa sinamasi icin tek metin (satirlar \n ile) */
 static void sistem_metin(const struct sistem *s, char *o, size_t n)
 {
-	char v[SIS_N][SIS_V];
+	char v[SIS_N][SIS_V], ust[64], alt[64];
 	size_t k = 0;
 	int i;
 
@@ -1675,6 +1762,8 @@ static void sistem_metin(const struct sistem *s, char *o, size_t n)
 	o[0] = 0;
 	for (i = 0; i < SIS_N && k + 1 < n; i++)
 		k += (size_t)snprintf(o + k, n - k, "%s%s: %s", i ? "\n" : "", k_sis_ad[i], v[i]);
+	if (sdio_uyari_metin(&s->sdio, ust, sizeof(ust), alt, sizeof(alt)) && k + 1 < n)
+		snprintf(o + k, n - k, "\nUyarı: %s | %s", ust, alt);
 }
 
 /* ---------------------------------------------------------------- kilit ekrani: SHA-256 + PIN ozeti (G125) */
@@ -1983,6 +2072,7 @@ struct kart {
 static lv_display_t *g_disp;
 static lv_font_t *f_k120;
 static lv_font_t *f_26, *f_28, *f_30, *f_32, *f_34, *f_46, *f_k26, *f_k30, *f_k40, *f_k46, *f_k64;
+static lv_obj_t *g_sdio_uy;
 static lv_obj_t *g_scr, *g_saat, *g_wbar[4], *g_pil_yazi, *g_pil_govde, *g_pil_uc, *g_pil_dolgu, *g_pil_et;
 static lv_obj_t *g_simsek, *g_baslik, *g_tarih, *g_serit, *g_serit_et, *g_toast, *g_toast_et;
 static lv_obj_t *g_panel, *g_slider, *g_par_et, *g_par_yuzde, *g_wifi_et, *g_tut, *g_tema_et;
@@ -3336,7 +3426,7 @@ static void kilit_ayar_kur(lv_obj_t *k)
 }
 
 /* ---- Sistem sayfasi (sayfa 4): yalniz procfs/statvfs ve onbellek; sayfa aciksa <= 5 sn */
-static lv_obj_t *g_sis_v[SIS_N];
+static lv_obj_t *g_sis_v[SIS_N], *g_sis_uy, *g_sis_uy_ust, *g_sis_uy_alt;
 
 static void sistem_sayfa_kur(int W)
 {
@@ -3353,6 +3443,19 @@ static void sistem_sayfa_kur(int W)
 		lv_obj_set_width(g_sis_v[i], KART_W - 80);
 		lv_obj_set_pos(g_sis_v[i], 40, 24 + i * 112 + 38);
 	}
+	/* SDIO guvenli kip uyarisi (yalniz dustu=1 iken gorunur; ana kartin altinda) */
+	g_sis_uy = mk_kart(g_pg_sis, KENAR, 140 + SIS_N * 112 + 40 + 28, KART_W, 190);
+	lv_obj_set_style_border_width(g_sis_uy, 3, 0);
+	lv_obj_set_style_border_color(g_sis_uy, lv_color_hex(UYARI_RENK), 0);
+	g_sis_uy_ust = etiket(g_sis_uy, f_k30, UYARI_RENK, "");
+	lv_obj_set_pos(g_sis_uy_ust, 40, 36);
+	lv_label_set_long_mode(g_sis_uy_ust, LV_LABEL_LONG_CLIP);
+	lv_obj_set_width(g_sis_uy_ust, KART_W - 80);
+	g_sis_uy_alt = mk_et(g_sis_uy, f_30, 1, "");
+	lv_obj_set_pos(g_sis_uy_alt, 40, 100);
+	lv_label_set_long_mode(g_sis_uy_alt, LV_LABEL_LONG_CLIP);
+	lv_obj_set_width(g_sis_uy_alt, KART_W - 80);
+	lv_obj_add_flag(g_sis_uy, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void sistem_sayfa_yenile(void)
@@ -3379,6 +3482,17 @@ static void sistem_sayfa_yenile(void)
 	sistem_alanlar(&s, v);
 	for (i = 0; i < SIS_N; i++)
 		yazi_if(g_sis_v[i], v[i]);
+	{
+		char ust[64], alt[64];
+
+		if (sdio_uyari_metin(&s.sdio, ust, sizeof(ust), alt, sizeof(alt))) {
+			yazi_if(g_sis_uy_ust, ust);
+			yazi_if(g_sis_uy_alt, alt);
+			lv_obj_remove_flag(g_sis_uy, LV_OBJ_FLAG_HIDDEN);
+		} else {
+			lv_obj_add_flag(g_sis_uy, LV_OBJ_FLAG_HIDDEN);
+		}
+	}
 }
 
 static void ayarlar_kur(int W)
@@ -3668,6 +3782,9 @@ static void sayfa_tema(void)
 	lv_obj_set_style_bg_color(g_pg_ayar, lv_color_hex(t->zemin), 0);
 	lv_obj_set_style_bg_color(g_pg_pil, lv_color_hex(t->zemin), 0);
 	lv_obj_set_style_bg_color(g_pg_sis, lv_color_hex(t->zemin), 0);
+	/* kayitli kartlarin kenari temaya uyar; SDIO uyari karti iki temada da kehribar kenarli */
+	lv_obj_set_style_border_width(g_sis_uy, 3, 0);
+	lv_obj_set_style_border_color(g_sis_uy, lv_color_hex(UYARI_RENK), 0);
 	kilit_ust_boya();
 	kilit_ayar_boya();
 	usb_boya();
@@ -3712,6 +3829,9 @@ static void arayuz_kur(void)
 		g_wbar[i] = kutu(ust, 11, 12 + i * 8, 0, 3);
 		lv_obj_set_pos(g_wbar[i], 228 + i * 18, 80 - (12 + i * 8));
 	}
+	g_sdio_uy = etiket(ust, f_k40, UYARI_RENK, "!");	/* SDIO guvenli kip uyarisi: Wi-Fi cubuklarinin yaninda (x 310-340) */
+	lv_obj_set_pos(g_sdio_uy, 312, 38);
+	lv_obj_add_flag(g_sdio_uy, LV_OBJ_FLAG_HIDDEN);
 	g_pil_uc = kutu(ust, 8, 22, 0, 3);
 	lv_obj_align(g_pil_uc, LV_ALIGN_RIGHT_MID, -KENAR, 2);
 	g_pil_govde = kutu(ust, 108, 50, 0, 12);
@@ -3884,6 +4004,10 @@ static void sensor_yenile(int pil_de)
 
 	wifi_oku(&g_w);
 	cubuk_boya();
+	if (g_w.sdio.var && g_w.sdio.dustu)
+		lv_obj_remove_flag(g_sdio_uy, LV_OBJ_FLAG_HIDDEN);
+	else
+		lv_obj_add_flag(g_sdio_uy, LV_OBJ_FLAG_HIDDEN);
 	if (g_w.bagli && g_w.dbm_var)
 		snprintf(b, sizeof(b), "Wi-Fi: bağlı · −%d dBm", -g_w.dbm);
 	else
@@ -4485,6 +4609,140 @@ static int dene(void)
 		si.pil_var = 1; si.pil_c10 = -35;
 		sistem_metin(&si, sm, sizeof(sm));
 		DENE(strstr(sm, "Pil sıcaklığı: −3,5 °C"), "sistem metni: eksi sicaklik");
+	}
+
+	/* G126: /run/kk-gunluk, sdio-durum, konsol dallari */
+	{
+		char tmp[64], im[32], ust[96], alt[96], sm[640], oku_b[64];
+		struct sdio_d sd;
+		struct sistem si;
+		int fd, n;
+		const char *tdir = getenv("TMPDIR") && *getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+
+		/* gunluk etiketi: /run/kk-gunluk, <= 32 bayt, tek satir */
+		snprintf(tmp, sizeof(tmp), "%s/kkdene-XXXXXX", tdir);
+		fd = mkstemp(tmp);
+		DENE(fd >= 0, "gecici dosya");
+		if (fd >= 0) {
+			setenv("KK_GUNLUK", tmp, 1);
+			DENE(write(fd, "22 (G126)\n", 10) == 10, "gunluk: yaz");
+			gunluk_oku(im, sizeof(im));
+			DENE(!strcmp(im, "22 (G126)"), "gunluk: '22 (G126)'");
+			DENE(ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0 &&
+				     write(fd, "23 (G127)\nikinci satir\n", 23) == 23, "gunluk: yaz 2");
+			gunluk_oku(im, sizeof(im));
+			DENE(!strcmp(im, "23 (G127)"), "gunluk: yalniz ilk satir");
+			DENE(ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0 &&
+				     write(fd, "0123456789012345678901234567890123456789 uzun\n", 46) == 46, "gunluk: yaz 3");
+			gunluk_oku(im, sizeof(im));
+			DENE(strlen(im) == 31 && !strncmp(im, "0123456789012345678901234567890", 31), "gunluk: <= 31 karakter kirpilir");
+			DENE(ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0 &&
+				     write(fd, "7\t \xc3\xa7 \x01 (G9)   \n", 16) == 16, "gunluk: yaz 4");
+			gunluk_oku(im, sizeof(im));
+			DENE(!strcmp(im, "7   (G9)"), "gunluk: yazdirilamayan bayt atilir, sondaki bosluk kirpilir");
+			DENE(ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0 && write(fd, "\n", 1) == 1, "gunluk: yaz 5");
+			gunluk_oku(im, sizeof(im));
+			DENE(!strcmp(im, "—"), "gunluk: bos satir '—'");
+			close(fd);
+			unlink(tmp);
+			gunluk_oku(im, sizeof(im));
+			DENE(!strcmp(im, "—"), "gunluk: dosya yok '—'");
+			unsetenv("KK_GUNLUK");
+		}
+
+		/* sdio-durum ayristirma */
+		DENE(sdio_ayrisitir("kip=2 dustu=0 sayi=0\n", &sd) && sd.var && sd.kip == 2 && sd.dustu == 0 && sd.sayi == 0,
+		     "sdio: normal");
+		DENE(sdio_ayrisitir("kip=0 dustu=1 sayi=1\n", &sd) && sd.var && sd.kip == 0 && sd.dustu == 1 && sd.sayi == 1,
+		     "sdio: dustu sayi=1");
+		DENE(sdio_ayrisitir("kip=0 dustu=1 sayi=2", &sd) && sd.dustu == 1 && sd.sayi == 2, "sdio: dustu sayi=2 (satir sonu yok)");
+		DENE(sdio_ayrisitir("dustu=1\n", &sd) && sd.var && sd.kip == -1 && sd.sayi == 0, "sdio: yalniz dustu");
+		DENE(sdio_ayrisitir("sayi=3 kip=0 dustu=1 yeni=5\n", &sd) && sd.dustu == 1 && sd.sayi == 3, "sdio: sira ve fazla alan");
+		DENE(!sdio_ayrisitir("", &sd) && !sd.var, "sdio: bos = yok");
+		DENE(!sdio_ayrisitir("kip=2 sayi=0\n", &sd) && !sd.var, "sdio: dustu yok = yok");
+		DENE(!sdio_ayrisitir("kip=2 dustu=2 sayi=0\n", &sd) && !sd.var, "sdio: bozuk dustu=2");
+		DENE(!sdio_ayrisitir("kip=2 dustu=x sayi=0\n", &sd) && !sd.var, "sdio: bozuk dustu=x");
+		DENE(!sdio_ayrisitir("kip=2 dustu= sayi=0\n", &sd) && !sd.var, "sdio: bos dustu degeri");
+		DENE(!sdio_ayrisitir("kip=0 dustu=1 sayi=-1\n", &sd) && !sd.var, "sdio: sayi eksi");
+		DENE(!sdio_ayrisitir("kip=0 dustu=1 sayi=abc\n", &sd) && !sd.var, "sdio: sayi bozuk");
+		DENE(!sdio_ayrisitir("xdustu=1\n", &sd) && !sd.var, "sdio: ad eslesmesi tam olmali");
+		DENE(sdio_ayrisitir("kip=zz dustu=0 sayi=0\n", &sd) && sd.var && sd.kip == -1, "sdio: bozuk kip uyariyi bozmaz");
+		/* dosya yoksa / okuma */
+		setenv("KK_SDIO_DURUM", "/yok/sdio-durum", 1);
+		sdio_oku(&sd);
+		DENE(!sd.var && !sd.dustu, "sdio_oku: dosya yok = uyari yok");
+		snprintf(tmp, sizeof(tmp), "%s/kkdene-XXXXXX", tdir);
+		fd = mkstemp(tmp);
+		if (fd >= 0) {
+			setenv("KK_SDIO_DURUM", tmp, 1);
+			DENE(write(fd, "kip=0 dustu=1 sayi=2\n", 21) == 21, "sdio: yaz");
+			sdio_oku(&sd);
+			DENE(sd.var && sd.dustu == 1 && sd.sayi == 2, "sdio_oku: dosyadan");
+			close(fd);
+			unlink(tmp);
+		}
+		unsetenv("KK_SDIO_DURUM");
+
+		/* uyari metinleri */
+		sdio_ayrisitir("kip=2 dustu=0 sayi=0\n", &sd);
+		DENE(!sdio_uyari_metin(&sd, ust, sizeof(ust), alt, sizeof(alt)), "sdio uyari: dustu=0 yok");
+		memset(&sd, 0, sizeof(sd));
+		DENE(!sdio_uyari_metin(&sd, ust, sizeof(ust), alt, sizeof(alt)), "sdio uyari: dosya yok yok");
+		sdio_ayrisitir("kip=0 dustu=1 sayi=1\n", &sd);
+		DENE(sdio_uyari_metin(&sd, ust, sizeof(ust), alt, sizeof(alt)) && !strcmp(ust, "Wi-Fi yavaş kipte (SDIO güvenli kip)") &&
+			     !strcmp(alt, "24 sa sonra yeniden denenecek."),
+		     "sdio uyari: sayi=1 metni");
+		sdio_ayrisitir("kip=0 dustu=1 sayi=2\n", &sd);
+		DENE(sdio_uyari_metin(&sd, ust, sizeof(ust), alt, sizeof(alt)) && !strcmp(alt, "Kalıcı; elle düzeltme gerekir."),
+		     "sdio uyari: sayi=2 metni");
+		sdio_ayrisitir("kip=0 dustu=1 sayi=0\n", &sd);
+		DENE(sdio_uyari_metin(&sd, ust, sizeof(ust), alt, sizeof(alt)) && !strcmp(alt, "24 sa sonra yeniden denenecek."),
+		     "sdio uyari: sayi=0 + dustu=1 -> yeniden denenecek metni");
+		/* Sistem metnine uyari girer / girmez */
+		memset(&si, 0, sizeof(si));
+		sdio_ayrisitir("kip=0 dustu=1 sayi=2\n", &si.sdio);
+		sistem_metin(&si, sm, sizeof(sm));
+		DENE(strstr(sm, "Uyarı: Wi-Fi yavaş kipte (SDIO güvenli kip) | Kalıcı; elle düzeltme gerekir."), "sistem metni: SDIO uyarisi");
+		sdio_ayrisitir("kip=2 dustu=0 sayi=0\n", &si.sdio);
+		sistem_metin(&si, sm, sizeof(sm));
+		DENE(!strstr(sm, "Uyarı"), "sistem metni: dustu=0 uyari yok");
+
+		/* konsol dallari (gercek tty yok: sahte KDSETMODE + normal dosya) */
+		setenv("KK_FB_SINAMA", "1", 1);
+		unsetenv("KK_TTY");
+		DENE(konsol_mod(KD_GRAPHICS) == KONSOL_ATLA && g_tty < 0, "konsol: masa (KK_FB_SINAMA, tty yok) -> ioctl atlanir");
+		setenv("KK_TTY", "/yok/tty0", 1);
+		DENE(konsol_mod(KD_GRAPHICS) == KONSOL_ACILMADI && g_tty < 0, "konsol: aygit acilamadi -> log, devam");
+		snprintf(tmp, sizeof(tmp), "%s/kkdene-XXXXXX", tdir);
+		fd = mkstemp(tmp);
+		if (fd >= 0) {
+			close(fd);
+			setenv("KK_TTY", tmp, 1);
+			DENE(konsol_mod(KD_GRAPHICS) == KONSOL_IOCTL && g_tty < 0, "konsol: ENOTTY (normal dosya) -> KONSOL_IOCTL, fd tutulmaz");
+			fd = open(tmp, O_RDONLY);
+			n = fd >= 0 ? (int)read(fd, oku_b, sizeof(oku_b)) : -1;
+			DENE(n == 6 && !memcmp(oku_b, "\033[?25l", 6), "konsol: grafik kipten once imlec kapatma kodu yazildi");
+			if (fd >= 0)
+				close(fd);
+			DENE(konsol_mod(KD_TEXT) == KONSOL_IOCTL, "konsol: KD_TEXT ENOTTY -> KONSOL_IOCTL");
+			fd = open(tmp, O_RDONLY);
+			n = fd >= 0 ? (int)read(fd, oku_b, sizeof(oku_b)) : -1;
+			DENE(n == 6 && !memcmp(oku_b, "\033[?25h", 6), "konsol: metin kipinde imlec acma kodu yazildi");
+			if (fd >= 0)
+				close(fd);
+			g_kd_sahte = 1;
+			g_kd_son = -1;
+			DENE(konsol_mod(KD_GRAPHICS) == KONSOL_TAMAM && g_tty >= 0 && g_kd_son == KD_GRAPHICS, "konsol: KD_GRAPHICS tamam, fd tutulur");
+			DENE(konsol_mod(KD_GRAPHICS) == KONSOL_TAMAM && g_tty >= 0, "konsol: ikinci grafik cagrisi fd'yi cogaltmaz");
+			DENE(konsol_mod(KD_TEXT) == KONSOL_TAMAM && g_kd_son == KD_TEXT, "konsol: cikista KD_TEXT");
+			if (g_tty >= 0)
+				close(g_tty);
+			g_tty = -1;
+			g_kd_sahte = 0;
+			unlink(tmp);
+		}
+		unsetenv("KK_TTY");
+		unsetenv("KK_FB_SINAMA");
 	}
 
 	/* Turkce glifler (normal + kalin yazi tipi) */

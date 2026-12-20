@@ -1,0 +1,101 @@
+#!/bin/sh
+# G126 ek: WinPE önyükleme diskini küçült (GPT + tek FAT32). Kaynak YALNIZ OKUNUR, bağlama (mount/loop) YOK.
+# Araçlar (mtools, dosfstools, gdisk) deneme kökünden (/var/lib/kk-deneme/sid) chroot'suz, kökün kendi ld.so'suyla çalışır;
+# sistem köküne kurulum yok. Uzun işler systemd-run ile: kaynak için -p ReadOnlyPaths=<kaynak> verilir, betik bunu denetler.
+#   kk126-kucult arac                         deneme kökündeki araçları ve ld.so'yu denetle
+#   kk126-kucult sinama-kur                   küçük sentetik kaynak (LFN, Kiril, boşluk, H/S/R, 0 bayt, iç içe dizin)
+#   kk126-kucult yap <kaynak.img> <hedef.img> <bolum_MiB>   yeni GPT + FAT32 (aynı bölüm adı/tip/GUID'ler, etiket, birim kimliği,
+#                                             küme boyu), dosya ağacı mcopy -s -p -m ile kopyalanır
+#   kk126-kucult karsilastir <eski.img> <yeni.img> <ad>      dosya listesi, boy, tarih, öznitelik, dosya başına sha256
+set -u
+R=/var/lib/kk-deneme/sid; LP=$R/usr/lib/aarch64-linux-gnu; LD=$LP/ld-linux-aarch64.so.1
+W=/var/lib/kk-deneme/kucult; L=$W/kayit.txt; RC=$W/mtoolsrc
+SICAK=/sys/class/thermal/thermal_zone0/temp; ESIK=60000
+mkdir -p $W
+log() { echo "$(date -u +%FT%TZ) $*" | tee -a $L; }
+x() { p=$1; a=$2; shift 2
+	env -i PATH=/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 LOCPATH=$R/usr/lib/locale GCONV_PATH=$LP/gconv MTOOLSRC=$RC \
+		$LD --inhibit-cache --library-path $LP --argv0 "$a" "$p" "$@"; }
+mt() { c=$1; shift; x $R/usr/bin/mtools $c "$@"; }      # mcopy/mdir/... = mtools çok-adlı ikili (argv0)
+sb() { c=$1; shift; x $R/usr/sbin/$c $c "$@"; }
+bekci() { # SoC >= 60 C -> ana süreci öldür
+	while kill -0 $1 2>/dev/null; do t=$(cat $SICAK); [ "$t" -ge $ESIK ] && { log "SICAKLIK $t >= $ESIK -> dur"; kill $1; }; sleep 2; done; }
+# GPT ilk bölüm başlangıç LBA'sı (sgdisk -i 1 çıktısından)
+bas_lba() { sb sgdisk -i 1 "$1" | sed -n 's/^First sector: \([0-9]*\).*/\1/p'; }
+rc_yaz() { # $1 kaynak $2 kaynak ofs (bayt) [$3 hedef $4 hedef ofs]
+	{ echo 'mtools_skip_check=1'; echo 'mtools_date_string="yyyy-mm-dd"'
+	  echo "drive s: file=\"$1\" offset=$2"; [ $# -ge 4 ] && echo "drive h: file=\"$3\" offset=$4"; } > $RC; }
+
+case ${1:-} in
+arac)
+	ls -l $LD $R/usr/bin/mtools $R/usr/sbin/mkfs.fat $R/usr/sbin/sgdisk 2>&1
+	mt mtools --version 2>&1 | head -1; sb mkfs.fat --help 2>&1 | head -1; sb sgdisk --version 2>&1 | head -2;;
+sinama-kur)
+	# 64 MiB bölümlü sentetik disk: kume 512 B (FAT32 icin >= 65525 kume), etiket USB_STRELEC, kimlik 1234ABCD
+	S=$W/kaynak-sinama.img; [ -e $S ] && { echo "HATA: $S var"; exit 1; }
+	T=$W/sinama-dosya; rm -rf $T; mkdir -p "$T/Boot/en-us" "$T/EFI/Boot" "$T/Uzun Dizin Adi/ic ice" "$T/SSTR"
+	head -c 3145728 /dev/urandom > "$T/Boot/boot.sdi"; head -c 777 /dev/urandom > "$T/Boot/en-us/bootmgr.efi.mui"
+	head -c 131072 /dev/urandom > "$T/EFI/Boot/bootx64.efi"; : > "$T/bos.txt"; echo kucuk > "$T/AUTORUN.INF"
+	echo gizli > "$T/gizli.dat"; echo sistem > "$T/SSTR/sistem.bin"; echo salt > "$T/Uzun Dizin Adi/ic ice/salt okunur dosya.txt"
+	printf 'kiril\n' > "$T/Привет мир.txt"; echo kucukharf > "$T/bootmgr"
+	find $T -exec touch -h -d '2023-03-27 13:08:42' {} +; touch -d '2021-01-02 03:04:06' "$T/Boot/boot.sdi"
+	truncate -s $((2048*512 + 64*1048576 + 2048*512)) $S
+	sb sgdisk -o -n 1:2048:+64M -t 1:0700 -c 1:"Main Data Partition" $S >/dev/null || exit 1
+	sb mkfs.fat -F 32 -S 512 -s 1 -n USB_STRELEC -i 1234ABCD -h 2048 --offset 2048 --mbr=n $S $((64*1024)) >/dev/null || exit 1
+	rc_yaz $S $((2048*512))
+	for e in "$T"/*; do mt mcopy -s -m -Q "$e" s:/ || exit 1; done
+	mt mattrib +h s:/gizli.dat; mt mattrib +s s:/SSTR/sistem.bin; mt mattrib +h s:/SSTR
+	mt mattrib +r "s:/Uzun Dizin Adi/ic ice/salt okunur dosya.txt"; mt mattrib +a -a s:/bos.txt
+	rm -rf $T; log "sinama-kur: $S $(sha256sum $S | cut -c1-64)";;
+yap)
+	K=${2:?kaynak}; H=${3:?hedef}; M=${4:?bolum_MiB}
+	[ -f "$K" ] || { echo "HATA: kaynak yok"; exit 1; }; [ -e "$H" ] && { echo "HATA: hedef var"; exit 1; }
+	[ -w "$K" ] && { echo "HATA: kaynak yazilabilir (systemd-run -p ReadOnlyPaths=$K ile calistir)"; exit 77; }
+	B=$(bas_lba "$K"); [ -n "$B" ] || { echo "HATA: GPT okunamadi"; exit 1; }
+	OFS=$((B*512)); rc_yaz "$K" $OFS
+	DG=$(sb sgdisk -p "$K" | sed -n 's/^Disk identifier (GUID): //p')
+	PI=$(sb sgdisk -i 1 "$K"); PG=$(echo "$PI" | sed -n 's/^Partition unique GUID: //p')
+	TC=$(echo "$PI" | sed -n 's/^Partition GUID code: \([0-9A-F-]*\).*/\1/p'); AD=$(echo "$PI" | sed -n "s/^Partition name: '\(.*\)'$/\1/p")
+	SPC=$(od -An -tu1 -j $((OFS+13)) -N1 "$K" | tr -d ' ')
+	VID=$(od -An -tx1 -j $((OFS+67)) -N4 "$K" | awk '{print toupper($4 $3 $2 $1)}')
+	ET=$(mt mlabel -s s: | sed -n 's/^ Volume label is \(.*\)$/\1/p' | sed 's/ *$//')
+	log "yap: kaynak $K bas=$B disk=$DG bolum=$PG tip=$TC ad='$AD' spc=$SPC kimlik=$VID etiket='$ET' -> $H ${M} MiB"
+	[ -n "$DG" ] && [ -n "$PG" ] && [ -n "$TC" ] && [ -n "$AD" ] && [ -n "$SPC" ] && [ -n "$VID" ] && [ -n "$ET" ] || { log "HATA: kaynak alanlari eksik"; exit 1; }
+	truncate -s $(( (B + M*2048 + 2048) * 512 )) "$H" || exit 1
+	sb sgdisk -o -U "$DG" -n 1:$B:+${M}M -t 1:"$TC" -u 1:"$PG" -c 1:"$AD" "$H" >> $L 2>&1 || { log "HATA: sgdisk"; exit 1; }
+	sb mkfs.fat -F 32 -S 512 -s $SPC -n "$ET" -i $VID -h $B --offset $B --mbr=n "$H" $((M*1024)) >> $L 2>&1 || { log "HATA: mkfs.fat"; exit 1; }
+	rc_yaz "$K" $OFS "$H" $OFS
+	mt mdir -a -b s:/ > $W/kok.txt || exit 1
+	( n=0; while IFS= read -r e; do n=$((n+1)); mt mcopy -s -p -m -Q -D o "$e" h:/ || { echo "HATA: mcopy $e"; exit 1; }; done < $W/kok.txt; echo "kok girdi $n" ) >> $L 2>&1 &
+	p=$!; bekci $p & wait $p; r=$?
+	log "yap: mcopy rc=$r; $(mt minfo h: 2>/dev/null | grep -c .) satir minfo"; mt mdir h:/ | tail -2 | tee -a $L
+	sb sgdisk -v "$H" | tail -2 | tee -a $L; exit $r;;
+karsilastir)
+	E=${2:?eski}; Y=${3:?yeni}; A=${4:?ad}; O=$W/k-$A; rm -rf $O; mkdir -p $O
+	rc_yaz "$E" $(( $(bas_lba "$E")*512 )) "$Y" $(( $(bas_lba "$Y")*512 ))
+	for d in s h; do
+		mt mdir -/ -a $d:/ > $O/$d.mdir 2>&1
+		awk '/^Directory for / { dir=$0; sub(/^Directory for [A-Za-z]:/, "", dir); if (dir !~ /\/$/) dir=dir "/"; next }
+		{ if (!match($0, / [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] +[0-9]+:[0-9][0-9][ap]? */)) next
+		  on=substr($0, 1, RSTART-1); dt=substr($0, RSTART+1, RLENGTH-1); ad=substr($0, RSTART+RLENGTH)
+		  n=split(on, f, " "); sz=f[n]; gsub(/ +$/, "", dt); gsub(/  +/, " ", dt)
+		  if (ad == "") ad = (n == 3) ? f[1] "." f[2] : f[1]
+		  if (ad == "." || ad == "..") next
+		  print dir ad "\t" (sz == "<DIR>" ? "D\t-" : "F\t" sz) "\t" dt }' $O/$d.mdir | LC_ALL=C sort > $O/$d.giris
+		mt mattrib -/ $d:/ 2>&1 | awk '{ if (!match($0, /[A-Za-z]:\//)) next; a=substr($0, 1, RSTART-1); gsub(/ /, "", a); print substr($0, RSTART+2) "\t" a }' | LC_ALL=C sort > $O/$d.oz
+		: > $O/$d.sha
+		awk -F'\t' '$2 == "F" { print $1 }' $O/$d.giris | while IFS= read -r p; do
+			printf '%s\t%s\n' "$p" "$(mt mtype "$d:$p" | sha256sum | cut -c1-64)" >> $O/$d.sha; done
+		mt mlabel -s $d: > $O/$d.etiket 2>&1; mt minfo $d: 2>&1 | grep -i 'serial\|cluster size\|sectors per cluster' > $O/$d.minfo
+	done
+	ozet() { printf '%s: eski %s yeni %s fark %s\n' $1 $(wc -l < $O/s.$1) $(wc -l < $O/h.$1) $(diff $O/s.$1 $O/h.$1 | grep -c '^[<>]'); }
+	awk -F'\t' '$2 == "F"' $O/s.giris > $O/s.dosya; awk -F'\t' '$2 == "F"' $O/h.giris > $O/h.dosya
+	awk -F'\t' '$2 == "D" { print $1 "\t" $2 }' $O/s.giris > $O/s.dizin; awk -F'\t' '$2 == "D" { print $1 "\t" $2 }' $O/h.giris > $O/h.dizin
+	{ echo "karsilastir $A: $E <> $Y"; ozet dosya; ozet dizin; ozet oz; ozet sha
+	  echo "etiket: $(cat $O/s.etiket | tr -s ' ') | $(cat $O/h.etiket | tr -s ' ')"
+	  echo "dizin tarihleri farki (bilgi): $(diff $O/s.giris $O/h.giris | grep -c '^[<>].*	D	')"
+	  echo "toplam bayt eski $(awk -F'\t' '{t+=$3} END {print t}' $O/s.dosya) yeni $(awk -F'\t' '{t+=$3} END {print t}' $O/h.dosya)"; } | tee -a $L
+	cmp -s $O/s.dosya $O/h.dosya && cmp -s $O/s.dizin $O/h.dizin && cmp -s $O/s.oz $O/h.oz && cmp -s $O/s.sha $O/h.sha \
+		&& { log "karsilastir $A: ESIT"; exit 0; } || { log "karsilastir $A: FARK (ayrinti $O)"; exit 1; };;
+*) sed -n '2,10p' $0; exit 64;;
+esac

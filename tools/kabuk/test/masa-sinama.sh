@@ -6,7 +6,8 @@
 #   Kosu 2 = gunluk 19 kurgusu (yalniz sarj/durum): kip bolumu gizli, yuzde OCV kestirimi.
 #   Kosu 3 = USB onyukleme (G124): sahte kk-usb-kip + sahte configfs; A ve B temalari (usb_kosusu).
 #   Kosu 4 = kilit ekrani, PIN, Sistem sayfasi, konsol/uyanis (G125; kilit_kosusu, A ve B).
-#   SADECE=usb -> yalniz kosu 3; SADECE=kilit -> yalniz kosu 4 (kisa yol). cikti: $T/*.png, $T/sonuc.txt ; PNG'ler GORUNTU dizinine de kopyalanir (masa-{A,B}-*.png)
+#   Kosu 5 = SDIO guvenli kip uyarisi (durum cubugu "!", Sistem uyari karti) + /run/kk-gunluk etiketi (G126; sdio_kosusu).
+#   SADECE=usb -> yalniz kosu 3; SADECE=kilit -> yalniz kosu 4; SADECE=sdio -> yalniz kosu 5 (kisa yol). cikti: $T/*.png, $T/sonuc.txt ; PNG'ler GORUNTU dizinine de kopyalanir (masa-{A,B}-*.png)
 set -u
 K=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${1:-$K/build-host/kk-kabuk}
@@ -529,10 +530,88 @@ kilit_kosusu() {
 	kk_kontrol "cikista run/uyanik-tut yok" $([ ! -e "$T/run/uyanik-tut" ] && echo 1 || echo 0)
 	unset KK_KILIT KK_GUNLUK KK_MEMINFO KK_LOADAVG KK_DISK
 }
+if [ -z "${SADECE:-}" ] || [ "${SADECE:-}" = kilit ]; then
 TMK=A; kilit_kosusu A
 TMK=B; kilit_kosusu B
 echo "kilit sinama: $KK_ tamam, $KH_ hata" >> "$S"
 mkdir -p "$GORUNTU"
 for f in "$T"/kilit-*.png; do cp "$f" "$GORUNTU/masa-$(basename "$f")"; done
+fi
+
+# ================= KOSU 5: SDIO guvenli kip uyarisi + gunluk etiketi (G126) =================
+SK_=0; SH_=0
+sd_kontrol() { if [ "$2" = 1 ]; then SK_=$((SK_ + 1)); echo "[$TMS] sdio TAMAM: $1" >> "$S"; else SH_=$((SH_ + 1)); echo "[$TMS] sdio HATA: $1" >> "$S"; fi; }
+# ekran sabitleri: durum cubugu "!" x300-380 y30-95; Sistem uyari karti y1336-1526 (sayfa y0=120); gunluk satiri degeri y420-500
+sdio_kosusu() {
+	local TMS=$1 P
+	export KK_GUNLUK="$T/run-gunluk" KK_SDIO_DURUM="$T/sdio-durum" KK_MEMINFO="$T/meminfo" KK_LOADAVG="$T/loadavg" KK_DISK="$T" KK_KILIT="$T/kilit-yok"
+	rm -f "$T/run-gunluk" "$T/sdio-durum" "$T/kilit-yok"
+	printf 'MemTotal:        3898920 kB\nMemFree:          100000 kB\nMemAvailable:    2500000 kB\n' > "$T/meminfo"
+	printf '0.52 0.40 0.31 1/234 5678\n' > "$T/loadavg"
+	rm -f "$T/sarj-kip" "$T/ekran-parlaklik"; echo "$TMS" > "$T/tema"; echo 881 > "$T/bl"; : > "$T/par.log"
+	export KK_SARJ="$T/sarj"; echo "devralindi=1 askida=0 dpms=1" > "$T/drm"
+	sarj_yaz "$D_HARICI" harici; echo 57 > "$T/sarj/yuzde"
+	: > "$T/fb.raw"
+	"$BIN" --sure 300 > "$T/kabuk-sdio-$TMS.log" 2>&1 &
+	P=$!
+	sleep 3
+	# --- 1. dosya yok: uyari yok
+	png "$T/sdio-$TMS-ana-yok.png"; cp "$T/fb.raw" "$T/fb.d0"
+	sd_kontrol "sdio-durum yok: durum cubugunda '!' yok" $([ "$(T_ 300 30 80 65)" = bos ] && echo 1 || echo 0)
+	echo "[$TMS] sdio ana (yok): centik x440-640 y0-120: $(T_ 440 0 200 120)" >> "$S"
+	O dokun 540 1000 100; sleep 1.5
+	O dokun 540 1455 100; sleep 1.5
+	png "$T/sdio-$TMS-sistem-yok.png"; cp "$T/fb.raw" "$T/fb.s0"
+	sd_kontrol "sdio-durum yok: Sistem uyari karti yok (y1336-1526 bos)" $([ "$(T_ 60 1336 960 190)" = bos ] && echo 1 || echo 0)
+	sd_kontrol "/run/kk-gunluk yok: etiket '—' ve karti tasmaz (satir y420-500 dolu, kutu icinde)" $([ "$(T_ 60 420 960 80)" != bos ] && echo 1 || echo 0)
+	# --- 2. gunluk etiketi
+	printf '22 (G126)\n' > "$T/run-gunluk"; sleep 5.5
+	png "$T/sdio-$TMS-sistem-gunluk.png"
+	sd_kontrol "/run/kk-gunluk yazilinca <= 5 sn'de Sistem sayfasi guncellendi (gunluk satiri degisti)" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.s0" "$T/fb.raw" 420 500)" != ayni ] && echo 1 || echo 0)
+	cp "$T/fb.raw" "$T/fb.s1"
+	# --- 3. dustu=0: uyari yok
+	printf 'kip=2 dustu=0 sayi=0\n' > "$T/sdio-durum"; sleep 5.5
+	sd_kontrol "dustu=0: Sistem uyari karti yok, sayfa ayni" $([ "$(T_ 60 1336 960 190)" = bos ] && echo 1 || echo 0)
+	# --- 4. dustu=1 sayi=1
+	printf 'kip=0 dustu=1 sayi=1\n' > "$T/sdio-durum"; sleep 5.5
+	png "$T/sdio-$TMS-sistem-sayi1.png"; cp "$T/fb.raw" "$T/fb.s2"
+	sd_kontrol "dustu=1 sayi=1: uyari karti gorundu (<= 5 sn)" $([ "$(T_ 60 1336 960 190)" != bos ] && echo 1 || echo 0)
+	sd_kontrol "uyari karti kutu icinde (x<=1024, y<=1530)" $(T_ 0 1330 1080 220 | awk '{ print ($3 <= 1024 && $4 <= 1530) ? 1 : 0 }')
+	echo "[$TMS] sdio sistem sayi=1: uyari karti kutusu (y1336-1526): $(T_ 0 1330 1080 220) ; centik: $(T_ 440 0 200 120)" >> "$S"
+	# --- 5. sayi=2
+	printf 'kip=0 dustu=1 sayi=2\n' > "$T/sdio-durum"; sleep 5.5
+	png "$T/sdio-$TMS-sistem-sayi2.png"
+	sd_kontrol "sayi=2: uyari metni degisti (kalici)" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.s2" "$T/fb.raw" 1336 1526)" != ayni ] && echo 1 || echo 0)
+	# --- 6. ana ekran durum cubugu (geri; dustu=1 sayi=2)
+	O dokun $GERI_X $GERI_Y 100; sleep 1.2
+	O dokun $GERI_X $GERI_Y 100; sleep 1.5
+	png "$T/sdio-$TMS-ana-uyari.png"
+	sd_kontrol "dustu=1: durum cubugunda '!' var" $([ "$(T_ 300 30 80 65)" != bos ] && echo 1 || echo 0)
+	sd_kontrol "dustu=1: centik x440-640 y0-120 bos" $([ "$(T_ 440 0 200 120)" = bos ] && echo 1 || echo 0)
+	sd_kontrol "dustu=1: '!' Wi-Fi cubuklariyla (x228-293) cakismaz (x>=300)" $(T_ 300 30 80 65 | awk '{ print ($1 >= 300) ? 1 : 0 }')
+	# --- 7. ana ekranda dosya kalkinca <= 30 sn'de '!' gider (ana ekran ritmi)
+	rm -f "$T/sdio-durum"; sleep 32
+	png "$T/sdio-$TMS-ana-yok2.png"
+	sd_kontrol "dosya kalkinca ana ekranda '!' <= 32 sn'de kayboldu" $([ "$(T_ 300 30 80 65)" = bos ] && echo 1 || echo 0)
+	# --- 8. bozuk dosya: uyari yok
+	printf 'kip=0 dustu=7 sayi=x\n' > "$T/sdio-durum"; sleep 32
+	sd_kontrol "bozuk sdio-durum: '!' yok" $([ "$(T_ 300 30 80 65)" = bos ] && echo 1 || echo 0)
+	# --- 9. karanlikta okuma/cizim yok: dustu=1 yazilir, karanlik, '!' uyaninca gelir
+	printf 'kip=0 dustu=1 sayi=1\n' > "$T/sdio-durum"
+	karart; sleep 3
+	sd_kontrol "karanlikta fb tek renk (cizim yok)" $([ "$(T_ 0 0 1080 2312)" = bos ] && echo 1 || echo 0)
+	uyan; sleep 3
+	sd_kontrol "uyanista ('!' <= 5 sn) durum cubugu uyarisi gorundu" $([ "$(T_ 300 30 80 65)" != bos ] && echo 1 || echo 0)
+	kill $P 2>/dev/null; wait $P 2>/dev/null
+	sd_kontrol "kabuk logunda KDSETMODE/tty hatasi yok (masa: ioctl atlanir)" $(! grep -q "konsol:" "$T/kabuk-sdio-$TMS.log" && echo 1 || echo 0)
+	unset KK_GUNLUK KK_SDIO_DURUM KK_MEMINFO KK_LOADAVG KK_DISK KK_KILIT
+}
+if [ -z "${SADECE:-}" ] || [ "${SADECE:-}" = sdio ]; then
+TMS=A; sdio_kosusu A
+TMS=B; sdio_kosusu B
+echo "sdio sinama: $SK_ tamam, $SH_ hata" >> "$S"
+mkdir -p "$GORUNTU"
+for f in "$T"/sdio-*.png; do cp "$f" "$GORUNTU/masa-$(basename "$f")"; done
+fi
 
 cat "$S"; echo "--- kabuk.log:"; head -20 "$T/kabuk.log"; echo "--- kabuk19.log:"; head -10 "$T/kabuk19.log"
