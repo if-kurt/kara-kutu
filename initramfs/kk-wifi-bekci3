@@ -1,10 +1,12 @@
 #!/bin/sh
-# Kara Kutu G78: Wi-Fi bekcisi (ana hat Debian, kk-wifi-bekci3.timer: acilistan 3 dk sonra, 60 sn'de bir; Debian'da dash).
+# Kara Kutu G78/G134: Wi-Fi bekcisi (ana hat Debian, kk-wifi-bekci3.timer: acilistan 3 dk sonra, 60 sn'de bir; Debian'da dash).
 # G59-C kk-wifi-bekci2'nin yerine (bakımcı 2026-12-02: Wi-Fi yeniden baslatmaya kadar kapali kalmasin; tasarım G78 madde 2).
 # Saglik = m3b HAZIR (DUR degil) + wpa COMPLETED + cfg80211 bagli (iw link Connected) + wlan0 varsayilan agecidine ping.
 # AP YOKLUGU ariza degil: saglik bozuk, m3b HAZIR, tarama sonucunda BSS var ama bizim aglarimizdan (wpa list_networks SSID'leri)
 #   hicbiri yok -> AP-YOK (saglik sayaci sifirlanir, eylem yok). Tarama sonucu hic yoksa saglik bozuk sayilir.
 #   SSID/BSSID HIC BIR satira yazilmaz (karsilastirma bellekte).
+# G134 MICE-DINLE kipi: /run/kk-wifi/b3-kip = "mice-dinle <bitis_epoch>" (en cok +1800 sn). m3b HAZIR ve DUR=0 iken gecici
+#   sinyal/ping dusuklugu bozuk sayilmaz, eylem yapilmaz; sure gecince dosya yok sayilir. m3b DUR asla ortulmez.
 # Eylemler (kesintisiz bozuk sure; ornekler arasi > BOSLUK sn ise sayim yeniden baslar):
 #   >= WPA_SN (300): kk-wpa bir kez yeniden baslatilir (bu bozukluk boyunca bir kez; m3b DUR varsa ATLANIR).
 #   >= REBOOT_SN (600): neden kalici kaydedilir (/var/lib/kk-kok/wifi-bekci.son; sayaclar .say/.zaman), sync + geri okuma,
@@ -79,12 +81,29 @@ wst=$(W status | sed -n 's/^wpa_state=//p' | head -n 1)
 lk=$(timeout -k 2 5 iw dev wlan0 link 2>/dev/null)
 case $lk in Connected*) ;; *) NED="${NED:+$NED,}cfg:bagli-degil";; esac
 sg=$(printf '%s\n' "$lk" | sed -n 's/^[[:space:]]*signal: \(-\{0,1\}[0-9]\{1,3\}\) dBm.*/\1/p' | head -n 1); lk=
-if [ -n "$sg" ]; then echo "$sg" > /run/kk-wifi/b3-sinyal.y 2>/dev/null && mv -f /run/kk-wifi/b3-sinyal.y /run/kk-wifi/b3-sinyal 2>/dev/null
-else rm -f /run/kk-wifi/b3-sinyal 2>/dev/null; fi
+if [ -n "$sg" ]; then echo "$sg" > "$RUN/b3-sinyal.y" 2>/dev/null && mv -f "$RUN/b3-sinyal.y" "$RUN/b3-sinyal" 2>/dev/null
+else rm -f "$RUN/b3-sinyal" 2>/dev/null; fi
 gw=$(timeout -k 2 5 ip -4 route show default dev wlan0 2>/dev/null | sed -n 's/^default via \([0-9.]*\) .*/\1/p' | head -n 1)
 if [ -z "$gw" ]; then NED="${NED:+$NED,}rota-yok"
 else timeout -k 2 12 ping -n -q -c 3 -W 2 -I wlan0 "$gw" >/dev/null 2>&1 || NED="${NED:+$NED,}ping"; fi
 [ "$SAHTE" = kotu ] && NED="sahte(${NED:-saglikli})"
+
+# G134: ROC dinleme penceresinde (b3-kip = "mice-dinle <bitis_epoch>") m3b HAZIR ve DUR=0 iken gecici dusukluk eylem uretmez
+if [ -f "$RUN/b3-kip" ] && [ $HAZIR = 1 ] && [ $DUR = 0 ]; then
+	kip=$(head -n 1 "$RUN/b3-kip" 2>/dev/null)
+	case $kip in
+	"mice-dinle "*)
+		bit=${kip#mice-dinle }
+		NOWK=$(date +%s 2>/dev/null)
+		if sayi "$bit" && sayi "$NOWK" && [ "$bit" -ge "$NOWK" ] && [ $((bit - NOWK)) -le 1800 ]; then
+			rm -f "$RUN/b3-kotu-bas" "$RUN/b3-wpa-yapildi"
+			echo "$up" > "$RUN/b3-son-ornek"
+			karar MICE-DINLE "(kip aktif kalan=$((bit - NOWK))s; eylem yok; ${NED:-saglikli})"
+			exit 0
+		fi
+		;;
+	esac
+fi
 
 # AP-YOK: saglik bozuk, m3b HAZIR (DUR yok), taramada BSS var ama bizimkilerden hicbiri yok (SSID'ler yalniz bellekte)
 APYOK=0
