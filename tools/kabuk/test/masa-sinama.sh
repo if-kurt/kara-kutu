@@ -7,7 +7,8 @@
 #   Kosu 3 = USB onyukleme (G124): sahte kk-usb-kip + sahte configfs; A ve B temalari (usb_kosusu).
 #   Kosu 4 = kilit ekrani, PIN, Sistem sayfasi, konsol/uyanis (G125; kilit_kosusu, A ve B).
 #   Kosu 5 = SDIO guvenli kip uyarisi (durum cubugu "!", Sistem uyari karti) + /run/kk-gunluk etiketi (G126; sdio_kosusu).
-#   SADECE=usb -> yalniz kosu 3; SADECE=kilit -> yalniz kosu 4; SADECE=sdio -> yalniz kosu 5 (kisa yol). cikti: $T/*.png, $T/sonuc.txt ; PNG'ler GORUNTU dizinine de kopyalanir (masa-{A,B}-*.png)
+#   Kosu 6 = Wi-Fi seviyesi/hizi (Ayarlar karti, Sistem sayfasi) + ana ekran bildirim satiri (G127; wifi_kosusu).
+#   SADECE=wifi -> yalniz kosu 6; SADECE=usb -> yalniz kosu 3; SADECE=kilit -> yalniz kosu 4; SADECE=sdio -> yalniz kosu 5 (kisa yol). cikti: $T/*.png, $T/sonuc.txt ; PNG'ler GORUNTU dizinine de kopyalanir (masa-{A,B}-*.png)
 set -u
 K=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${1:-$K/build-host/kk-kabuk}
@@ -414,7 +415,7 @@ kilit_kosusu() {
 	# --- Sistem sayfasi (Ayarlar > Sistem)
 	O dokun 540 1000 100; sleep 1.5
 	png "$T/kilit-$TMK-ayarlar.png"
-	O dokun 540 1455 100; sleep 1.5
+	O dokun 540 1555 100; sleep 1.5
 	png "$T/kilit-$TMK-sistem.png"
 	echo "[$TMK] sistem sayfasi: centik: $(T_ 440 0 200 120)" >> "$S"
 	n0=$(lsay 'sistem: okundu')
@@ -541,7 +542,7 @@ fi
 # ================= KOSU 5: SDIO guvenli kip uyarisi + gunluk etiketi (G126) =================
 SK_=0; SH_=0
 sd_kontrol() { if [ "$2" = 1 ]; then SK_=$((SK_ + 1)); echo "[$TMS] sdio TAMAM: $1" >> "$S"; else SH_=$((SH_ + 1)); echo "[$TMS] sdio HATA: $1" >> "$S"; fi; }
-# ekran sabitleri: durum cubugu "!" x300-380 y30-95; Sistem uyari karti y1336-1526 (sayfa y0=120); gunluk satiri degeri y420-500
+# ekran sabitleri: durum cubugu "!" x300-380 y30-95; Sistem uyari karti y1672-1862 (sayfa y0=120); gunluk satiri degeri y420-500
 sdio_kosusu() {
 	local TMS=$1 P
 	export KK_GUNLUK="$T/run-gunluk" KK_SDIO_DURUM="$T/sdio-durum" KK_MEMINFO="$T/meminfo" KK_LOADAVG="$T/loadavg" KK_DISK="$T" KK_KILIT="$T/kilit-yok"
@@ -560,9 +561,9 @@ sdio_kosusu() {
 	sd_kontrol "sdio-durum yok: durum cubugunda '!' yok" $([ "$(T_ 300 30 80 65)" = bos ] && echo 1 || echo 0)
 	echo "[$TMS] sdio ana (yok): centik x440-640 y0-120: $(T_ 440 0 200 120)" >> "$S"
 	O dokun 540 1000 100; sleep 1.5
-	O dokun 540 1455 100; sleep 1.5
+	O dokun 540 1555 100; sleep 1.5
 	png "$T/sdio-$TMS-sistem-yok.png"; cp "$T/fb.raw" "$T/fb.s0"
-	sd_kontrol "sdio-durum yok: Sistem uyari karti yok (y1336-1526 bos)" $([ "$(T_ 60 1336 960 190)" = bos ] && echo 1 || echo 0)
+	sd_kontrol "sdio-durum yok: Sistem uyari karti yok (y1672-1862 bos)" $([ "$(T_ 60 1672 960 190)" = bos ] && echo 1 || echo 0)
 	sd_kontrol "/run/kk-gunluk yok: etiket '—' ve karti tasmaz (satir y420-500 dolu, kutu icinde)" $([ "$(T_ 60 420 960 80)" != bos ] && echo 1 || echo 0)
 	# --- 2. gunluk etiketi
 	printf '22 (G126)\n' > "$T/run-gunluk"; sleep 5.5
@@ -571,17 +572,17 @@ sdio_kosusu() {
 	cp "$T/fb.raw" "$T/fb.s1"
 	# --- 3. dustu=0: uyari yok
 	printf 'kip=2 dustu=0 sayi=0\n' > "$T/sdio-durum"; sleep 5.5
-	sd_kontrol "dustu=0: Sistem uyari karti yok, sayfa ayni" $([ "$(T_ 60 1336 960 190)" = bos ] && echo 1 || echo 0)
+	sd_kontrol "dustu=0: Sistem uyari karti yok, sayfa ayni" $([ "$(T_ 60 1672 960 190)" = bos ] && echo 1 || echo 0)
 	# --- 4. dustu=1 sayi=1
 	printf 'kip=0 dustu=1 sayi=1\n' > "$T/sdio-durum"; sleep 5.5
 	png "$T/sdio-$TMS-sistem-sayi1.png"; cp "$T/fb.raw" "$T/fb.s2"
-	sd_kontrol "dustu=1 sayi=1: uyari karti gorundu (<= 5 sn)" $([ "$(T_ 60 1336 960 190)" != bos ] && echo 1 || echo 0)
-	sd_kontrol "uyari karti kutu icinde (x<=1024, y<=1530)" $(T_ 0 1330 1080 220 | awk '{ print ($3 <= 1024 && $4 <= 1530) ? 1 : 0 }')
-	echo "[$TMS] sdio sistem sayi=1: uyari karti kutusu (y1336-1526): $(T_ 0 1330 1080 220) ; centik: $(T_ 440 0 200 120)" >> "$S"
+	sd_kontrol "dustu=1 sayi=1: uyari karti gorundu (<= 5 sn)" $([ "$(T_ 60 1672 960 190)" != bos ] && echo 1 || echo 0)
+	sd_kontrol "uyari karti kutu icinde (x<=1024, y<=1866)" $(T_ 0 1666 1080 220 | awk '{ print ($3 <= 1024 && $4 <= 1866) ? 1 : 0 }')
+	echo "[$TMS] sdio sistem sayi=1: uyari karti kutusu (y1672-1862): $(T_ 0 1666 1080 220) ; centik: $(T_ 440 0 200 120)" >> "$S"
 	# --- 5. sayi=2
 	printf 'kip=0 dustu=1 sayi=2\n' > "$T/sdio-durum"; sleep 5.5
 	png "$T/sdio-$TMS-sistem-sayi2.png"
-	sd_kontrol "sayi=2: uyari metni degisti (kalici)" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.s2" "$T/fb.raw" 1336 1526)" != ayni ] && echo 1 || echo 0)
+	sd_kontrol "sayi=2: uyari metni degisti (kalici)" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.s2" "$T/fb.raw" 1672 1862)" != ayni ] && echo 1 || echo 0)
 	# --- 6. ana ekran durum cubugu (geri; dustu=1 sayi=2)
 	O dokun $GERI_X $GERI_Y 100; sleep 1.2
 	O dokun $GERI_X $GERI_Y 100; sleep 1.5
@@ -612,6 +613,157 @@ TMS=B; sdio_kosusu B
 echo "sdio sinama: $SK_ tamam, $SH_ hata" >> "$S"
 mkdir -p "$GORUNTU"
 for f in "$T"/sdio-*.png; do cp "$f" "$GORUNTU/masa-$(basename "$f")"; done
+fi
+
+# ================= KOSU 6: Wi-Fi seviyesi/hizi + bildirim satiri (G127) =================
+WK_=0; WH_=0
+w_kontrol() { if [ "$2" = 1 ]; then WK_=$((WK_ + 1)); echo "[$TMW] wifi TAMAM: $1" >> "$S"; else WH_=$((WH_ + 1)); echo "[$TMW] wifi HATA: $1" >> "$S"; fi; }
+# ekran sabitleri: bildirim kapsulu x60-1020 y366-438 (tara bolgesi y372-432); Ayarlar Wi-Fi karti y1210-1460 (satirlar +84/+132/+180);
+#   Sistem karti (540,1555); bildirim dokunusu (540,402)
+wifi_ortam() {
+	export KK_GUNLUK="$T/run-gunluk" KK_SDIO_DURUM="$T/sdio-durum" KK_MEMINFO="$T/meminfo" KK_LOADAVG="$T/loadavg" KK_DISK="$T" KK_KILIT="$T/kilit-yok" \
+		KK_WIRELESS="$T/yok-wireless" KK_SINYAL="$T/b3-sinyal" KK_WLAN_RX="$T/wrx" KK_WLAN_TX="$T/wtx" \
+		KK_KABUK_KOK="$T/wkok" KK_KABUK_USB_KIP="$K/test/sahte-kk-usb-kip.sh" SAHTE_USB_DIR="$T/wusb" KK_SARJ="$T/sarj"
+}
+wifi_sifirla() {
+	rm -f "$T/run-gunluk" "$T/sdio-durum" "$T/kilit-yok" "$T/b3-sinyal" "$T/wrx" "$T/wtx"
+	rm -rf "$T/wkok" "$T/wusb"; mkdir -p "$T/wusb"; : > "$T/wusb/cagri.log"; echo ok > "$T/wusb/mod"
+	mkdir -p "$T/wkok/var/lib/kk-onyukleme" "$T/wkok/sys/kernel/config/usb_gadget/kk/configs/c.1" \
+		"$T/wkok/sys/kernel/config/usb_gadget/kk/functions/mass_storage.usb0/lun.0" "$T/wkok/sys/class/udc/fake.dwc3" "$T/wkok/run"
+	echo "not attached" > "$T/wkok/sys/class/udc/fake.dwc3/state"
+	truncate -s 1000000256 "$T/wkok/var/lib/kk-onyukleme/winpe.img"; printf 'Windows PE\n' > "$T/wkok/var/lib/kk-onyukleme/winpe.ad"
+	echo up > "$T/operstate"
+	echo "pil: adc=10 31.500 C rx=00000000/00000000 istek=1 | soc: max=31.000 min=29.000" > "$T/sensor"
+	sarj_yaz "$D_HARICI" harici; echo 57 > "$T/sarj/yuzde"
+}
+# senaryo ayarlari: wifi_yok sdio pil sicak usb (her biri 1 = acik)
+w_ayar() {
+	[ "$1" = 1 ] && echo down > "$T/operstate" || echo up > "$T/operstate"
+	[ "$2" = 1 ] && printf 'kip=0 dustu=1 sayi=1\n' > "$T/sdio-durum" || rm -f "$T/sdio-durum"
+	if [ "$3" = 1 ]; then sarj_yaz "$D_PILDE" pil; echo 15 > "$T/sarj/yuzde"; else sarj_yaz "$D_HARICI" harici; echo 57 > "$T/sarj/yuzde"; fi
+	if [ "$4" = 1 ]; then echo "pil: adc=10 31.500 C rx=00000000/00000000 istek=1 | soc: max=58.000 min=29.000" > "$T/sensor"
+	else echo "pil: adc=10 31.500 C rx=00000000/00000000 istek=1 | soc: max=31.000 min=29.000" > "$T/sensor"; fi
+	if [ "$5" = 1 ]; then
+		ln -sfn x "$T/wkok/sys/kernel/config/usb_gadget/kk/configs/c.1/mass_storage.usb0"
+		echo "/var/lib/kk-onyukleme/winpe.img" > "$T/wkok/sys/kernel/config/usb_gadget/kk/functions/mass_storage.usb0/lun.0/file"
+	else
+		rm -f "$T/wkok/sys/kernel/config/usb_gadget/kk/configs/c.1/mass_storage.usb0"
+		: > "$T/wkok/sys/kernel/config/usb_gadget/kk/functions/mass_storage.usb0/lun.0/file"
+	fi
+}
+w_basla() { : > "$T/par.log"; : > "$T/fb.raw"; "$BIN" --sure 300 > "$T/kabuk-wifi-$TMW.log" 2>&1 & WP=$!; sleep 3.5; }
+w_dur() { kill $WP 2>/dev/null; wait $WP 2>/dev/null; }
+# sayaclari N sn boyunca her sn arttirir (ornekleme yarisini onler)
+w_artir() { local i r t; r=$(cat "$T/wrx" 2>/dev/null || echo 0); t=$(cat "$T/wtx" 2>/dev/null || echo 0)
+	for i in $(seq 1 "$1"); do r=$((r + 1000000)); t=$((t + 100000)); echo $r > "$T/wrx"; echo $t > "$T/wtx"; sleep 1; done; }
+w_sayfa() { grep "^sayfa=" "$T/par.log" | tail -n 1; }
+BIL_B="0 360 1080 84"
+wifi_kosusu() {
+	local TMW=$1 WP n s ad
+	wifi_ortam; wifi_sifirla
+	rm -f "$T/sarj-kip" "$T/ekran-parlaklik"; echo "$TMW" > "$T/tema"; echo 881 > "$T/bl"; echo "devralindi=1 askida=0 dpms=1" > "$T/drm"
+	printf 'MemTotal:        3898920 kB\nMemFree:          100000 kB\nMemAvailable:    2500000 kB\n' > "$T/meminfo"
+	printf '0.52 0.40 0.31 1/234 5678\n' > "$T/loadavg"
+	# --- 1. bildirimsiz ana ekran
+	w_ayar 0 0 0 0 0; w_basla
+	png "$T/wifi-$TMW-ana-bildirimsiz.png"; cp "$T/fb.raw" "$T/fb.w0"
+	w_kontrol "bildirimsiz: satir bos (y360-444)" $([ "$(T_ $BIL_B)" = bos ] && echo 1 || echo 0)
+	w_kontrol "bildirimsiz: centik x440-640 y0-120 bos" $([ "$(T_ 440 0 200 120)" = bos ] && echo 1 || echo 0)
+	w_dur
+	# --- 2. her tur ayri: goruntu, sinir, centik, dokununca sayfa
+	for sen in "1 0 0 0 0 wifi 1" "0 1 0 0 0 sdio 4" "0 0 1 0 0 pil 2" "0 0 0 1 0 sicak 4" "0 0 0 0 1 usb 3"; do
+		set -- $sen
+		ad=$6
+		w_ayar $1 $2 $3 $4 $5; w_basla
+		png "$T/wifi-$TMW-ana-$ad.png"; cp "$T/fb.raw" "$T/fb.w-$ad"
+		w_kontrol "$ad: bildirim satiri gorundu" $([ "$(T_ $BIL_B)" != bos ] && echo 1 || echo 0)
+		w_kontrol "$ad: satir kutusu x56-1024 y366-440 icinde" $(T_ $BIL_B | awk '{ print ($1 >= 56 && $3 <= 1024 && $2 >= 366 && $4 <= 440) ? 1 : 0 }')
+		w_kontrol "$ad: centik x440-640 y0-120 bos" $([ "$(T_ 440 0 200 120)" = bos ] && echo 1 || echo 0)
+		w_kontrol "$ad: kartlara tasmaz (y440-458 bos)" $([ "$(T_ 0 440 1080 16)" = bos ] && echo 1 || echo 0)
+		echo "[$TMW] wifi $ad: satir kutusu $(T_ $BIL_B)" >> "$S"
+		O dokun 540 402 100; sleep 1.5
+		w_kontrol "$ad: dokununca sayfa $7 acildi" $([ "$(w_sayfa)" = "sayfa=$7" ] && echo 1 || echo 0)
+		w_dur
+	done
+	# --- 3. oncelik: hepsi acik -> en ustteki; kalkinca siradaki (goruntu tekil senaryoyla ayni)
+	n=0
+	for sen in "1 1 1 1 1 wifi 1" "0 1 1 1 1 sdio 4" "0 0 1 1 1 pil 2" "0 0 0 1 1 sicak 4" "0 0 0 0 1 usb 3"; do
+		set -- $sen
+		ad=$6
+		w_ayar $1 $2 $3 $4 $5; w_basla
+		w_kontrol "oncelik: $ad onde (goruntu tekil senaryoyla ayni)" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.w-$ad" "$T/fb.raw" 372 432)" = ayni ] && echo 1 || echo 0)
+		w_dur
+	done
+	# --- 4. guc olayi: ayarlar sayfasinda (4 sn ritim) pilde -> harici -> pil
+	w_ayar 0 0 0 0 0; w_basla
+	O dokun 540 1000 100; sleep 1.5
+	sarj_yaz "$D_PILDE" pil; echo 57 > "$T/sarj/yuzde"; sleep 6
+	O dokun $GERI_X $GERI_Y 100; sleep 1.5
+	png "$T/wifi-$TMW-ana-guc-olay.png"
+	w_kontrol "guc olayi (harici -> pil): satir gorundu" $([ "$(T_ $BIL_B)" != bos ] && echo 1 || echo 0)
+	O dokun 540 402 100; sleep 1.5
+	w_kontrol "guc olayi: dokununca Pil sayfasi (sayfa=2)" $([ "$(w_sayfa)" = "sayfa=2" ] && echo 1 || echo 0)
+	w_dur
+	# --- 5. karanlikta yutma + cizim yok
+	w_ayar 1 0 0 0 0; w_basla
+	: > "$T/par.log"
+	echo 0 > "$T/bl"; sleep 3
+	w_kontrol "karanlik: fb tek renk (cizim yok)" $([ "$(T_ 0 0 1080 2312)" = bos ] && echo 1 || echo 0)
+	O dokun 540 402 100; sleep 1.2
+	w_kontrol "karanlikta bildirim satirina dokunus sayfa acmaz" $([ -z "$(w_sayfa)" ] && echo 1 || echo 0)
+	echo 881 > "$T/bl"; sleep 2.5
+	w_kontrol "uyanista bildirim satiri gorundu" $([ "$(T_ $BIL_B)" != bos ] && echo 1 || echo 0)
+	O dokun 540 402 100; sleep 1.5
+	w_kontrol "uyaniktan sonra dokunus sayfa 1 acar" $([ "$(w_sayfa)" = "sayfa=1" ] && echo 1 || echo 0)
+	w_dur
+	# --- 6. Ayarlar Wi-Fi karti + Sistem sayfasi: seviye, yas, hiz
+	w_ayar 0 0 0 0 0
+	echo -52 > "$T/b3-sinyal"; echo 1000000 > "$T/wrx"; echo 100000 > "$T/wtx"
+	w_basla
+	O dokun 540 1000 100; sleep 5.5
+	png "$T/wifi-$TMW-ayar-ilk.png"; cp "$T/fb.raw" "$T/fb.a0"
+	w_artir 9
+	png "$T/wifi-$TMW-ayar-hiz.png"; cp "$T/fb.raw" "$T/fb.a1"
+	w_kontrol "hiz: sayac ilerleyince Wi-Fi karti degisti (hiz satiri geldi)" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.a0" "$T/fb.a1" 1210 1460)" != ayni ] && echo 1 || echo 0)
+	sleep 9.5
+	png "$T/wifi-$TMW-ayar-durmus.png"; cp "$T/fb.raw" "$T/fb.a2"
+	w_kontrol "hiz: sayac durunca satir gizlendi (kart ilk goruntuyle ayni)" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.a0" "$T/fb.a2" 1210 1460)" = ayni ] && echo 1 || echo 0)
+	echo 5000000 > "$T/wrx"; sleep 5.5
+	w_kontrol "hiz: sayac geri gitti: satir gizli, hata yok" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.a0" "$T/fb.raw" 1210 1460)" = ayni ] && echo 1 || echo 0)
+	echo 9000000 > "$T/wrx"; echo 1500000 > "$T/wtx"; sleep 5.5; echo 17000000 > "$T/wrx"; sleep 4.5
+	rm -f "$T/wrx"; sleep 5.5
+	w_kontrol "hiz: wlan0 sayaci yok: satir gizli" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.a0" "$T/fb.raw" 1210 1460)" = ayni ] && echo 1 || echo 0)
+	touch -d '-200 seconds' "$T/b3-sinyal"; sleep 5.5
+	png "$T/wifi-$TMW-ayar-bayat.png"
+	w_kontrol "bayat sinyal (200 sn): seviye/olcum satirlari degisti" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.a0" "$T/fb.raw" 1210 1460)" != ayni ] && echo 1 || echo 0)
+	echo -70 > "$T/b3-sinyal"; sleep 5.5
+	png "$T/wifi-$TMW-ayar-zayif.png"
+	O dokun 540 1555 100; sleep 5.5
+	png "$T/wifi-$TMW-sistem.png"
+	w_kontrol "Sistem sayfasi acildi (sayfa=4)" $([ "$(w_sayfa)" = "sayfa=4" ] && echo 1 || echo 0)
+	echo 1000000 > "$T/wrx"; echo 100000 > "$T/wtx"; echo -52 > "$T/b3-sinyal"; sleep 5.5
+	cp "$T/fb.raw" "$T/fb.s0"
+	w_artir 9
+	png "$T/wifi-$TMW-sistem-hiz.png"
+	w_kontrol "Sistem sayfasi: hiz gelince sayfa degisti" $([ "$($PY "$K/test/tara.py" --fark "$T/fb.s0" "$T/fb.raw" 120 2312)" != ayni ] && echo 1 || echo 0)
+	# karanlikta okuma/cizim yok (Sistem sayfasi acik)
+	echo 0 > "$T/bl"; sleep 3
+	cp "$T/fb.raw" "$T/fb.k0"
+	echo 11000000 > "$T/wrx"; sleep 6
+	w_kontrol "karanlikta Sistem sayfasi: fb tek renk, sayac degisince cizim yok" $([ "$(T_ 0 0 1080 2312)" = bos ] && echo 1 || echo 0)
+	w_dur
+	w_kontrol "kabuk logunda SSID/MAC/IP izi yok" $(! grep -Eiq "ssid|bssid|([0-9a-f]{2}:){5}[0-9a-f]{2}|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" "$T/kabuk-wifi-$TMW.log" && echo 1 || echo 0)
+	unset KK_GUNLUK KK_SDIO_DURUM KK_MEMINFO KK_LOADAVG KK_DISK KK_KILIT KK_WIRELESS KK_SINYAL KK_WLAN_RX KK_WLAN_TX KK_KABUK_KOK KK_KABUK_USB_KIP SAHTE_USB_DIR
+	export KK_WIRELESS="$T/wireless"
+	echo up > "$T/operstate"
+}
+if [ -z "${SADECE:-}" ] || [ "${SADECE:-}" = wifi ]; then
+WK_=0; WH_=0
+wifi_kosusu A
+wifi_kosusu B
+echo "wifi sinama: $WK_ tamam, $WH_ hata" >> "$S"
+mkdir -p "$GORUNTU"
+for f in "$T"/wifi-*.png; do cp "$f" "$GORUNTU/masa-$(basename "$f")"; done
 fi
 
 cat "$S"; echo "--- kabuk.log:"; head -20 "$T/kabuk.log"; echo "--- kabuk19.log:"; head -10 "$T/kabuk19.log"

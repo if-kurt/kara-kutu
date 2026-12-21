@@ -1,71 +1,209 @@
 #!/bin/sh
-# kk-usb-kip: USB gadget kipi (G124). Acilista her zaman NCM (initramfs init kurar); bu arac yalniz kullanici istediginde degistirir.
+# kk-usb-kip: USB gadget kipi (G124 + G131). Acilista her zaman yalniz NCM (initramfs init kurar).
 #   kk-usb-kip durum
-#   kk-usb-kip ag                               -> yalniz NCM (MSC islevi kaldirilir, dosya kapanir)
+#   kk-usb-kip ag                               -> yalniz NCM (MSC, HID, ACM kaldirilir)
 #   kk-usb-kip onyukleme <ad.img> [yalniz-msc]  -> NCM + salt okunur MSC (bilesik); yalniz-msc: NCM cikarilir, SURE sn sonra ag'a doner
-# Imaj yalniz $DIZIN altindan, duz dosya, ad [A-Za-z0-9._-]+.img. LUN: ro=1 removable=1 cdrom=0 (hedef PC imaji degistiremez).
-# UDC ayir/bagla; her adim geri okunur; hata olursa ag'a donulur. Her degisiklik journal'a (kk-usb-kip) yazilir.
+#   kk-usb-kip hid [--vm-sinama]                -> NCM + HID (klavye, fare, medya) + ACM bilesik
+# Guvenlik (G131):
+#   - ana makineye takiliyken (NCM'de 172.16.42.2 yanit veriyorsa) hid kipi reddedilir.
+#   - Tek istisna VM sinamasi icin acik --vm-sinama bayragi (kabuk bu bayragi asla vermez).
+#   - HID tanimlayicilari ayri dosyada: /usr/local/share/kk-usb/kk-hid-tanim.sh (KK_HID_TANIM).
+#   - ag veya onyukleme kipine donerken /run/kk-hid/gonderim-acik anahtari kapatilir.
+# Imaj yalniz $DIZIN altindan, duz dosya, ad [A-Za-z0-9._-]+.img. LUN: ro=1 removable=1 cdrom=0.
+# UDC ayir/bagla; her adim geri okunur; hata olursa ag'a donulur.
 # SSH (NCM) gecis sirasinda koptugu icin is kendini systemd-run ile ayri birimde calistirir.
 set -u
-G=/sys/kernel/config/usb_gadget/kk
+G=${KK_USB_GADGET:-/sys/kernel/config/usb_gadget/kk}
+UDC_DIR=${KK_USB_UDC_DIR:-/sys/class/udc}
 DIZIN=${KK_USB_DIZIN:-/var/lib/kk-onyukleme}
 SURE=${KK_USB_MSC_SURE:-1200}
 MSC=$G/functions/mass_storage.usb0
+ACM=$G/functions/acm.usb0
 C=$G/configs/c.1
-DURUM=/run/kk-usb-kip.durum
+DURUM=${KK_USB_DURUM:-/run/kk-usb-kip.durum}
+HID_TANIM=${KK_HID_TANIM:-/usr/local/share/kk-usb/kk-hid-tanim.sh}
+HID_ANAHTAR=${KK_HID_ANAHTAR:-/run/kk-hid/gonderim-acik}
+HOST_IP=${KK_USB_HOST_IP:-172.16.42.2}
+ARAC=${KK_USB_ARAC:-/usr/local/sbin/kk-usb-kip}
 
-log() { logger -t kk-usb-kip -- "$*" 2>/dev/null; echo "kk-usb-kip: $*"; }
+log() { logger -t kk-usb-kip -- "$*" 2>/dev/null || true; echo "kk-usb-kip: $*"; }
 oku() { cat "$1" 2>/dev/null | head -1; }
 yaz() { printf '%s\n' "$2" > "$1" 2>/dev/null; }
-udc_ad() { ls /sys/class/udc 2>/dev/null | head -1; }
-udc_durum() { oku /sys/class/udc/$(udc_ad)/state; }
-durum_yaz() { yaz $DURUM "$*"; }
+udc_ad() { ls "$UDC_DIR" 2>/dev/null | head -1; }
+udc_durum() { u=$(udc_ad); [ -n "$u" ] && oku "$UDC_DIR/$u/state"; }
+durum_yaz() { mkdir -p "$(dirname "$DURUM")" 2>/dev/null || true; yaz "$DURUM" "$*"; }
+hid_anahtar_kapat() { rm -f "$HID_ANAHTAR" 2>/dev/null || true; }
 
-kullanim() { echo "kullanim: kk-usb-kip durum | ag | onyukleme <ad.img> [yalniz-msc]" >&2; exit 64; }
-
-durum() {
-	k=ag; [ -L $C/mass_storage.usb0 ] && k=onyukleme
-	n=0; [ -L $C/ncm.usb0 ] && n=1
-	f=; [ -d $MSC ] && f=$(oku $MSC/lun.0/file)
-	echo "kip=$k ncm=$n udc=$(oku $G/UDC) durum=$(udc_durum) imaj=${f:-yok} ro=$( [ -d $MSC ] && oku $MSC/lun.0/ro || echo -) son=$(oku $DURUM)"
+kullanim() {
+	echo "kullanim: kk-usb-kip durum | ag | onyukleme <ad.img> [yalniz-msc] | hid [--vm-sinama]" >&2
+	exit 64
 }
 
-ayir() { yaz $G/UDC ""; i=0; while [ -n "$(oku $G/UDC)" ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done; [ -z "$(oku $G/UDC)" ]; }
-bagla() { u=$(udc_ad); [ -n "$u" ] || return 1; yaz $G/UDC "$u"; [ "$(oku $G/UDC)" = "$u" ]; }
+ana_makine_bagli_mi() {
+	if [ -n "${KK_USB_HOST_PING:-}" ]; then
+		sh -c "$KK_USB_HOST_PING" >/dev/null 2>&1
+		return $?
+	fi
+	ping -c 1 -W 1 "$HOST_IP" >/dev/null 2>&1
+}
+
+durum() {
+	k=ag
+	[ -L "$C/mass_storage.usb0" ] && k=onyukleme
+	if [ -L "$C/hid.usb0" ] || [ -L "$C/hid.usb1" ] || [ -L "$C/hid.usb2" ] || [ -L "$C/acm.usb0" ]; then
+		k=hid
+	fi
+	n=0; [ -L "$C/ncm.usb0" ] && n=1
+	h=0; [ -L "$C/hid.usb0" ] && [ -L "$C/hid.usb1" ] && [ -L "$C/hid.usb2" ] && h=1
+	a=0; [ -L "$C/acm.usb0" ] && a=1
+	f=; [ -d "$MSC" ] && f=$(oku "$MSC/lun.0/file")
+	echo "kip=$k ncm=$n hid=$h acm=$a udc=$(oku "$G/UDC") durum=$(udc_durum) imaj=${f:-yok} ro=$( [ -d "$MSC" ] && oku "$MSC/lun.0/ro" || echo -) son=$(oku "$DURUM")"
+}
+
+ayir() {
+	yaz "$G/UDC" ""
+	i=0
+	while [ -n "$(oku "$G/UDC")" ] && [ $i -lt 20 ]; do sleep 0.1; i=$((i + 1)); done
+	[ -z "$(oku "$G/UDC")" ]
+}
+
+bagla() {
+	u=$(udc_ad)
+	[ -n "$u" ] || return 1
+	yaz "$G/UDC" "$u"
+	[ "$(oku "$G/UDC")" = "$u" ]
+}
+
+msc_temizle() {
+	[ -L "$C/mass_storage.usb0" ] && rm -f "$C/mass_storage.usb0"
+	if [ -d "$MSC" ]; then
+		yaz "$MSC/lun.0/file" ""
+		rmdir "$MSC" 2>/dev/null || log "UYARI: mass_storage.usb0 silinemedi"
+	fi
+}
+
+hid_acm_temizle() {
+	for i in 0 1 2; do
+		[ -L "$C/hid.usb$i" ] && rm -f "$C/hid.usb$i"
+		if [ -d "$G/functions/hid.usb$i" ]; then
+			if [ -n "${KK_USB_TEST:-}" ]; then
+				rm -rf "$G/functions/hid.usb$i"
+			else
+				rmdir "$G/functions/hid.usb$i" 2>/dev/null || log "UYARI: hid.usb$i silinemedi"
+			fi
+		fi
+	done
+	[ -L "$C/acm.usb0" ] && rm -f "$C/acm.usb0"
+	if [ -d "$ACM" ]; then
+		if [ -n "${KK_USB_TEST:-}" ]; then
+			rm -rf "$ACM"
+		else
+			rmdir "$ACM" 2>/dev/null || log "UYARI: acm.usb0 silinemedi"
+		fi
+	fi
+}
+
+hid_islev_kur() {
+	idx=$1; proto=$2; sub=$3; rlen=$4; desc=$5; dlen=$6
+	hf=$G/functions/hid.usb$idx
+	[ -d "$hf" ] || mkdir "$hf" || { log "HATA: hid.usb$idx olusturulamadi (cekirdekte USB_CONFIGFS_F_HID yok?)"; return 1; }
+	yaz "$hf/protocol" "$proto" || return 1
+	yaz "$hf/subclass" "$sub" || return 1
+	yaz "$hf/report_length" "$rlen" || return 1
+	printf "$desc" > "$hf/report_desc" 2>/dev/null || { log "HATA: hid.usb$idx report_desc yazilamadi"; return 1; }
+	got_len=$(wc -c < "$hf/report_desc" 2>/dev/null | tr -d ' ')
+	if [ "$(oku "$hf/protocol")" != "$proto" ] || [ "$(oku "$hf/subclass")" != "$sub" ] \
+		|| [ "$(oku "$hf/report_length")" != "$rlen" ] || [ "$got_len" != "$dlen" ]; then
+		log "HATA: hid.usb$idx geri okuma (p=$(oku "$hf/protocol") s=$(oku "$hf/subclass") l=$(oku "$hf/report_length") d=$got_len/$dlen)"
+		return 1
+	fi
+	[ -L "$C/hid.usb$idx" ] || ln -s "$hf" "$C/hid.usb$idx" || { log "HATA: hid.usb$idx config'e baglanamadi"; return 1; }
+	return 0
+}
 
 ag_yap() {
+	hid_anahtar_kapat
 	ayir || { log "HATA: UDC ayrilamadi"; return 1; }
-	[ -L $C/mass_storage.usb0 ] && rm -f $C/mass_storage.usb0
-	if [ -d $MSC ]; then yaz $MSC/lun.0/file ""; rmdir $MSC 2>/dev/null || log "UYARI: mass_storage.usb0 silinemedi"; fi
-	[ -L $C/ncm.usb0 ] || ln -s $G/functions/ncm.usb0 $C/ || { log "HATA: ncm baglanamadi"; return 1; }
+	msc_temizle
+	hid_acm_temizle
+	[ -L "$C/ncm.usb0" ] || ln -s "$G/functions/ncm.usb0" "$C/" || { log "HATA: ncm baglanamadi"; return 1; }
 	bagla || { log "HATA: UDC baglanamadi"; return 1; }
-	[ ! -L $C/mass_storage.usb0 ] && [ -L $C/ncm.usb0 ] || { log "HATA: geri okuma (ag)"; return 1; }
-	systemctl stop kk-usb-kip-geri.timer >/dev/null 2>&1
-	durum_yaz "ag $(date -u +%FT%TZ)"; log "kip ag (yalniz NCM); udc $(udc_durum)"
+	[ ! -L "$C/mass_storage.usb0" ] && [ ! -L "$C/hid.usb0" ] && [ ! -L "$C/acm.usb0" ] && [ -L "$C/ncm.usb0" ] \
+		|| { log "HATA: geri okuma (ag)"; return 1; }
+	if [ -z "${KK_USB_TEST:-}" ]; then
+		systemctl stop kk-usb-kip-geri.timer >/dev/null 2>&1 || true
+	fi
+	durum_yaz "ag $(date -u +%FT%TZ)"
+	log "kip ag (yalniz NCM); udc $(udc_durum)"
 }
 
 onyukleme_yap() {
 	ad=$1; yalniz=$2; f=$DIZIN/$ad
+	hid_anahtar_kapat
 	ayir || { log "HATA: UDC ayrilamadi"; return 1; }
-	[ -d $MSC ] || mkdir $MSC || { log "HATA: mass_storage.usb0 olusturulamadi (cekirdekte yok?)"; bagla; return 1; }
-	yaz $MSC/stall 1
-	yaz $MSC/lun.0/file ""
-	yaz $MSC/lun.0/ro 1; yaz $MSC/lun.0/removable 1; yaz $MSC/lun.0/cdrom 0; yaz $MSC/lun.0/nofua 1
-	yaz $MSC/lun.0/inquiry_string "KaraKutuOnyukleme       1.0 "	# SCSI: satici 8 + urun 16 + surum 4
-	yaz $MSC/lun.0/file "$f"
-	[ "$(oku $MSC/lun.0/ro)" = 1 ] && [ "$(oku $MSC/lun.0/removable)" = 1 ] && [ "$(oku $MSC/lun.0/cdrom)" = 0 ] && [ "$(oku $MSC/lun.0/file)" = "$f" ] \
-		|| { log "HATA: LUN geri okuma (ro=$(oku $MSC/lun.0/ro) file=$(oku $MSC/lun.0/file))"; ag_yap; return 1; }
-	[ -L $C/mass_storage.usb0 ] || ln -s $MSC $C/ || { log "HATA: MSC config'e baglanamadi"; ag_yap; return 1; }
-	[ "$yalniz" = 1 ] && rm -f $C/ncm.usb0
+	hid_acm_temizle
+	[ -d "$MSC" ] || mkdir "$MSC" || { log "HATA: mass_storage.usb0 olusturulamadi (cekirdekte yok?)"; bagla; return 1; }
+	yaz "$MSC/stall" 1
+	yaz "$MSC/lun.0/file" ""
+	yaz "$MSC/lun.0/ro" 1; yaz "$MSC/lun.0/removable" 1; yaz "$MSC/lun.0/cdrom" 0; yaz "$MSC/lun.0/nofua" 1
+	yaz "$MSC/lun.0/inquiry_string" "KaraKutuOnyukleme       1.0 "	# SCSI: satici 8 + urun 16 + surum 4
+	yaz "$MSC/lun.0/file" "$f"
+	[ "$(oku "$MSC/lun.0/ro")" = 1 ] && [ "$(oku "$MSC/lun.0/removable")" = 1 ] && [ "$(oku "$MSC/lun.0/cdrom")" = 0 ] && [ "$(oku "$MSC/lun.0/file")" = "$f" ] \
+		|| { log "HATA: LUN geri okuma (ro=$(oku "$MSC/lun.0/ro") file=$(oku "$MSC/lun.0/file"))"; ag_yap; return 1; }
+	[ -L "$C/mass_storage.usb0" ] || ln -s "$MSC" "$C/" || { log "HATA: MSC config'e baglanamadi"; ag_yap; return 1; }
+	[ "$yalniz" = 1 ] && rm -f "$C/ncm.usb0"
 	bagla || { log "HATA: UDC baglanamadi"; ag_yap; return 1; }
-	if [ "$yalniz" = 1 ]; then
-		systemctl stop kk-usb-kip-geri.timer >/dev/null 2>&1
-		systemd-run --quiet --unit=kk-usb-kip-geri --on-active=$SURE /usr/local/sbin/kk-usb-kip ag >/dev/null 2>&1 \
+	if [ "$yalniz" = 1 ] && [ -z "${KK_USB_TEST:-}" ]; then
+		systemctl stop kk-usb-kip-geri.timer >/dev/null 2>&1 || true
+		systemd-run --quiet --unit=kk-usb-kip-geri --on-active=$SURE "$ARAC" ag >/dev/null 2>&1 \
 			|| log "UYARI: geri donus zamanlayicisi kurulamadi"
 	fi
-	i=0; while [ "$(udc_durum)" != configured ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
+	if [ -z "${KK_USB_TEST:-}" ]; then
+		i=0; while [ "$(udc_durum)" != configured ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
+	fi
 	durum_yaz "onyukleme $ad yalniz_msc=$yalniz $(date -u +%FT%TZ)"
-	log "kip onyukleme: $ad ($(stat -c %s "$f") B) ro=1 removable=1 ncm=$( [ -L $C/ncm.usb0 ] && echo 1 || echo 0 ) udc $(udc_durum)$( [ "$yalniz" = 1 ] && echo "; $SURE sn sonra ag")"
+	log "kip onyukleme: $ad ($(stat -c %s "$f") B) ro=1 removable=1 ncm=$( [ -L "$C/ncm.usb0" ] && echo 1 || echo 0 ) udc $(udc_durum)$( [ "$yalniz" = 1 ] && echo "; $SURE sn sonra ag")"
+}
+
+hid_yap() {
+	vm=$1
+	[ -r "$HID_TANIM" ] || { log "HATA: HID tanimlayici dosyasi yok: $HID_TANIM"; return 1; }
+	# shellcheck disable=SC1090
+	. "$HID_TANIM"
+	if [ -z "${KK_HID0_DESC:-}" ] || [ -z "${KK_HID1_DESC:-}" ] || [ -z "${KK_HID2_DESC:-}" ]; then
+		log "HATA: HID tanimlayicilari eksik ($HID_TANIM)"
+		return 1
+	fi
+	if [ "$vm" != 1 ]; then
+		if ana_makine_bagli_mi; then
+			log "HATA: ana makine bagli ($HOST_IP yanit verdi); HID kipi reddedildi"
+			return 78
+		fi
+	else
+		log "UYARI: --vm-sinama bayragiyla ana makine denetimi atlandi"
+	fi
+	hid_anahtar_kapat
+	ayir || { log "HATA: UDC ayrilamadi"; return 1; }
+	msc_temizle
+	hid_acm_temizle
+	[ -L "$C/ncm.usb0" ] || ln -s "$G/functions/ncm.usb0" "$C/" || { log "HATA: ncm baglanamadi"; ag_yap; return 1; }
+	hid_islev_kur 0 "$KK_HID0_PROTO" "$KK_HID0_SUB" "$KK_HID0_LEN" "$KK_HID0_DESC" "$KK_HID0_DESC_LEN" || { ag_yap; return 1; }
+	hid_islev_kur 1 "$KK_HID1_PROTO" "$KK_HID1_SUB" "$KK_HID1_LEN" "$KK_HID1_DESC" "$KK_HID1_DESC_LEN" || { ag_yap; return 1; }
+	hid_islev_kur 2 "$KK_HID2_PROTO" "$KK_HID2_SUB" "$KK_HID2_LEN" "$KK_HID2_DESC" "$KK_HID2_DESC_LEN" || { ag_yap; return 1; }
+	[ -d "$ACM" ] || mkdir "$ACM" || { log "HATA: acm.usb0 olusturulamadi (cekirdekte USB_CONFIGFS_ACM yok?)"; ag_yap; return 1; }
+	[ -L "$C/acm.usb0" ] || ln -s "$ACM" "$C/acm.usb0" || { log "HATA: acm config'e baglanamadi"; ag_yap; return 1; }
+	bagla || { log "HATA: UDC baglanamadi"; ag_yap; return 1; }
+	if [ ! -L "$C/ncm.usb0" ] || [ ! -L "$C/hid.usb0" ] || [ ! -L "$C/hid.usb1" ] || [ ! -L "$C/hid.usb2" ] || [ ! -L "$C/acm.usb0" ]; then
+		log "HATA: geri okuma (hid)"
+		ag_yap
+		return 1
+	fi
+	if [ -z "${KK_USB_TEST:-}" ]; then
+		systemctl stop kk-usb-kip-geri.timer >/dev/null 2>&1 || true
+		i=0; while [ "$(udc_durum)" != configured ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i + 1)); done
+	fi
+	durum_yaz "hid vm_sinama=$vm $(date -u +%FT%TZ)"
+	log "kip hid (NCM + HID0/1/2 + ACM) vm_sinama=$vm udc $(udc_durum)"
 }
 
 [ $# -ge 1 ] || kullanim
@@ -79,16 +217,28 @@ onyukleme)
 	f=$DIZIN/$2
 	[ -f "$f" ] && [ ! -L "$f" ] || { echo "HATA: $f duz dosya degil" >&2; exit 66; }
 	b=$(stat -c %s "$f"); [ "$b" -gt 0 ] && [ $((b % 512)) = 0 ] || { echo "HATA: imaj boyu 512'nin kati degil ($b)" >&2; exit 65; };;
+hid)
+	[ $# = 1 ] || [ $# = 2 ] || kullanim
+	[ $# = 2 ] && [ "$2" != --vm-sinama ] && kullanim
+	[ -r "$HID_TANIM" ] || { echo "HATA: HID tanimlayici dosyasi yok: $HID_TANIM" >&2; exit 66; }
+	if [ "${2:-}" != --vm-sinama ] && ana_makine_bagli_mi; then
+		echo "HATA: ana makine bagli ($HOST_IP yanit verdi); HID kipi reddedildi" >&2
+		exit 78
+	fi;;
 *) kullanim;;
 esac
-[ "$(id -u)" = 0 ] || { echo "HATA: root gerekir (sudo)" >&2; exit 77; }
-[ -d $G ] && [ -d $G/functions/ncm.usb0 ] || { echo "HATA: gadget kk/ncm.usb0 yok" >&2; exit 69; }
+if [ -z "${KK_USB_TEST:-}" ]; then
+	[ "$(id -u)" = 0 ] || { echo "HATA: root gerekir (sudo)" >&2; exit 77; }
+fi
+[ -d "$G" ] && [ -d "$G/functions/ncm.usb0" ] || { echo "HATA: gadget kk/ncm.usb0 yok" >&2; exit 69; }
 
 # Gecis NCM'yi (ve uzerindeki SSH'i) kopardigi icin is ayri birimde calisir; cagiran hemen doner.
-if [ -z "${KK_USB_KIP_BIRIM:-}" ]; then
+if [ -z "${KK_USB_KIP_BIRIM:-}" ] && [ -z "${KK_USB_TEST:-}" ]; then
 	systemctl is-active --quiet kk-usb-kip-is.service && { echo "HATA: baska bir gecis suruyor" >&2; exit 75; }
 	systemd-run --quiet --collect --unit=kk-usb-kip-is --setenv=KK_USB_KIP_BIRIM=1 \
-		--setenv=KK_USB_MSC_SURE=$SURE --setenv=KK_USB_DIZIN=$DIZIN /usr/local/sbin/kk-usb-kip "$@" \
+		--setenv=KK_USB_MSC_SURE="$SURE" --setenv=KK_USB_DIZIN="$DIZIN" \
+		--setenv=KK_HID_TANIM="$HID_TANIM" --setenv=KK_HID_ANAHTAR="$HID_ANAHTAR" \
+		"$ARAC" "$@" \
 		|| { echo "HATA: systemd-run" >&2; exit 70; }
 	echo "kk-usb-kip: gecis baslatildi ($*); sonuc: kk-usb-kip durum / journalctl -t kk-usb-kip"
 	exit 0
@@ -97,4 +247,5 @@ fi
 case $1 in
 ag) log "istek: ag"; ag_yap;;
 onyukleme) log "istek: onyukleme $2 ${3:-}"; onyukleme_yap "$2" "$( [ "${3:-}" = yalniz-msc ] && echo 1 || echo 0 )";;
+hid) log "istek: hid ${2:-}"; hid_yap "$( [ "${2:-}" = --vm-sinama ] && echo 1 || echo 0 )";;
 esac
