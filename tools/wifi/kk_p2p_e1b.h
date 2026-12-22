@@ -14,6 +14,8 @@
 #define KK_P2P_E1B_APP_IE_MAX	496u	/* WLAN_WPS_IE_MAX_SIZE (528 - 32) */
 #define KK_P2P_E1B_PRBRSP_MAX	512u
 #define KK_P2P_E1B_MAX_SN	10u	/* saniyede en cok 10 Probe Response yaniti */
+/* [MS-MICE] 2.2.8.1 CapabilityInfo: X(0..1)=00 D(2)=0 C(3..5)=001(v1) B(6)=0 A(7)=1 -> 0x05 */
+#define KK_P2P_E1B_MICE_CAP	0x05u
 
 static inline unsigned int kk_p2p_be16(const unsigned char *p) { return ((unsigned int)p[0] << 8) | p[1]; }
 static inline unsigned int kk_p2p_le16(const unsigned char *p) { return p[0] | ((unsigned int)p[1] << 8); }
@@ -78,8 +80,8 @@ static inline const char *kk_p2p_e1b_wsc_dogrula(const unsigned char *p, unsigne
 					if (j + sl > l)
 						return "MS-MICE TLV boy asimi";
 					if (st == 0x2001) {
-						if (sl != 1)
-							return "MS-MICE Capability boy 1 degil";
+						if (sl != 1 || p[i + j] != KK_P2P_E1B_MICE_CAP)
+							return "MS-MICE Capability 0x05 (v1, sifresiz) degil";
 					} else if (st == 0x2002) {
 						if (sl == 0 || sl > 32)
 							return "MS-MICE Host Name boy";
@@ -350,10 +352,10 @@ static inline unsigned int kk_p2p_e1b_ie_uret(unsigned char *out, unsigned int m
 	/* WFA WSC 2.0 Vendor Extension (OUI 00:37:2A, Version2=0x20) */
 	kk_e1b_put_be16(out + n, 0x1049); kk_e1b_put_be16(out + n + 2, 6);
 	out[n + 4] = 0x00; out[n + 5] = 0x37; out[n + 6] = 0x2a; out[n + 7] = 0x00; out[n + 8] = 0x01; out[n + 9] = 0x20; n += 10;
-	/* MS-MICE Vendor Extension (OUI 00:01:37): 0x2001 Capability=0x88 (MICE v1), 0x2002 HostName="kara-kutu" */
+	/* MS-MICE Vendor Extension (OUI 00:01:37): 0x2001 Capability=0x05 (MICE v1, A=1), 0x2002 HostName="kara-kutu" */
 	kk_e1b_put_be16(out + n, 0x1049); kk_e1b_put_be16(out + n + 2, 3 + 5 + 4 + KK_P2P_E1B_HOST_LEN);
 	out[n + 4] = 0x00; out[n + 5] = 0x01; out[n + 6] = 0x37; n += 7;
-	kk_e1b_put_be16(out + n, 0x2001); kk_e1b_put_be16(out + n + 2, 1); out[n + 4] = 0x88; n += 5;
+	kk_e1b_put_be16(out + n, 0x2001); kk_e1b_put_be16(out + n + 2, 1); out[n + 4] = KK_P2P_E1B_MICE_CAP; n += 5;
 	kk_e1b_put_be16(out + n, 0x2002); kk_e1b_put_be16(out + n + 2, KK_P2P_E1B_HOST_LEN);
 	memcpy(out + n + 4, KK_P2P_E1B_HOST, KK_P2P_E1B_HOST_LEN); n += 4 + KK_P2P_E1B_HOST_LEN;
 	out[s0] = (unsigned char)(n - s0 - 1);
