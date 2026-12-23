@@ -1,0 +1,286 @@
+#!/bin/sh
+# Kara Kutu G149: Kablosuz ekran karti yonetici betigi (10 dk pencere yenileme + E3 720p60/1080p30 + olcek).
+# Alt komutlar:
+#   kk-kablosuz-ekran baslat                      -> kk-kablosuz-ekran.service arka planda acar (dinle=1 + E3)
+#   kk-kablosuz-ekran durdur                      -> hizmeti durdurur (dinle=0, b3-kip + durum silinir)
+#   kk-kablosuz-ekran yenile                      -> kart acik kalp atisi (pencereyi canli tutar)
+#   kk-kablosuz-ekran olcek sigdir|doldur|uzat    -> olcek kipini kalici + canli (/run/kk-mice/olcek) ayarlar
+#   kk-kablosuz-ekran mod 720p60|1080p30|720p30   -> video kipini kalici ayarlar (bosta dinliyorsa yeniden baslatir)
+#   kk-kablosuz-ekran durum                       -> tek satir durum (kabuk Sayfa 10 okur; Kural 22a ekran icindir)
+#   kk-kablosuz-ekran calis                       -> hizmet ici ana dongu (her ~9,5 dk dinleme penceresini yeniler)
+set -u
+export LC_ALL=C
+
+RUN_DIR=${KK_WDISP_RUN:-/run/kk-mice}
+CONF_DIR=${KK_WDISP_CONF:-/var/lib/kk-kok}
+DURUM_F=$RUN_DIR/durum
+KALP_F=$RUN_DIR/kalp
+META_F=$RUN_DIR/meta
+EKRAN_F=$RUN_DIR/ekran-aktif
+OLCEK_RUN=$RUN_DIR/olcek
+OLCEK_KAL=$CONF_DIR/kablosuz-ekran-olcek
+MOD_KAL=$CONF_DIR/kablosuz-ekran-mod
+B3_F=${KK_WDISP_B3:-/run/kk-wifi/b3-kip}
+P_DINLE=${KK_WDISP_P_DINLE:-/sys/module/hi1102_plat/parameters/kk_m3c_p2p_dinle}
+NL_BIN=${KK_WDISP_NL:-/usr/local/bin/kk-nl80211}
+E3_BIN=${KK_WDISP_E3:-/usr/local/bin/kk-mice-e3-cihaz.sh}
+UNIT=${KK_WDISP_UNIT:-kk-kablosuz-ekran.service}
+YENILE_SN=${KK_WDISP_YENILE_SN:-570}     # 9,5 dk (< 600 sn cekirdek siniri)
+KALP_ZAMAN_ASIMI=${KK_WDISP_KALP_SN:-90} # kart kapanirsa <= 90 sn'de otomatik dur
+AZAMI_YENILE=${KK_WDISP_AZAMI:-6}        # en cok ~60 dk bos bekleme
+SINAMA=${KK_WDISP_SINAMA:-0}
+
+simdi_sn() {
+	date +%s
+}
+
+olcek_oku() {
+	v=$(cat "$OLCEK_KAL" 2>/dev/null || true)
+	case "$v" in
+		sigdir|doldur|uzat) printf '%s' "$v" ;;
+		*) printf 'sigdir' ;;
+	esac
+}
+
+mod_oku() {
+	v=$(cat "$MOD_KAL" 2>/dev/null || true)
+	case "$v" in
+		720p60|1080p30|720p30) printf '%s' "$v" ;;
+		*) printf '720p60' ;;
+	esac
+}
+
+meta_yaz() {
+	mkdir -p "$RUN_DIR" 2>/dev/null || true
+	printf 'etkin=%s\nyenile_say=%s\nbitis_epoch=%s\n' "$1" "$2" "$3" > "$META_F.tmp.$$" && mv -f "$META_F.tmp.$$" "$META_F"
+}
+
+durum_oku() {
+	etkin=0
+	if [ "$SINAMA" = 1 ]; then
+		[ -f "$RUN_DIR/pid" ] && kill -0 "$(cat "$RUN_DIR/pid" 2>/dev/null)" 2>/dev/null && etkin=1
+	else
+		systemctl is-active -q "$UNIT" 2>/dev/null && etkin=1
+	fi
+	d_durum=kapali; d_kaynak=-; d_w=0; d_h=0; d_fcoz=0; d_fciz=0; d_dusen=0; d_rtp=0
+	if [ "$etkin" = 1 ] && [ -f "$DURUM_F" ]; then
+		while IFS='=' read -r k v; do
+			case "$k" in
+				durum) d_durum=$v ;;
+				kaynak) d_kaynak=$v ;;
+				w) d_w=$v ;;
+				h) d_h=$v ;;
+				fps_coz) d_fcoz=$v ;;
+				fps_ciz) d_fciz=$v ;;
+				dusen) d_dusen=$v ;;
+				rtp_pkt) d_rtp=$v ;;
+			esac
+		done < "$DURUM_F"
+	elif [ "$etkin" = 1 ]; then
+		d_durum=bekliyor
+	fi
+	ys=0; kalan=0
+	if [ "$etkin" = 1 ] && [ -f "$META_F" ]; then
+		be=0
+		while IFS='=' read -r k v; do
+			case "$k" in
+				yenile_say) ys=$v ;;
+				bitis_epoch) be=$v ;;
+			esac
+		done < "$META_F"
+		now=$(simdi_sn)
+		[ "$be" -gt "$now" ] && kalan=$((be - now))
+	fi
+	kay_t=$(printf '%s' "$d_kaynak" | tr ' \t\r\n' '____')
+	[ -z "$kay_t" ] && kay_t=-
+	printf 'etkin=%s durum=%s kaynak=%s w=%s h=%s fps_coz=%s fps_ciz=%s dusen=%s rtp=%s yenile=%s kalan=%s olcek=%s mod=%s\n' \
+		"$etkin" "$d_durum" "$kay_t" "$d_w" "$d_h" "$d_fcoz" "$d_fciz" "$d_dusen" "$d_rtp" "$ys" "$kalan" "$(olcek_oku)" "$(mod_oku)"
+}
+
+calis() {
+	mkdir -p "$RUN_DIR" "$(dirname "$B3_F")" 2>/dev/null || true
+	printf '%s\n' "$$" > "$RUN_DIR/pid"
+	simdi_sn > "$KALP_F"
+	olcek=$(olcek_oku)
+	mod=$(mod_oku)
+	printf '%s\n' "$olcek" > "$OLCEK_RUN"
+	NL_PID=
+	E3_PID=
+	TERM_ISTEK=0
+
+	nl_durdur() {
+		if [ -n "$NL_PID" ]; then
+			kill -TERM "$NL_PID" 2>/dev/null || true
+			i=0
+			while [ $i -lt 20 ] && kill -0 "$NL_PID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+			kill -KILL "$NL_PID" 2>/dev/null || true
+			wait "$NL_PID" 2>/dev/null || true
+			NL_PID=
+		fi
+	}
+
+	nl_baslat() {
+		nl_durdur
+		echo 0 > "$P_DINLE" 2>/dev/null || true
+		sleep 0.2
+		echo 1 > "$P_DINLE" 2>/dev/null || true
+		"$NL_BIN" e1b-dinle phy0 1000 250 350 > "$RUN_DIR/nl.log" 2>&1 &
+		NL_PID=$!
+	}
+
+	temizle() {
+		if [ -n "$E3_PID" ]; then
+			kill -TERM "$E3_PID" 2>/dev/null || true
+			i=0
+			while [ $i -lt 30 ] && kill -0 "$E3_PID" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+			kill -KILL "$E3_PID" 2>/dev/null || true
+			wait "$E3_PID" 2>/dev/null || true
+		fi
+		nl_durdur
+		echo 0 > "$P_DINLE" 2>/dev/null || true
+		rm -f "$B3_F" "$EKRAN_F" "$DURUM_F" "$META_F" "$RUN_DIR/pid" 2>/dev/null || true
+	}
+	trap temizle EXIT
+	trap 'TERM_ISTEK=1; exit 0' INT TERM
+
+	echo kablosuz-ekran > "$B3_F"
+	yenile_say=1
+	pencere_bas=$(simdi_sn)
+	meta_yaz 1 "$yenile_say" $((pencere_bas + YENILE_SN))
+	nl_baslat
+	sleep 0.3
+	"$E3_BIN" --iface wlan0 --mod "$mod" --olcek "$olcek" --olcek-dosya "$OLCEK_RUN" --yon yatay --threads 4 --sure 0 --durum-dosya "$DURUM_F" > "$RUN_DIR/e3.log" 2>&1 &
+	E3_PID=$!
+
+	while [ "$TERM_ISTEK" = 0 ] && kill -0 "$E3_PID" 2>/dev/null; do
+		sleep 1 &
+		wait $! 2>/dev/null || true
+		[ "$TERM_ISTEK" = 0 ] && kill -0 "$E3_PID" 2>/dev/null || break
+		now=$(simdi_sn)
+		akis=0
+		grep -q '^durum=akis$' "$DURUM_F" 2>/dev/null && akis=1
+		kalp=$(cat "$KALP_F" 2>/dev/null || echo 0)
+		case "$kalp" in ''|*[!0-9]*) kalp=0;; esac
+
+		if [ "$akis" = 0 ] && [ $((now - kalp)) -gt "$KALP_ZAMAN_ASIMI" ]; then
+			break
+		fi
+
+		gecen=$((now - pencere_bas))
+		if [ "$gecen" -ge "$YENILE_SN" ] || { [ -n "$NL_PID" ] && ! kill -0 "$NL_PID" 2>/dev/null; }; then
+			if [ "$akis" = 0 ]; then
+				if [ "$yenile_say" -ge "$AZAMI_YENILE" ]; then
+					break
+				fi
+				yenile_say=$((yenile_say + 1))
+				pencere_bas=$now
+				meta_yaz 1 "$yenile_say" $((pencere_bas + YENILE_SN))
+				nl_baslat
+			else
+				pencere_bas=$now
+				meta_yaz 1 "$yenile_say" $((pencere_bas + YENILE_SN))
+			fi
+		fi
+	done
+}
+
+durdur_ic() {
+	if [ "$SINAMA" = 1 ]; then
+		if [ -f "$RUN_DIR/pid" ]; then
+			p=$(cat "$RUN_DIR/pid" 2>/dev/null)
+			[ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
+			i=0
+			while [ $i -lt 30 ] && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+			[ -n "$p" ] && kill -0 "$p" 2>/dev/null && kill -KILL "$p" 2>/dev/null || true
+		fi
+		rm -f "$RUN_DIR/pid" 2>/dev/null || true
+	else
+		systemctl stop "$UNIT" 2>/dev/null || true
+	fi
+	echo 0 > "$P_DINLE" 2>/dev/null || true
+	rm -f "$B3_F" "$EKRAN_F" "$DURUM_F" "$META_F" 2>/dev/null || true
+}
+
+baslat_ic() {
+	mkdir -p "$RUN_DIR" 2>/dev/null || true
+	simdi_sn > "$KALP_F"
+	if [ "$SINAMA" = 1 ]; then
+		if [ -f "$RUN_DIR/pid" ] && kill -0 "$(cat "$RUN_DIR/pid" 2>/dev/null)" 2>/dev/null; then
+			echo "ZATEN_ACIK"
+			return 0
+		fi
+		"$0" calis >/dev/null 2>&1 &
+		sleep 0.4
+		echo "TAMAM baslatildi"
+	else
+		if systemctl is-active -q "$UNIT" 2>/dev/null; then
+			echo "ZATEN_ACIK"
+			return 0
+		fi
+		systemd-run --unit="$UNIT" --collect -p RuntimeMaxSec=3900 /usr/local/sbin/kk-kablosuz-ekran calis >/dev/null 2>&1
+		echo "TAMAM baslatildi"
+	fi
+}
+
+case "${1:-}" in
+	baslat)
+		baslat_ic
+		;;
+	durdur)
+		durdur_ic
+		echo "TAMAM durduruldu"
+		;;
+	yenile)
+		mkdir -p "$RUN_DIR" 2>/dev/null || true
+		simdi_sn > "$KALP_F"
+		echo "TAMAM yenilendi"
+		;;
+	olcek)
+		case "${2:-}" in
+			sigdir|doldur|uzat)
+				mkdir -p "$CONF_DIR" "$RUN_DIR" 2>/dev/null || true
+				printf '%s\n' "$2" > "$OLCEK_KAL.tmp.$$" && mv -f "$OLCEK_KAL.tmp.$$" "$OLCEK_KAL"
+				printf '%s\n' "$2" > "$OLCEK_RUN.tmp.$$" && mv -f "$OLCEK_RUN.tmp.$$" "$OLCEK_RUN"
+				echo "TAMAM olcek=$2"
+				;;
+			*)
+				echo "HATA: gecerli olcek: sigdir | doldur | uzat" >&2
+				exit 64
+				;;
+		esac
+		;;
+	mod)
+		case "${2:-}" in
+			720p60|1080p30|720p30)
+				mkdir -p "$CONF_DIR" 2>/dev/null || true
+				printf '%s\n' "$2" > "$MOD_KAL.tmp.$$" && mv -f "$MOD_KAL.tmp.$$" "$MOD_KAL"
+				# Bosta dinliyorsa yeni kipin M3'e girmesi icin yeniden baslat
+				etkin=0
+				if [ "$SINAMA" = 1 ]; then
+					[ -f "$RUN_DIR/pid" ] && kill -0 "$(cat "$RUN_DIR/pid" 2>/dev/null)" 2>/dev/null && etkin=1
+				else
+					systemctl is-active -q "$UNIT" 2>/dev/null && etkin=1
+				fi
+				if [ "$etkin" = 1 ] && ! grep -q '^durum=akis$' "$DURUM_F" 2>/dev/null; then
+					durdur_ic
+					baslat_ic >/dev/null
+				fi
+				echo "TAMAM mod=$2"
+				;;
+			*)
+				echo "HATA: gecerli mod: 720p60 | 1080p30 | 720p30" >&2
+				exit 64
+				;;
+		esac
+		;;
+	durum)
+		durum_oku
+		;;
+	calis)
+		calis
+		;;
+	*)
+		echo "kullanim: kk-kablosuz-ekran baslat | durdur | yenile | olcek sigdir|doldur|uzat | mod 720p60|1080p30 | durum" >&2
+		exit 64
+		;;
+esac
