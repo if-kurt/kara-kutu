@@ -1,13 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Kara Kutu G149 (MS-MICE E3): DRM cift tamponlu vsync sayfa cevirme (/dev/dri/card0)
- * + /dev/fb0 (FBIO_WAITFORVSYNC) yedekli, 4 is parcacikli hizli YUV420 -> XRGB8888 sunucu.
- * - G149 A2: DRM dumb cift tampon + DRM_IOCTL_MODE_PAGE_FLIP (LDI donanim vsync) -> yirtilmasiz.
- *            Cikista orig_fb_id'ye (fbdev/kk-kabuk) geri cevirir (modeset yok).
- * - G149 A4: Kenar seritleri her iki tamponda da 0xff000000 (saf opak siyah; kabuk yarisi yok).
- * - G149 A5: Olcek kipleri: KK_OLCEK_SIGDIR (varsayilan), KK_OLCEK_DOLDUR (kirparak tam ekran),
- *            KK_OLCEK_UZAT (tam ekrana esnet).
- * - /dev/fb0 veya dumb WC bellekten ASLA geri okuma yapilmaz.
+ * Kara Kutu G150 (MS-MICE E3): DRM uc tamponlu vsync sayfa cevirme (/dev/dri/card0)
+ * + /dev/fb0 (FBIO_WAITFORVSYNC) yedekli, 4 is parcacikli hizli YUV420 -> XRGB8888 sunucu
+ * + G150 B3 donanim imleci (MS-WDHCE) cached golge tamponu ve 60 Hz imlec-yalniz flip.
+ * - /dev/fb0 veya DRM WC bellekten ASLA geri okuma yapilmaz.
+ * - Imlec kapaliyken golge tamponu ayrilmaz (0 ek maliyet).
  */
 #ifndef KK_FB_SUNUM_H
 #define KK_FB_SUNUM_H
@@ -27,6 +24,7 @@
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
 #include "kk_h264_dec.h"
+#include "kk_imlec.h"
 
 #define KK_FB_MAX_DIM	4096u
 #define KK_FB_BANT_SAY	4
@@ -52,12 +50,19 @@ struct kk_drm_buf {
 	uint8_t *map;
 };
 
+struct kk_imlec_kutu {
+	int gecerli;
+	uint32_t x0, y0, x1, y1; /* ekran (0..w, 0..h) koordinatlarinda */
+};
+
 struct kk_fb_sunum {
 	/* Ortak geometri + hedef tampon */
 	int fd;		/* fbdev fd (yedek / sim) */
-	uint8_t *p;	/* aktif cizim tamponu */
+	uint8_t *fb_map;/* fbdev mmap tabani */
+	uint8_t *p;	/* aktif YUV->RGB yazim hedefi (DRM/fb veya golge) */
 	size_t boy;
 	uint32_t satir;
+	uint32_t fb_satir;
 	uint32_t w, h, xoff, yoff;
 	int yatay;	/* 1 = 90° CW dondur (varsayilan), 0 = donussuz */
 	enum kk_olcek_kip olcek;
@@ -76,6 +81,14 @@ struct kk_fb_sunum {
 	unsigned long long flip_say;
 	unsigned long long flip_bekle_us;
 
+	/* G150 B3: Cached DRAM golge tamponu (yalniz imlec_golge=1 iken ayrilir) */
+	int imlec_golge;
+	uint8_t *arka_rgb;
+	uint32_t arka_satir;
+	unsigned long vid_nesil;
+	unsigned long dbuf_nesil[3];
+	struct kk_imlec_kutu dbuf_kutu[3];
+
 	/* On-hesapli BT.709 YUV->RGB tablolari */
 	int32_t lut_y[256];
 	int32_t lut_rv[256];
@@ -87,6 +100,7 @@ struct kk_fb_sunum {
 	/* On-hesapli olcek/donus esleme tablolari */
 	int son_sw, son_sh;
 	enum kk_olcek_kip son_olcek;
+	uint32_t src_x0, src_y0, src_cw, src_ch;
 	uint32_t out_w, out_h, ox, oy;
 	uint16_t map_x[KK_FB_MAX_DIM];
 	uint16_t map_y[KK_FB_MAX_DIM];
@@ -144,13 +158,20 @@ static inline void kk_fb_siyah(struct kk_fb_sunum *f)
 {
 	if (!f)
 		return;
+	if (f->arka_rgb)
+		kk_fb_tampon_siyahla(f->arka_rgb, f->arka_satir, f->w, f->h);
 	if (f->drm_aktif) {
-		for (int i = 0; i < f->drm_nbuf; i++)
+		for (int i = 0; i < f->drm_nbuf; i++) {
 			if (f->dbuf[i].map)
 				kk_fb_tampon_siyahla(f->dbuf[i].map, f->dbuf[i].pitch, f->w, f->h);
-	} else if (f->p) {
-		kk_fb_tampon_siyahla(f->p + (size_t)f->yoff * f->satir + (size_t)f->xoff * 4u,
-				     f->satir, f->w, f->h);
+			f->dbuf_nesil[i] = 0;
+			f->dbuf_kutu[i].gecerli = 0;
+		}
+	} else if (f->fb_map) {
+		kk_fb_tampon_siyahla(f->fb_map + (size_t)f->yoff * f->fb_satir + (size_t)f->xoff * 4u,
+				     f->fb_satir, f->w, f->h);
+		f->dbuf_nesil[0] = 0;
+		f->dbuf_kutu[0].gecerli = 0;
 	}
 }
 
@@ -326,7 +347,8 @@ static inline void kk_fb_bant_yatay(const struct kk_fb_sunum *f, const struct kk
 	int sh = k->h;
 	uint32_t out_w = f->out_w;
 	size_t satir_bayt = (size_t)out_w * 4u;
-	uint32_t xbase = f->ox + f->xoff;
+	uint32_t xbase = f->ox + (f->imlec_golge ? 0u : f->xoff);
+	uint32_t ybase_off = f->imlec_golge ? 0u : f->yoff;
 
 	if (sh > (int)KK_FB_MAX_DIM)
 		sh = (int)KK_FB_MAX_DIM;
@@ -346,7 +368,6 @@ static inline void kk_fb_bant_yatay(const struct kk_fb_sunum *f, const struct kk
 			dy_end++;
 		}
 
-		/* 1:1 hizli yol (or. 1920x1080 -> 1080x1920): map_x[dx] == sh-1-dx ise row_buf kopyasi atlanir */
 		int birebir_x = ((int)out_w == sh && f->map_x[0] == (uint16_t)(sh - 1) && f->map_x[out_w - 1u] == 0u);
 
 		if (sx_cnt == 4 && sx_list[1] == sx_list[0] + 1 &&
@@ -418,7 +439,7 @@ static inline void kk_fb_bant_yatay(const struct kk_fb_sunum *f, const struct kk
 		const uint32_t *yaz_satir = row_buf;
 		for (uint32_t d = dy; d < dy_end; d++) {
 			uint32_t sx = f->map_y[d];
-			uint8_t *dst = f->p + (size_t)(f->oy + d + f->yoff) * f->satir + (size_t)xbase * 4u;
+			uint8_t *dst = f->p + (size_t)(f->oy + d + ybase_off) * f->satir + (size_t)xbase * 4u;
 
 			if (sx != prev_sx) {
 				while (c_idx + 1 < sx_cnt && sx_list[c_idx] != sx)
@@ -446,12 +467,13 @@ static inline void kk_fb_bant_dikey(const struct kk_fb_sunum *f, const struct kk
 	uint32_t row_buf[KK_FB_MAX_DIM];
 	uint32_t out_w = f->out_w;
 	size_t satir_bayt = (size_t)out_w * 4u;
-	uint32_t xbase = f->ox + f->xoff;
+	uint32_t xbase = f->ox + (f->imlec_golge ? 0u : f->xoff);
+	uint32_t ybase_off = f->imlec_golge ? 0u : f->yoff;
 	uint32_t prev_sy = 0xffffffffu;
 
 	for (uint32_t dy = dy0; dy < dy1; dy++) {
 		uint32_t sy = f->map_y[dy];
-		uint8_t *dst = f->p + (size_t)(f->oy + dy + f->yoff) * f->satir + (size_t)xbase * 4u;
+		uint8_t *dst = f->p + (size_t)(f->oy + dy + ybase_off) * f->satir + (size_t)xbase * 4u;
 
 		if (sy != prev_sy) {
 			uint32_t cy = sy >> 1;
@@ -531,7 +553,8 @@ static inline void *kk_fb_isci_dongu(void *arg)
 	return NULL;
 }
 
-static inline int kk_fb_ac(struct kk_fb_sunum *f, int yatay, int drm_iste, int vsync_iste, enum kk_olcek_kip olcek)
+static inline int kk_fb_ac(struct kk_fb_sunum *f, int yatay, int drm_iste, int vsync_iste,
+			   enum kk_olcek_kip olcek, int imlec_golge)
 {
 	struct fb_fix_screeninfo fx;
 	struct fb_var_screeninfo vr;
@@ -544,12 +567,12 @@ static inline int kk_fb_ac(struct kk_fb_sunum *f, int yatay, int drm_iste, int v
 	f->yatay = yatay ? 1 : 0;
 	f->olcek = olcek;
 	f->vsync_etkin = vsync_iste ? 1 : 0;
+	f->imlec_golge = imlec_golge ? 1 : 0;
 	kk_fb_lut_kur(f);
 
-	/* Sim modunda (KK_FB_SINAMA) veya drm_iste==0 iken dogrudan /dev/fb0; cihazda once DRM cift tampon dene */
 	if (drm_iste && !getenv("KK_FB_SINAMA") && (!yl || !yl[0])) {
 		if (kk_drm_ac_ic(f) == 0)
-			goto havuz;
+			goto golge;
 	}
 
 	if (!yl || !yl[0])
@@ -564,6 +587,7 @@ static inline int kk_fb_ac(struct kk_fb_sunum *f, int yatay, int drm_iste, int v
 			f->fd = -1;
 			return -1;
 		}
+		f->fb_satir = fx.line_length;
 		f->satir = fx.line_length;
 		f->boy = fx.smem_len;
 		f->w = vr.xres;
@@ -573,8 +597,9 @@ static inline int kk_fb_ac(struct kk_fb_sunum *f, int yatay, int drm_iste, int v
 	} else if (getenv("KK_FB_SINAMA")) {
 		f->w = 1080u;
 		f->h = 2312u;
-		f->satir = f->w * 4u;
-		f->boy = (size_t)f->satir * f->h;
+		f->fb_satir = f->w * 4u;
+		f->satir = f->fb_satir;
+		f->boy = (size_t)f->fb_satir * f->h;
 		if (ftruncate(f->fd, (off_t)f->boy) < 0) {
 			close(f->fd);
 			f->fd = -1;
@@ -585,15 +610,25 @@ static inline int kk_fb_ac(struct kk_fb_sunum *f, int yatay, int drm_iste, int v
 		f->fd = -1;
 		return -1;
 	}
-	f->p = (uint8_t *)mmap(NULL, f->boy, PROT_READ | PROT_WRITE, MAP_SHARED, f->fd, 0);
-	if (f->p == MAP_FAILED) {
-		f->p = NULL;
+	f->fb_map = (uint8_t *)mmap(NULL, f->boy, PROT_READ | PROT_WRITE, MAP_SHARED, f->fd, 0);
+	if (f->fb_map == MAP_FAILED) {
+		f->fb_map = NULL;
 		close(f->fd);
 		f->fd = -1;
 		return -1;
 	}
+	f->p = f->fb_map;
 
-havuz:
+golge:
+	if (f->imlec_golge) {
+		f->arka_satir = f->w * 4u;
+		f->arka_rgb = (uint8_t *)malloc((size_t)f->arka_satir * f->h);
+		if (f->arka_rgb)
+			kk_fb_tampon_siyahla(f->arka_rgb, f->arka_satir, f->w, f->h);
+		else
+			f->imlec_golge = 0;
+	}
+
 	pthread_mutex_init(&f->mtx, NULL);
 	pthread_cond_init(&f->cv_bas, NULL);
 	pthread_cond_init(&f->cv_bit, NULL);
@@ -636,10 +671,13 @@ static inline void kk_fb_kapat(struct kk_fb_sunum *f)
 	}
 	if (f->drm_aktif)
 		kk_drm_kapat_ic(f);
-	if (f->p) {
-		munmap(f->p, f->boy);
-		f->p = NULL;
+	if (f->fb_map) {
+		munmap(f->fb_map, f->boy);
+		f->fb_map = NULL;
 	}
+	f->p = NULL;
+	free(f->arka_rgb);
+	f->arka_rgb = NULL;
 	if (f->fd >= 0) {
 		close(f->fd);
 		f->fd = -1;
@@ -657,11 +695,9 @@ static inline void kk_fb_geometri_kur(struct kk_fb_sunum *f, int sw, int sh)
 		f->out_w = f->w;
 		f->out_h = f->h;
 	} else if (f->olcek == KK_OLCEK_DOLDUR) {
-		/* Paneli tamamen doldur, tasan ekseni ortadan kirp (orani koru) */
 		f->out_w = f->w;
 		f->out_h = f->h;
 		if ((uint64_t)f->w * rh < (uint64_t)f->h * rw) {
-			/* Goruntu panelden daha genis (or. 16:9 -> 2.14:1 yatayda ust-alt kirp) */
 			uint32_t yeni_rw = (uint32_t)(((uint64_t)f->w * rh + f->h / 2u) / f->h);
 			if (yeni_rw < 1u) yeni_rw = 1u;
 			if (yeni_rw > rw) yeni_rw = rw;
@@ -685,7 +721,6 @@ static inline void kk_fb_geometri_kur(struct kk_fb_sunum *f, int sw, int sh)
 			}
 		}
 	} else {
-		/* KK_OLCEK_SIGDIR (varsayilan) */
 		if ((uint64_t)f->w * rh <= (uint64_t)f->h * rw) {
 			f->out_w = f->w;
 			f->out_h = (uint32_t)(((uint64_t)f->w * rh) / rw);
@@ -698,9 +733,12 @@ static inline void kk_fb_geometri_kur(struct kk_fb_sunum *f, int sw, int sh)
 	if (f->out_h == 0) f->out_h = 1;
 	f->ox = (f->w - f->out_w) / 2u;
 	f->oy = (f->h - f->out_h) / 2u;
+	f->src_x0 = src_x0;
+	f->src_y0 = src_y0;
+	f->src_cw = src_cw;
+	f->src_ch = src_ch;
 
 	if (f->yatay) {
-		/* 90° saat yonu: dy -> sx (src_x0..src_x0+src_cw-1), dx -> sy (src_y0+src_ch-1..src_y0) */
 		for (dy = 0; dy < f->out_h; dy++)
 			f->map_y[dy] = (uint16_t)(src_x0 + (((uint64_t)dy * src_cw) / f->out_h));
 		for (dx = 0; dx < f->out_w; dx++)
@@ -725,7 +763,6 @@ static inline void kk_fb_vsync_bekle(struct kk_fb_sunum *f)
 	if (!f)
 		return;
 	if (f->drm_aktif) {
-		/* 3 tamponda cizim onceki flip ile paralel yapilir; 2 tamponda cizimden once beklenir */
 		if (f->drm_nbuf < 3)
 			kk_drm_flip_bekle(f);
 	} else if (f->vsync_etkin && f->fd >= 0 && !getenv("KK_FB_SINAMA")) {
@@ -734,13 +771,177 @@ static inline void kk_fb_vsync_bekle(struct kk_fb_sunum *f)
 	}
 }
 
-static inline void kk_fb_ciz(struct kk_fb_sunum *f, const struct kk_yuv_kare *k, unsigned long long *vbl_ek_us)
+/* G150 B3: Golgeden (cached DRAM) hedef WC/fb tamponuna bir dikdortgeni onar */
+static inline void kk_fb_kutu_onar(const struct kk_fb_sunum *f, uint8_t *dst_base,
+				   uint32_t dst_satir, uint32_t dst_xoff, uint32_t dst_yoff,
+				   const struct kk_imlec_kutu *kt)
+{
+	if (!f->arka_rgb || !kt || !kt->gecerli || kt->x0 >= kt->x1 || kt->y0 >= kt->y1)
+		return;
+	size_t sb = (size_t)(kt->x1 - kt->x0) * 4u;
+	for (uint32_t y = kt->y0; y < kt->y1; y++) {
+		const uint8_t *src = f->arka_rgb + (size_t)y * f->arka_satir + (size_t)kt->x0 * 4u;
+		uint8_t *dst = dst_base + (size_t)(y + dst_yoff) * dst_satir + (size_t)(kt->x0 + dst_xoff) * 4u;
+		memcpy(dst, src, sb);
+	}
+}
+
+/* G150 B3: Imleci cached arka_rgb ustune alpha-blend ederek hedef WC/fb tamponuna bas */
+static inline void kk_fb_imlec_bas(const struct kk_fb_sunum *f, uint8_t *dst_base,
+				   uint32_t dst_satir, uint32_t dst_xoff, uint32_t dst_yoff,
+				   const struct kk_imlec_goruntu *im, struct kk_imlec_kutu *yeni_kt)
+{
+	yeni_kt->gecerli = 0;
+	if (!f->arka_rgb || !im || !im->gorunur || !im->w || !im->h ||
+	    f->son_sw <= 0 || f->son_sh <= 0 || !f->src_cw || !f->src_ch)
+		return;
+
+	/* Video uzayinda imlec kutusunu kaynak kirpma penceresiyle kesistir */
+	int sx0 = im->x;
+	int sy0 = im->y;
+	int sx1 = im->x + (int)im->w;
+	int sy1 = im->y + (int)im->h;
+	int cx0 = (int)f->src_x0;
+	int cy0 = (int)f->src_y0;
+	int cx1 = (int)(f->src_x0 + f->src_cw);
+	int cy1 = (int)(f->src_y0 + f->src_ch);
+
+	if (sx0 < cx0) sx0 = cx0;
+	if (sy0 < cy0) sy0 = cy0;
+	if (sx1 > cx1) sx1 = cx1;
+	if (sy1 > cy1) sy1 = cy1;
+	if (sx0 >= sx1 || sy0 >= sy1)
+		return;
+
+	uint32_t dx0, dx1, dy0, dy1;
+	if (f->yatay) {
+		/* dy -> sx (artan), dx -> sy (azalan) */
+		dy0 = (uint32_t)(((uint64_t)(sx0 - cx0) * f->out_h) / f->src_cw);
+		dy1 = (uint32_t)(((uint64_t)(sx1 - cx0) * f->out_h + f->src_cw - 1u) / f->src_cw);
+		dx0 = (uint32_t)(((uint64_t)(cy1 - sy1) * f->out_w) / f->src_ch);
+		dx1 = (uint32_t)(((uint64_t)(cy1 - sy0) * f->out_w + f->src_ch - 1u) / f->src_ch);
+	} else {
+		dx0 = (uint32_t)(((uint64_t)(sx0 - cx0) * f->out_w) / f->src_cw);
+		dx1 = (uint32_t)(((uint64_t)(sx1 - cx0) * f->out_w + f->src_cw - 1u) / f->src_cw);
+		dy0 = (uint32_t)(((uint64_t)(sy0 - cy0) * f->out_h) / f->src_ch);
+		dy1 = (uint32_t)(((uint64_t)(sy1 - cy0) * f->out_h + f->src_ch - 1u) / f->src_ch);
+	}
+	if (dx1 > f->out_w) dx1 = f->out_w;
+	if (dy1 > f->out_h) dy1 = f->out_h;
+	if (dx0 >= dx1 || dy0 >= dy1)
+		return;
+
+	uint32_t row_tmp[KK_FB_MAX_DIM];
+	uint32_t rw = dx1 - dx0;
+	size_t sb = (size_t)rw * 4u;
+
+	for (uint32_t dy = dy0; dy < dy1; dy++) {
+		uint32_t ey = f->oy + dy;
+		const uint32_t *bg_row = (const uint32_t *)(f->arka_rgb + (size_t)ey * f->arka_satir) + (f->ox + dx0);
+		for (uint32_t i = 0; i < rw; i++) {
+			uint32_t dx = dx0 + i;
+			uint32_t sx = f->yatay ? f->map_y[dy] : f->map_x[dx];
+			uint32_t sy = f->yatay ? f->map_x[dx] : f->map_y[dy];
+			int ix = (int)sx - (int)im->x;
+			int iy = (int)sy - (int)im->y;
+			uint32_t bg = bg_row[i];
+
+			if (ix < 0 || ix >= (int)im->w || iy < 0 || iy >= (int)im->h) {
+				row_tmp[i] = bg;
+				continue;
+			}
+			uint32_t sp = im->piksel[(size_t)iy * im->w + (size_t)ix];
+			uint32_t a = sp >> 24;
+			if (a == 0u) {
+				row_tmp[i] = bg;
+			} else if (a == 255u) {
+				row_tmp[i] = 0xff000000u | (sp & 0x00ffffffu);
+			} else {
+				uint32_t ia = 255u - a;
+				uint32_t sr = (sp >> 16) & 0xffu, sg = (sp >> 8) & 0xffu, sb_c = sp & 0xffu;
+				uint32_t br = (bg >> 16) & 0xffu, bg_c = (bg >> 8) & 0xffu, bb = bg & 0xffu;
+				uint32_t r = (sr * a + br * ia + 127u) / 255u;
+				uint32_t g = (sg * a + bg_c * ia + 127u) / 255u;
+				uint32_t b = (sb_c * a + bb * ia + 127u) / 255u;
+				row_tmp[i] = 0xff000000u | (r << 16) | (g << 8) | b;
+			}
+		}
+		uint8_t *dst = dst_base + (size_t)(ey + dst_yoff) * dst_satir + (size_t)(f->ox + dx0 + dst_xoff) * 4u;
+		memcpy(dst, row_tmp, sb);
+	}
+
+	yeni_kt->gecerli = 1;
+	yeni_kt->x0 = f->ox + dx0;
+	yeni_kt->y0 = f->oy + dy0;
+	yeni_kt->x1 = f->ox + dx1;
+	yeni_kt->y1 = f->oy + dy1;
+}
+
+static inline void kk_fb_drm_flip_et(struct kk_fb_sunum *f, int back, unsigned long long *vbl_ek_us)
+{
+	if (!f->drm_aktif)
+		return;
+	if (f->drm_nbuf >= 3 && f->flip_bekliyor) {
+		struct timespec ts0, ts1;
+		clock_gettime(CLOCK_MONOTONIC, &ts0);
+		kk_drm_flip_bekle(f);
+		clock_gettime(CLOCK_MONOTONIC, &ts1);
+		if (vbl_ek_us) {
+			long long du = (long long)(ts1.tv_sec - ts0.tv_sec) * 1000000LL +
+				       (long long)(ts1.tv_nsec - ts0.tv_nsec) / 1000LL;
+			if (du > 0) *vbl_ek_us += (unsigned long long)du;
+		}
+	}
+	struct drm_mode_crtc_page_flip pf;
+	memset(&pf, 0, sizeof(pf));
+	pf.crtc_id = f->crtc_id;
+	pf.fb_id = f->dbuf[back].fb_id;
+	pf.flags = DRM_MODE_PAGE_FLIP_EVENT;
+	if (ioctl(f->drm_fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0) {
+		f->front_idx = back;
+		f->next_idx = (back + 1) % f->drm_nbuf;
+		f->flip_bekliyor = 1;
+		f->flip_say++;
+	}
+}
+
+static inline void kk_fb_golgeden_aktar(struct kk_fb_sunum *f, int back,
+					const struct kk_imlec_goruntu *im)
+{
+	uint8_t *dst_base = f->drm_aktif ? f->dbuf[back].map : f->fb_map;
+	uint32_t dst_satir = f->drm_aktif ? f->dbuf[back].pitch : f->fb_satir;
+	uint32_t dxoff = f->drm_aktif ? 0u : f->xoff;
+	uint32_t dyoff = f->drm_aktif ? 0u : f->yoff;
+
+	if (!dst_base || !f->arka_rgb)
+		return;
+
+	if (f->dbuf_nesil[back] == f->vid_nesil && f->vid_nesil > 0) {
+		/* Bu tampon zaten guncel video karesini tasiyor: yalniz eski imlec kutusunu onar (< 0.1 ms) */
+		kk_fb_kutu_onar(f, dst_base, dst_satir, dxoff, dyoff, &f->dbuf_kutu[back]);
+	} else {
+		/* Aktif video bandini golgeden hedef tampona kopyala */
+		size_t sb = (size_t)f->out_w * 4u;
+		for (uint32_t dy = 0; dy < f->out_h; dy++) {
+			uint32_t ey = f->oy + dy;
+			const uint8_t *src = f->arka_rgb + (size_t)ey * f->arka_satir + (size_t)f->ox * 4u;
+			uint8_t *dst = dst_base + (size_t)(ey + dyoff) * dst_satir + (size_t)(f->ox + dxoff) * 4u;
+			memcpy(dst, src, sb);
+		}
+		f->dbuf_nesil[back] = f->vid_nesil;
+	}
+	kk_fb_imlec_bas(f, dst_base, dst_satir, dxoff, dyoff, im, &f->dbuf_kutu[back]);
+}
+
+static inline void kk_fb_ciz_imlecli(struct kk_fb_sunum *f, const struct kk_yuv_kare *k,
+				     const struct kk_imlec_goruntu *im,
+				     unsigned long long *vbl_ek_us)
 {
 	int back = 0;
 
 	if (!f || !k || k->w <= 0 || k->h <= 0)
 		return;
-	if (!f->drm_aktif && !f->p)
+	if (!f->drm_aktif && !f->fb_map)
 		return;
 	if (k->w != f->son_sw || k->h != f->son_sh || f->olcek != f->son_olcek || !f->siyah_temiz)
 		kk_fb_geometri_kur(f, k->w, k->h);
@@ -749,8 +950,17 @@ static inline void kk_fb_ciz(struct kk_fb_sunum *f, const struct kk_yuv_kare *k,
 		if (f->drm_nbuf < 3)
 			kk_drm_flip_bekle(f);
 		back = f->next_idx % f->drm_nbuf;
+	}
+
+	if (f->imlec_golge && f->arka_rgb) {
+		f->p = f->arka_rgb;
+		f->satir = f->arka_satir;
+	} else if (f->drm_aktif) {
 		f->p = f->dbuf[back].map;
 		f->satir = f->dbuf[back].pitch;
+	} else {
+		f->p = f->fb_map;
+		f->satir = f->fb_satir;
 	}
 
 	if (f->havuz_acik) {
@@ -774,30 +984,37 @@ static inline void kk_fb_ciz(struct kk_fb_sunum *f, const struct kk_yuv_kare *k,
 			kk_fb_bant_dikey(f, k, 0, f->out_h);
 	}
 
-	if (f->drm_aktif) {
-		if (f->drm_nbuf >= 3 && f->flip_bekliyor) {
-			struct timespec ts0, ts1;
-			clock_gettime(CLOCK_MONOTONIC, &ts0);
-			kk_drm_flip_bekle(f);
-			clock_gettime(CLOCK_MONOTONIC, &ts1);
-			if (vbl_ek_us) {
-				long long du = (long long)(ts1.tv_sec - ts0.tv_sec) * 1000000LL +
-					       (long long)(ts1.tv_nsec - ts0.tv_nsec) / 1000LL;
-				if (du > 0) *vbl_ek_us += (unsigned long long)du;
-			}
-		}
-		struct drm_mode_crtc_page_flip pf;
-		memset(&pf, 0, sizeof(pf));
-		pf.crtc_id = f->crtc_id;
-		pf.fb_id = f->dbuf[back].fb_id;
-		pf.flags = DRM_MODE_PAGE_FLIP_EVENT;
-		if (ioctl(f->drm_fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0) {
-			f->front_idx = back;
-			f->next_idx = (back + 1) % f->drm_nbuf;
-			f->flip_bekliyor = 1;
-			f->flip_say++;
-		}
+	if (f->imlec_golge && f->arka_rgb) {
+		f->vid_nesil++;
+		kk_fb_golgeden_aktar(f, back, im);
 	}
+
+	kk_fb_drm_flip_et(f, back, vbl_ek_us);
+}
+
+static inline void kk_fb_ciz(struct kk_fb_sunum *f, const struct kk_yuv_kare *k, unsigned long long *vbl_ek_us)
+{
+	kk_fb_ciz_imlecli(f, k, NULL, vbl_ek_us);
+}
+
+/* G150 B3: Yeni video karesi olmadan yalniz imleci guncelle ve 60 Hz flip et (< 0.2 ms) */
+static inline int kk_fb_imlec_guncelle(struct kk_fb_sunum *f, const struct kk_imlec_goruntu *im,
+				       unsigned long long *vbl_ek_us)
+{
+	int back = 0;
+
+	if (!f || !f->imlec_golge || !f->arka_rgb || f->vid_nesil == 0)
+		return 0;
+	if (!f->drm_aktif && !f->fb_map)
+		return 0;
+	if (f->drm_aktif) {
+		if (f->drm_nbuf < 3)
+			kk_drm_flip_bekle(f);
+		back = f->next_idx % f->drm_nbuf;
+	}
+	kk_fb_golgeden_aktar(f, back, im);
+	kk_fb_drm_flip_et(f, back, vbl_ek_us);
+	return 1;
 }
 
 #endif /* KK_FB_SUNUM_H */

@@ -117,6 +117,7 @@ struct kk_h264_dec {
 	void (*av_dict_free)(void **m);
 	void (*av_log_set_level)(int level);
 
+	int threads;
 	void *av_ctx;
 	void *av_pkt;
 	void *av_frm;
@@ -214,6 +215,7 @@ static inline int kk_h264_avc_ac(struct kk_h264_dec *d, int threads)
 		d->av_dict_free(&opts);
 
 	d->tip = 1;
+	d->threads = threads;
 	snprintf(d->ad, sizeof(d->ad), "libavcodec");
 	return 0;
 }
@@ -368,6 +370,53 @@ static inline void kk_h264_sifirla(struct kk_h264_dec *d)
 		return;
 	if (d->tip == 1 && d->av_ctx && d->avcodec_flush_buffers)
 		d->avcodec_flush_buffers(d->av_ctx);
+}
+
+/* G150 B2: Oturum ici bicim degisiminde (cozunurluk/Hz) H.264 cozucu baglamini sifirdan yeniden kur */
+static inline int kk_h264_yeniden_kur(struct kk_h264_dec *d)
+{
+	if (!d)
+		return -1;
+	if (d->tip == 1 && d->avcodec_find_decoder && d->avcodec_alloc_context3 &&
+	    d->avcodec_open2 && d->avcodec_free_context) {
+		const void *codec = d->avcodec_find_decoder(27); /* AV_CODEC_ID_H264 */
+		void *opts = NULL;
+		char th_s[16];
+		int th = d->threads > 0 ? d->threads : 4;
+
+		if (!codec)
+			return -1;
+		if (d->av_ctx)
+			d->avcodec_free_context(&d->av_ctx);
+		d->av_ctx = d->avcodec_alloc_context3(codec);
+		if (!d->av_ctx)
+			return -1;
+		if (d->av_dict_set) {
+			if (th < 1) th = 1;
+			if (th > 8) th = 8;
+			snprintf(th_s, sizeof(th_s), "%d", th);
+			d->av_dict_set(&opts, "threads", th_s, 0);
+			d->av_dict_set(&opts, "flags", "low_delay", 0);
+		}
+		int r = d->avcodec_open2(d->av_ctx, codec, &opts);
+		if (opts && d->av_dict_free)
+			d->av_dict_free(&opts);
+		return r < 0 ? -1 : 0;
+	}
+	if (d->tip == 2 && d->oh_dec && d->oh_create && d->oh_destroy) {
+		struct kk_oh_param p;
+		(*d->oh_dec)->Uninitialize(d->oh_dec);
+		d->oh_destroy(d->oh_dec);
+		d->oh_dec = NULL;
+		if (d->oh_create(&d->oh_dec) != 0 || !d->oh_dec)
+			return -1;
+		memset(&p, 0, sizeof(p));
+		p.ec_idc = 2;
+		p.vprop.size = (unsigned int)sizeof(p.vprop);
+		p.vprop.bs_type = 0;
+		return ((*d->oh_dec)->Initialize(d->oh_dec, &p) == 0) ? 0 : -1;
+	}
+	return 0;
 }
 
 #endif /* KK_H264_DEC_H */

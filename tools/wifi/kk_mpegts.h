@@ -276,4 +276,16 @@ static inline void kk_ts_bitir(struct kk_ts_coz *c)
 	kk_ts_au_bosalt(c);
 }
 
+/* G150 B2: Oturum ici bicim degisiminde sayaclari koruyarak yarim AU/PID durumunu sifirla */
+static inline void kk_ts_yeniden_kur(struct kk_ts_coz *c)
+{
+	if (!c)
+		return;
+	c->au_n = 0;
+	c->au_aktif = 0;
+	c->au_tasti = 0;
+	c->pmt_var = 0;
+	c->vid_var = 0;
+}
+
 #endif /* KK_MPEGTS_H */

@@ -61,6 +61,7 @@ DPMSK=${KK_IDLE_DPMS_KAPALI:-/var/lib/kk-kok/ekran-dpms.kapali}	# varsa: eski A0
 PARF=${KK_IDLE_PARLAKLIK:-/var/lib/kk-kok/ekran-parlaklik}	# G90: SEVIYE=<1..7020> -> <kirin710-drm>/uyanma_parlaklik
 DOKF=${KK_IDLE_DOKUN:-/var/lib/kk-kok/dokunmatik}	# G116: ilk satir "AC=1" -> dokunmatik politikasi (yoksa hic dokunulmaz)
 KIPF=${KK_IDLE_EKRAN_KIP:-/var/lib/kk-kok/ekran-kip}	# G116: "KIP=isik" | "KIP=dpms"; G122: yok/gecersiz/"KIP=oto" = guce gore
+SEVF=${KK_IDLE_SEVIYE_TAVAN:-/var/lib/kk-kok/idle-seviye-tavan}	# G150: tek satir 0|1|2 -> cpuidle tavan siniri (kume uykusu kapali deneme)
 NVTD=${KK_IDLE_NVT:-}	# G116: bos = /sys/bus/platform/drivers/kk-nvt/*/ (baslat dosyasi olan)
 # G122: guc algisi YALNIZ OKUMA: kk-pil-koruma onbellegi (ort = ortalama desarj mA, + = pilden cekiliyor; yeni okuma/yazma yolu yok).
 #   ort <= 30 -> harici, ort >= 80 -> pil (sürücünün "VBUS yok" cikarimi), arada onceki ($RUN/guc); veri yok/az -> belirsiz.
@@ -134,7 +135,7 @@ uyanik_sn() {	# $1 = guc sinifi
 	echo "$v"
 }
 # G126 (plan): imaj etiketi derlemede bu dosyaya (initramfs) gomulur; acilista /run/kk-gunluk'a yazilir (kabuk okur).
-GUNLUK_ETIKET="27 (G149)"
+GUNLUK_ETIKET="28 (G150)"
 gunluk_yaz() { [ -n "$GUNLUK_ETIKET" ] && printf '%s\n' "$GUNLUK_ETIKET" > "${KK_IDLE_GUNLUK_DOSYA:-/run/kk-gunluk}" 2>/dev/null; return 0; }
 ekran_kip() {
 	k=$(sed -n '1s/^KIP=//p' "$KIPF" 2>/dev/null)
@@ -182,6 +183,10 @@ cmdline_oku() {
 		esac
 	done
 	set +f
+	if [ -r "$SEVF" ]; then
+		_st=$(head -n 1 "$SEVF" 2>/dev/null)
+		case $_st in 0|1|2) [ "$_st" -lt "$C_SEV" ] && C_SEV=$_st;; esac
+	fi
 }
 
 # ---------------- §4.2 sınıflandırma ----------------

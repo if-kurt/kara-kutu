@@ -17,7 +17,7 @@ build-a64/kk-mice-e2: kk-mice-e2.c kk_mice_mdns.h
 	aarch64-linux-gnu-strip -o $@ $@.unstripped
 	@rm -f $@.unstripped
 
-build-a64/kk-mice-e3: kk-mice-e3.c kk_mice_mdns.h kk_mpegts.h kk_h264_dec.h kk_fb_sunum.h kk_edid.h
+build-a64/kk-mice-e3: kk-mice-e3.c kk_mice_mdns.h kk_mpegts.h kk_h264_dec.h kk_fb_sunum.h kk_edid.h kk_imlec.h kk_uibc.h
 	@mkdir -p build-a64
 	aarch64-linux-gnu-gcc $(CFLAGS3) $(LDFLAGS) -o $@.unstripped kk-mice-e3.c -ldl -lpthread
 	aarch64-linux-gnu-strip -o $@ $@.unstripped
