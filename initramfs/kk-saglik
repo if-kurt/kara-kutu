@@ -9,7 +9,7 @@
 #   YOKSAY listesi dışında başarısız birim yok; starting/initializing yalnız uptime < BASLA iken; stopping -> bu tur hiçbir şey
 #   yapılmaz; (3) sigorta satırı yok (dmesg "kk: sigorta: ...-> reboot bootloader"; çekirdek kendi reboot'unu yapamadıysa
 #   N beklenmez, sınırlar uygulanmaz).
-# "usb0 yok != bozuk": usb0 (ana makine kapalı / kablo adaptörde) YALNIZ bilgi satırıdır, reboot nedeni değildir.
+# "usb0 yok != bozuk": usb0 (ana bilgisayar kapalı / kablo adaptörde) YALNIZ bilgi satırıdır, reboot nedeni değildir.
 # Eylem sınırları (birikimli çalışma süresiyle; RTC yok, duvar saati güvenilmez): son eylemden bu yana >= ARA sn; son GUN sn'de
 #   en çok GUN_AZAMI eylem; bekçi eylemiyle biten ardışık açılış < ARDISIK. Biri tutmazsa: eylem YOK, "SINIR" satırı, bekçi bu
 #   açılışta durur (yalnız log + kalp). Birikimli süre ve eylem geçmişi pmsg'de (pstore) açılıştan açılışa taşınır:
@@ -17,7 +17,7 @@
 #   (sag = gövdenin sha256'sının ilk 16'sı; bozuk/eksik kayıt -> geçmiş sıfırdan, "onceki=yok|bozuk"). 4.9 açılışı ya da
 #   bekçisiz imaj zinciri keser (insan/otomasyon araya girmiştir).
 # HEDEF = bootloader (bugünkü tek yol; reboot-param da bootloader). G-2/G-3'ten sonra: ilk eylem ana hatta normal açılış,
-#   SINIR durumunda eRecovery'de kalma (tasarım kararı; SONUC §2.6). Hedef değişikliği bu dosyada tek satır.
+#   SINIR durumunda eRecovery'de kalma (plan kararı; SONUC §2.6). Hedef değişikliği bu dosyada tek satır.
 # YAZMA YALNIZ: /run/kk-saglik (tmpfs), /dev/kmsg, /dev/pmsg0, journald (logger; yalnız geçişler + kalp), eylemde
 #   systemctl reboot (başarısızsa kk-alan kapat saglik-yedek + kk-reboot2). pstore dosyaları SİLİNMEZ. sysfs/donanım yazması YOK.
 # KK_SAGLIK_* ortam değişkenleri yalnız yerel sınama ve QEMU içindir; init ve cihaz birimleri bunları vermez.
@@ -28,7 +28,7 @@
 #   gözlemde eylemsiz (CHG_EN=0 çekirdekte zaten yapıldı; oturum sınırı + SP805 + çip WDT yerinde). (2) YOKSAY varsayılanına
 #   kk-idle-bekci.service (O-G1-3: A0 DUR / geri alma = cpuidle kapalı güvenli durum; reboot düzeltmez, günlük koşuyu bitirir).
 #   (3) Sigorta deseni hedeften bağımsız: "-> reboot (bootloader|erecovery)" (G-2 dalı karakutu,sigorta-hedef; bu imajda DT'de
-#   verilmez = bootloader, tasarım G-3). HEDEF bootloader kalır (tasarım G-3).
+#   verilmez = bootloader, plan G-3). HEDEF bootloader kalır (plan G-3).
 # G58-D (work/g58/g1u6/SONUC.md §2.2): (4) G-6 pil koruması: her turda kk-pil-koruma sysfs `durum` dosyasının İLK ALANI okunur
 #   (seviye=K0|K1|K2|K3; durum_show yalnız önbelleği biçimler, çipe/HKADC'ye dokunmaz). K1|K2|K3 -> neden pil-K<n>, sigorta gibi
 #   HEMEN eylem (N ve ara/gün/ardışık sınırları uygulanmaz; hedef bootloader). Gözlem kipinde yalnız GOZLEM satırı (pil için ayrı
@@ -36,7 +36,7 @@
 set -u
 export LC_ALL=C PATH=${KK_SAGLIK_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}
 trap '' PIPE
-SURUM=g58
+SURUM=g153
 N=${KK_SAGLIK_N:-600}
 BASLA=${KK_SAGLIK_BASLANGIC:-900}
 ARA=${KK_SAGLIK_ARA:-21600}
@@ -47,7 +47,13 @@ KALP=${KK_SAGLIK_KALP:-3600}
 PORT=${KK_SAGLIK_PORT:-2222}
 YOKSAY=${KK_SAGLIK_YOKSAY:-kk-alan.service,kk-idle-bekci.service}
 KURU=${KK_SAGLIK_KURU:-0}
+# G153-C (adaptor Faz 4): varsayilan HEDEF=bootloader (USB hostta degismez). Yalniz adaptor
+# calismasinda acikca /var/lib/kk-kok/saglik-hedef-erecovery birakilirsa normal saglik eylemi
+# erecovery'ye gider (v5.2e-g67: 3 dk USB host + telnet yoksa kendiliginden ana hatta doner).
+# Sigorta ve pil-K1..K3 her kosulda bootloader kalir.
+HEDEF_ERECOV=${KK_SAGLIK_ERECOV:-/var/lib/kk-kok/saglik-hedef-erecovery}
 HEDEF=bootloader
+[ -f "$HEDEF_ERECOV" ] && HEDEF=erecovery
 PS=${KK_SAGLIK_PSTORE:-/sys/fs/pstore}
 RUN=${KK_SAGLIK_RUN:-/run/kk-saglik}
 KMSG=${KK_SAGLIK_KMSG:-/dev/kmsg}
@@ -149,7 +155,7 @@ degerlendir() {	# -> NED (boş = sağlıklı), DURUM
 	yazma_uyari
 	NED=${NED%,}
 }
-ag() {	# bilgi: usb0 (yok = ana makine kapalı / kablo adaptörde; reboot nedeni DEĞİL)
+ag() {	# bilgi: usb0 (yok = ana bilgisayar kapalı / kablo adaptörde; reboot nedeni DEĞİL)
 	[ -e "$NET/usb0" ] || { echo usb0:yok; return 0; }
 	a=$(timeout 10 ip -4 -o addr show dev usb0 2>/dev/null | awk '{print $4}' | head -n 1)
 	echo "usb0:$(rd "$NET/usb0/operstate")/${a:-adres-yok}"
@@ -168,18 +174,19 @@ sinir() {	# $1 kural
 	ilan "SINIR ($1): eylem YAPILMADI; bekci bu acilista durdu (yalniz log + kalp). neden=$NED kotu_sure=${SURE}s birikimli=${T}s eylem=$EYL ardisik=$ARD ag=$AG"
 	kayit_yaz sinir
 }
-eylem() {	# $1 neden
-	[ "$GOZ" = 1 ] && { gozlem EYLEM "reboot $HEDEF; neden=$1"; return 0; }
+eylem() {	# $1 neden [$2 hedef (varsayilan $HEDEF)]
+	h=${2:-$HEDEF}
+	[ "$GOZ" = 1 ] && { gozlem EYLEM "reboot $h; neden=$1"; return 0; }
 	[ "$EYL" = - ] && EYL=$T || EYL="$EYL,$T"; ARD=$((ARD + 1))
 	echo "$EYL" > "$RUN/eylem"; echo "$ARD" > "$RUN/ardisik"; touch "$RUN/eylem-yapildi"
-	ilan "EYLEM: reboot $HEDEF (neden=$1 kotu_sure=${SURE}s birikimli=${T}s eylem=$EYL ardisik=$ARD ag=$AG a0=$(rd "$IDLE") up=$(upi))"
+	ilan "EYLEM: reboot $h (neden=$1 kotu_sure=${SURE}s birikimli=${T}s eylem=$EYL ardisik=$ARD ag=$AG a0=$(rd "$IDLE") up=$(upi))"
 	kayit_yaz eylem
 	[ "$KURU" = 1 ] && { kmsg 4 "KURU: reboot atlandi (yalniz yerel sinama)"; exit 0; }
 	sync
-	timeout 30 systemctl reboot "$HEDEF" && exit 0
-	ilan "systemctl reboot $HEDEF basarisiz (rc=$?); kk-alan kapat saglik-yedek + kk-reboot2 $HEDEF"
+	timeout 30 systemctl reboot "$h" && exit 0
+	ilan "systemctl reboot $h basarisiz (rc=$?); kk-alan kapat saglik-yedek + kk-reboot2 $h"
 	[ -x "$SB/kk-alan" ] && timeout 90 "$SB/kk-alan" kapat saglik-yedek > /dev/null 2>&1
-	exec "$SB/kk-reboot2" "$HEDEF"
+	exec "$SB/kk-reboot2" "$h"
 }
 eylem_dene() {	# $1 neden; sınırlar
 	[ -f "$RUN/durdu" ] && return 0
@@ -213,12 +220,12 @@ yokla() {
 		fi
 		SURE=$(( t - $(n0 "$(rd "$RUN/kotu_bas")") ))
 		case ",$NED," in
-		*,sigorta,*) [ -f "$RUN/durdu" ] && rm -f "$RUN/durdu"; eylem "$NED (sigorta: N ve sinirlar uygulanmaz)";;
-		*,pil-K1,*|*,pil-K2,*|*,pil-K3,*) [ -f "$RUN/durdu" ] && rm -f "$RUN/durdu"; eylem "$NED (pil: N ve sinirlar uygulanmaz)";;	# G58-D
+		*,sigorta,*) [ -f "$RUN/durdu" ] && rm -f "$RUN/durdu"; eylem "$NED (sigorta: N ve sinirlar uygulanmaz)" bootloader;;
+		*,pil-K1,*|*,pil-K2,*|*,pil-K3,*) [ -f "$RUN/durdu" ] && rm -f "$RUN/durdu"; eylem "$NED (pil: N ve sinirlar uygulanmaz)" bootloader;;	# G58-D
 		*) [ "$SURE" -ge "$N" ] && eylem_dene "$NED";;
 		esac
 	fi
-	[ "$AG" = "$(rd "$RUN/ag")" ] || { kmsg 6 "ag: $AG (bilgi; usb0 yok = ana makine kapali/kablo adaptorde, reboot nedeni DEGIL; up=$t)"; echo "$AG" > "$RUN/ag"; }
+	[ "$AG" = "$(rd "$RUN/ag")" ] || { kmsg 6 "ag: $AG (bilgi; usb0 yok = ana bilgisayar kapali/kablo adaptorde, reboot nedeni DEGIL; up=$t)"; echo "$AG" > "$RUN/ag"; }
 	if [ $(( t - $(n0 "$(rd "$RUN/kalp")") )) -ge "$KALP" ]; then
 		kayit_yaz calisiyor
 		m="kalp: durum=$DURUM neden=${NED:-yok} birikimli=${T}s eylem=$EYL ardisik=$ARD durdu=$([ -f "$RUN/durdu" ] && echo evet || echo hayir) ag=$AG a0=$(rd "$IDLE") up=$t"

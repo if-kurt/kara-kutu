@@ -23,6 +23,7 @@ enum kk_edid_profil {
 	KK_EDID_KESKIN = 2, /* 2304x1080 @ 30 Hz (2.133:1, 16 kati) */
 	KK_EDID_PANEL  = 3, /* 2312x1080 @ 60 Hz (G149) */
 	KK_EDID_16X9   = 4, /* 1920x1080 @ 60 Hz (yalniz B5 olcek testi icin) */
+	KK_EDID_B1B    = 5, /* G152-A B1b: tercihli bayraksiz, ek modlar 1920x896 + 1536x720 */
 };
 
 struct kk_edid_bilgi {
@@ -98,6 +99,10 @@ static inline void kk_edid_uret(uint8_t edid[128], enum kk_edid_profil profil,
 		/* 1920x1080 @ 60.00 Hz (CEA-861: HTotal=2200, VTotal=1125, PClk=148.50 MHz) */
 		pclk = 14850u; hact = 1920u; hblk = 280u; vact = 1080u; vblk = 45u;
 		hfp = 88u; hsw = 44u; vfp = 4u; vsw = 5u; hz = 60u;
+	} else if (profil == KK_EDID_B1B) {
+		/* B1b: DTD1 1280x720@60, DTD2 1920x896@60, DTD3 1536x720@60; tercihli bayrak KAPALI */
+		pclk = 7425u; hact = 1280u; hblk = 370u; vact = 720u; vblk = 30u;
+		hfp = 110u; hsw = 40u; vfp = 5u; vsw = 5u; hz = 60u;
 	} else {
 		/* KK_EDID_PANEL: 2312x1080 @ 60.00 Hz (HTotal=2472, VTotal=1111, PClk=164.78 MHz) */
 		pclk = 16478u; hact = 2312u; hblk = 160u; vact = 1080u; vblk = 31u;
@@ -135,24 +140,34 @@ static inline void kk_edid_uret(uint8_t edid[128], enum kk_edid_profil profil,
 	edid[17] = 36;
 	/* EDID 1.4 */
 	edid[18] = 1; edid[19] = 4;
-	/* Digital, 8-bit color, HDMI-a (0xa5), hcm x vcm, gamma 2.2 (120), RGB 4:4:4 + DTD1 preferred */
+	/* Digital, 8-bit color, HDMI-a (0xa5), hcm x vcm, gamma 2.2 (120), RGB 4:4:4; B1b'de preferred bayragi 0 */
 	edid[20] = 0xa5;
 	edid[21] = (uint8_t)hcm;
 	edid[22] = (uint8_t)vcm;
 	edid[23] = 0x78;
-	edid[24] = 0x0a;
+	edid[24] = (profil == KK_EDID_B1B) ? 0x08u : 0x0au;
 	memcpy(edid + 25, srgb, 10);
 	/* Established timings: yok */
 	edid[35] = 0x00; edid[36] = 0x00; edid[37] = 0x00;
 	/* Standard timings (8 x 2 bayt): kullanilmiyor (0x01 0x01) */
 	for (int i = 38; i < 54; i++)
 		edid[i] = 0x01;
-	/* DTD #1 (54..71): secilen yerli mod */
-	kk_edid_dtd_yaz(edid + 54, pclk, hact, hblk, vact, vblk, hfp, hsw, vfp, vsw, hmm, vmm, 0x1eu);
-	/* DTD #2 (72..89): 1280x720 @ 60.00 Hz (CEA-861 yedek) */
-	kk_edid_dtd_yaz(edid + 72, 7425u, 1280u, 370u, 720u, 30u, 110u, 40u, 5u, 5u, hmm, vmm, 0x1eu);
-	memcpy(edid + 90, mon_ad, 18);
-	memcpy(edid + 108, aralik, 18);
+	if (profil == KK_EDID_B1B) {
+		/* DTD #1 (54..71): 1280x720@60 (CEA-861) */
+		kk_edid_dtd_yaz(edid + 54, 7425u, 1280u, 370u, 720u, 30u, 110u, 40u, 5u, 5u, hmm, vmm, 0x1eu);
+		/* DTD #2 (72..89): 1920x896@60 (CVT-RB: HTotal=2080, VTotal=924, PClk=115.32 MHz) */
+		kk_edid_dtd_yaz(edid + 72, 11532u, 1920u, 160u, 896u, 28u, 48u, 32u, 3u, 6u, hmm, vmm, 0x1eu);
+		/* DTD #3 (90..107): 1536x720@60 (CVT-RB: HTotal=1696, VTotal=741, PClk=75.40 MHz) */
+		kk_edid_dtd_yaz(edid + 90, 7540u, 1536u, 160u, 720u, 21u, 48u, 32u, 3u, 5u, hmm, vmm, 0x1eu);
+		memcpy(edid + 108, mon_ad, 18);
+	} else {
+		/* DTD #1 (54..71): secilen yerli mod */
+		kk_edid_dtd_yaz(edid + 54, pclk, hact, hblk, vact, vblk, hfp, hsw, vfp, vsw, hmm, vmm, 0x1eu);
+		/* DTD #2 (72..89): 1280x720 @ 60.00 Hz (CEA-861 yedek) */
+		kk_edid_dtd_yaz(edid + 72, 7425u, 1280u, 370u, 720u, 30u, 110u, 40u, 5u, 5u, hmm, vmm, 0x1eu);
+		memcpy(edid + 90, mon_ad, 18);
+		memcpy(edid + 108, aralik, 18);
+	}
 	edid[126] = 0; /* 0 extension blocks */
 	for (int i = 0; i < 127; i++)
 		sum += edid[i];

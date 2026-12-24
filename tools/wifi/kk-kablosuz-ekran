@@ -1,13 +1,14 @@
 #!/bin/sh
-# Kara Kutu G149: Kablosuz ekran karti yonetici betigi (10 dk pencere yenileme + E3 720p60/1080p30 + olcek).
+# Kara Kutu G154: Kablosuz ekran karti yonetici betigi.
+# Kalici varsayilan (G154-A1 ONAY): --mod hepsi --bicim-degis --edid-olcek --idr --imlec --olcek uzat (UIBC kapali).
 # Alt komutlar:
-#   kk-kablosuz-ekran baslat                      -> kk-kablosuz-ekran.service arka planda acar (dinle=1 + E3)
-#   kk-kablosuz-ekran durdur                      -> hizmeti durdurur (dinle=0, b3-kip + durum silinir)
-#   kk-kablosuz-ekran yenile                      -> kart acik kalp atisi (pencereyi canli tutar)
-#   kk-kablosuz-ekran olcek sigdir|doldur|uzat    -> olcek kipini kalici + canli (/run/kk-mice/olcek) ayarlar
-#   kk-kablosuz-ekran mod 720p60|1080p30|720p30   -> video kipini kalici ayarlar (bosta dinliyorsa yeniden baslatir)
-#   kk-kablosuz-ekran durum                       -> tek satir durum (kabuk Sayfa 10 okur; Kural 22a ekran icindir)
-#   kk-kablosuz-ekran calis                       -> hizmet ici ana dongu (her ~9,5 dk dinleme penceresini yeniler)
+#   kk-kablosuz-ekran baslat                           -> kk-kablosuz-ekran.service arka planda acar (dinle=1 + E3)
+#   kk-kablosuz-ekran durdur                           -> hizmeti durdurur (dinle=0, b3-kip + durum silinir)
+#   kk-kablosuz-ekran yenile                           -> kart acik kalp atisi (pencereyi canli tutar)
+#   kk-kablosuz-ekran olcek sigdir|doldur|uzat         -> olcek kipini kalici + canli (/run/kk-mice/olcek) ayarlar
+#   kk-kablosuz-ekran mod hepsi|720p60|1080p30|720p30  -> video kipini kalici ayarlar (bosta dinliyorsa yeniden baslatir)
+#   kk-kablosuz-ekran durum                            -> tek satir durum (kabuk Sayfa 10 okur; Kural 22a ekran icindir)
+#   kk-kablosuz-ekran calis                            -> hizmet ici ana dongu (her ~9,5 dk dinleme penceresini yeniler)
 set -u
 export LC_ALL=C
 
@@ -38,15 +39,15 @@ olcek_oku() {
 	v=$(cat "$OLCEK_KAL" 2>/dev/null || true)
 	case "$v" in
 		sigdir|doldur|uzat) printf '%s' "$v" ;;
-		*) printf 'sigdir' ;;
+		*) printf 'uzat' ;;
 	esac
 }
 
 mod_oku() {
 	v=$(cat "$MOD_KAL" 2>/dev/null || true)
 	case "$v" in
-		720p60|1080p30|720p30) printf '%s' "$v" ;;
-		*) printf '720p60' ;;
+		hepsi|720p60|1080p30|720p30) printf '%s' "$v" ;;
+		*) printf 'hepsi' ;;
 	esac
 }
 
@@ -149,7 +150,9 @@ calis() {
 	meta_yaz 1 "$yenile_say" $((pencere_bas + YENILE_SN))
 	nl_baslat
 	sleep 0.3
-	"$E3_BIN" --iface wlan0 --mod "$mod" --olcek "$olcek" --olcek-dosya "$OLCEK_RUN" --yon yatay --threads 4 --sure 0 --durum-dosya "$DURUM_F" > "$RUN_DIR/e3.log" 2>&1 &
+	"$E3_BIN" --iface wlan0 --mod "$mod" --bicim-degis --edid-olcek --idr --imlec \
+		--olcek "$olcek" --olcek-dosya "$OLCEK_RUN" --yon yatay --threads 4 \
+		--sure 0 --durum-dosya "$DURUM_F" > "$RUN_DIR/e3.log" 2>&1 &
 	E3_PID=$!
 
 	while [ "$TERM_ISTEK" = 0 ] && kill -0 "$E3_PID" 2>/dev/null; do
@@ -251,7 +254,7 @@ case "${1:-}" in
 		;;
 	mod)
 		case "${2:-}" in
-			720p60|1080p30|720p30)
+			hepsi|720p60|1080p30|720p30)
 				mkdir -p "$CONF_DIR" 2>/dev/null || true
 				printf '%s\n' "$2" > "$MOD_KAL.tmp.$$" && mv -f "$MOD_KAL.tmp.$$" "$MOD_KAL"
 				# Bosta dinliyorsa yeni kipin M3'e girmesi icin yeniden baslat
@@ -268,7 +271,7 @@ case "${1:-}" in
 				echo "TAMAM mod=$2"
 				;;
 			*)
-				echo "HATA: gecerli mod: 720p60 | 1080p30 | 720p30" >&2
+				echo "HATA: gecerli mod: hepsi | 720p60 | 1080p30 | 720p30" >&2
 				exit 64
 				;;
 		esac
@@ -280,7 +283,7 @@ case "${1:-}" in
 		calis
 		;;
 	*)
-		echo "kullanim: kk-kablosuz-ekran baslat | durdur | yenile | olcek sigdir|doldur|uzat | mod 720p60|1080p30 | durum" >&2
+		echo "kullanim: kk-kablosuz-ekran baslat | durdur | yenile | olcek sigdir|doldur|uzat | mod hepsi|720p60|1080p30 | durum" >&2
 		exit 64
 		;;
 esac
