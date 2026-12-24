@@ -158,6 +158,11 @@ Rootfs: /data/kk/os/<dağıtım> (userdata ext4 kkdata)         Debian 12 kurulu
 | Verim | G44-G48 | Teşhis: şarj farkı = sistem tüketimi ≈ 1,28 W. schedutil + cpuidle ≈ 50 mA; arka ışık ≈ 279 mA (≈ 1,1 W). **P1** (schedutil + aşamalı cpuidle + bekçiyle arka ışık kapatma) cihazda geçti. **Kapandı (G48)** |
 | eMMC yazma | G45-G48 | Pencere kodu (iki katman, varsayılan kapalı); 4.9'da 1 GiB fiziksel ardışık `alan.img` (W_BAS 21 282 816); E1 ve E2'de (pencere `hazir`) yazma 0, 6 nokta zinciri birebir. İlk yazma (E4) onay bekliyor |
 | Wi-Fi Hi1102 | G41-G48 | STA alt kümesi derleme + modpost temiz (199 stub); M0 salt okuma; M1 kapısı; **Faz B: kart SDIO'da görüldü** (0x0296/0x5347; 1 PMIC + 11 MMIO yazması). M2-0 firmware dosyaları alındı; M2a sürüyor |
+| Wi-Fi & GPU | G49-G83 | E4–E7 rw kök, Hi1102 2,4/5 GHz SDIO SDR50 90 MHz, wake GPIO kesmesi, TX BlockAck, `get_station`; Panfrost GPU (`dma-coherent`, boşta kapalı). Günlük 1–13 (`daily-13`) |
+| Ekran, dokunmatik, kabuk | G84-G135 | `kirin710-drm` KMS (`60,134 Hz` vblank, 96 MB CMA, DPMS), yan tuşlar, NT36672A SPI 10 MHz dokunmatik (`kk-nvt-dokun`), LVGL kabuk, şarj kipleri (`sunucu`/`mobil`), configfs USB MSC + HID/ACM. Günlük 14–25 (`daily-25`) |
+| Kablosuz ekran (MS-MICE) | G136-G150 | Günlük 26 (`daily-26`): iki katmanlı mDNS kapısı ile canlı Win+K (TCP 7250, RTSP M1–M7, RTP). `kk-mice-e3` (4-sütun L1D gölge tampon `84 fps` + üçlü tamponlu DRM `720p60`/`1080p30`, `Sığdır/Doldur/Uzat`, B1–B5 ve UIBC) |
+| Düşük güç & `sp804` | G147-G150 | Günlük 27 (`daily-27`): LM36274 önbellek (`i2c3 +745→0`), `kk_m3b` 1000 ms, boşta termal 1000 ms. Günlük 28 (`daily-28`): AO `sp804` donanım broadcast (`arch_timer 14,7×↓`, `cpu0 s1 %91,8`, SoC `−2,5 °C`) |
+| OTG Aşama 1 | G142, G150-G151 | Günlük 29 (`daily-29`, `03bdc561…`): `kk-i2c4-kapi` (açılışta salt okuma `yazma=0`), `kk-otg` (fusb302 + hi6523 17 yazmalık güvenli durum makinesi), DWC3 `usb-role-switch` (varsayılan `peripheral`), XHCI/`USB_STORAGE` |
 
 - Her testte eMMC'ye yazma 0 (E2'de diskstats ile de). Ölçümler (`kk-olcum`) önce = sonra birebir; boot-count G48 sonunda 59.
 - **İlke (G48 itibarıyla):** Ana hatta yeni bir donanım yazması yalnız ayrı onayla, beyaz listeli tek bir işlevden, her yazmadan sonra geri okumayla ve yazma kanıtıyla (objdump/nm) yapılır. Onaylı yazmalar:
