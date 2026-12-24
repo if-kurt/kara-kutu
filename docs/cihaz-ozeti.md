@@ -163,6 +163,7 @@ Rootfs: /data/kk/os/<dağıtım> (userdata ext4 kkdata)         Debian 12 kurulu
 | Kablosuz ekran (MS-MICE) | G136-G150 | Günlük 26 (`daily-26`): iki katmanlı mDNS kapısı ile canlı Win+K (TCP 7250, RTSP M1–M7, RTP). `kk-mice-e3` (4-sütun L1D gölge tampon `84 fps` + üçlü tamponlu DRM `720p60`/`1080p30`, `Sığdır/Doldur/Uzat`, B1–B5 ve UIBC) |
 | Düşük güç & `sp804` | G147-G150 | Günlük 27 (`daily-27`): LM36274 önbellek (`i2c3 +745→0`), `kk_m3b` 1000 ms, boşta termal 1000 ms. Günlük 28 (`daily-28`): AO `sp804` donanım broadcast (`arch_timer 14,7×↓`, `cpu0 s1 %91,8`, SoC `−2,5 °C`) |
 | OTG Aşama 1 | G142, G150-G151 | Günlük 29 (`daily-29`, `03bdc561…`): `kk-i2c4-kapi` (açılışta salt okuma `yazma=0`), `kk-otg` (fusb302 + hi6523 17 yazmalık güvenli durum makinesi), DWC3 `usb-role-switch` (varsayılan `peripheral`), XHCI/`USB_STORAGE` |
+| CPU0 küme uykusu (`frw_timer`) | G151 | Günlük 30 (`daily-30`, `4b208af4…`): Hi1102 `frw_timer` dinamik en yakın bitiş + boşta durdurma + CPU0 sabitlemesiz `mod_timer` (`cpu0 s2 %0 → %70,1`, `IRQ 14` 3,28×↓, 5 GHz `11 104 / 10 434 KB/s`, ping `6,86 ms`) |
 
 - Her testte eMMC'ye yazma 0 (E2'de diskstats ile de). Ölçümler (`kk-olcum`) önce = sonra birebir; boot-count G48 sonunda 59.
 - **İlke (G48 itibarıyla):** Ana hatta yeni bir donanım yazması yalnız ayrı onayla, beyaz listeli tek bir işlevden, her yazmadan sonra geri okumayla ve yazma kanıtıyla (objdump/nm) yapılır. Onaylı yazmalar:

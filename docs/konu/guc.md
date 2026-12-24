@@ -20,7 +20,10 @@
   - SoC sıcaklığı: `−2,5 °C`;
   - 5 GHz hız: `11 498 / 9 853 KB/s` (ping `6,85 ms`, gerileme yok).
 
-## Kalan `cpu0 s2` engeli — Hi1102 `frw_timer` (G151)
-- `sp804` sonrası `cpu0 s2` (`cluster-sleep-0`, `min-residency-us = 20 ms`) hâlâ `0` (`s1` ort. `3,85 ms < 20 ms`).
+## Günlük 30 (G151, `4b208af4…`, `daily-30`) — Hi1102 `frw_timer` ve `cpu0 s2` küme uykusu
+- `sp804` sonrası `cpu0 s2` (`cluster-sleep-0`, `min-residency-us = 20 ms`) hâlâ `0` idi (`s1` ort. `3,85 ms < 20 ms`).
 - **4.9 kanıtı:** 4.9 çekirdeğinde `frw_timer` boşta durmaz (`wlan_pm_open` başlatır, yalnız `wlan_pm_close` durdurur, `12 ms` periyotla CPU0'a çakılı koşar).
-- **Ana hat çözümü:** `frw_timer.c` dinamik en yakın bitiş zamanlaması (`[10..5000] ms`, bağlı+boşta `st_rx_dscr_opt_timer` `1000 ms`), etkin zamanlayıcı yokken `del_timer` ile durdurma, CPU0 sabitlemesinin kaldırılması (`mod_timer` timer migration ile uyanık CPU'da çalışır; `frw_timer_timeout_proc_event()` per-CPU donanım bağımlılığı taşımaz) ve `/sys/kernel/kk_m3b/frw_timer` tanı arayüzü.
+- **Ana hat çözümü:** `frw_timer.c` dinamik en yakın bitiş zamanlaması (`[10..5000] ms`), etkin zamanlayıcı yokken `del_timer` ile durdurma, CPU0 sabitlemesinin kaldırılması (`mod_timer` timer migration ile uyanık CPU'da çalışır; `frw_timer_timeout_proc_event()` per-CPU donanım bağımlılığı taşımaz), `g_ul_frw_inited` erken okuma koruması, seçilebilir `hi1102_plat.kk_frw_timer_kip` (`0`=klasik, `1`=dinamik [varsayılan], `2`=`TIMER_DEFERRABLE`) ve `/sys/kernel/kk_m3b/frw_timer` tanı arayüzü.
+- **Ölçülen sonuçlar:**
+  - `kip=1` (varsayılan, 2,56 sa): `cpu0 s2` **`%0,0 → %70,1`** (`6 478,8 sn`, `243 536` giriş), `IRQ 14` CPU0 **`3,28×` düşüş** (`226,8 → 69,1/sn`), `frw_timer` **`2,0×` düşüş** (`31,2/sn`), `5 GHz` **`11 104 / 10 434 KB/s`** (ping `6,86 ms`, `100/100`), 2,56 sa `DISCONN=0`, `Oops/WARN=0`, `2,0–2,56. sa` yazma `58 333` sektör/sa ≤ `60 000`.
+  - Not (`kip=2` `TIMER_DEFERRABLE`): boşta `cpu0 s2 = %94,6` ve `IRQ 14` `30,2×↓` (`7,3/sn`) verse de `st_ba_timer` (40 ms RX BlockAck) gecikmesi nedeniyle 5 GHz alım `7 492 KB/s`'ye (`-%35`) düştüğü için varsayılan `kip=1` seçildi.
