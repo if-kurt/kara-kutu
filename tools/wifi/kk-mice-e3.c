@@ -41,8 +41,8 @@
 #include "kk_yan_panel.h"
 #include "kk_olcum_perf.h"
 
-#define KK_YUV_N	6
-#define KK_FIFO_KAP	4
+#define KK_YUV_N	8
+#define KK_FIFO_KAP	6
 
 static volatile sig_atomic_t dur_istek = 0;
 
@@ -103,7 +103,23 @@ static void wfd_cea_ad(unsigned cea, unsigned vesa, unsigned hh, char *out, size
 	snprintf(out, n, "yok");
 }
 
-static void m4_video_logla(const char *val)
+static int m4_cea_fps(unsigned cea)
+{
+	/* CEA[5]=720p30, CEA[7]=1080p30, CEA[10]=720p25, CEA[12]=1080p25, CEA[15]=720p24, CEA[16]=1080p24 */
+	if (cea & ((1u << 5) | (1u << 7)))
+		return 30;
+	if (cea & ((1u << 10) | (1u << 12)))
+		return 25;
+	if (cea & ((1u << 15) | (1u << 16)))
+		return 24;
+	if (cea & ((1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) | (1u << 8) | (1u << 9)))
+		return 60;
+	if (cea & ((1u << 3) | (1u << 4) | (1u << 11) | (1u << 13) | (1u << 14)))
+		return 50;
+	return 0;
+}
+
+static int m4_video_logla(const char *val)
 {
 	char tok[7][32];
 	int nt = 0;
@@ -127,7 +143,7 @@ static void m4_video_logla(const char *val)
 	if (nt < 7) {
 		printf("RTSP_RX M4_VIDEO eksik_alan=%d\n", nt);
 		fflush(stdout);
-		return;
+		return 0;
 	}
 	parse_hex32(tok[0], &nat);
 	parse_hex32(tok[1], &pref);
@@ -145,9 +161,11 @@ static void m4_video_logla(const char *val)
 	else if (lvl == 0x08u) lvl_s = "L4.1";
 	else if (lvl == 0x10u) lvl_s = "L4.2";
 	wfd_cea_ad(cea, vesa, hh, secilen, sizeof(secilen));
-	printf("RTSP_RX M4_VIDEO native=0x%02x pref=0x%02x prof=0x%02x(%s) lvl=0x%02x(%s) cea=0x%08x vesa=0x%08x hh=0x%08x secilen=%s\n",
-	       nat, pref, prof, prof_s, lvl, lvl_s, cea, vesa, hh, secilen);
+	int fps = m4_cea_fps(cea);
+	printf("RTSP_RX M4_VIDEO native=0x%02x pref=0x%02x prof=0x%02x(%s) lvl=0x%02x(%s) cea=0x%08x vesa=0x%08x hh=0x%08x secilen=%s fps=%d\n",
+	       nat, pref, prof, prof_s, lvl, lvl_s, cea, vesa, hh, secilen, fps);
 	fflush(stdout);
+	return fps;
 }
 
 /* G150 B1: wfd_preferred_display_mode: p-clock H HB HSPOL HSW V VB VSPOL VSW ... */
@@ -407,17 +425,22 @@ struct e3_durum {
 	const char *uibc_run_yol;
 	const char *uibc_kal_yol;
 
-	/* 6-yuvali asenkron sunum (Hizli: 3 yuva en yeni; Akici: 4-kare FIFO + vsync) + B3 imlec */
+	/* 8-yuvali asenkron sunum (Hizli: latest-frame-wins; Akici: 6-kare FIFO, 3-kare ondoldur) + B3 imlec */
 	struct yuv_yuva yuva[KK_YUV_N];
 	int idx_yaz, idx_hazir, idx_ciz;
 	int hazir_var;
 	int fifo[KK_FIFO_KAP];
 	int fifo_bas, fifo_say;
 	int fifo_ondoldur;
+	int fifo_basladi;		/* G161-B4: ilk kare cizildikten sonra underrun'da yeniden ondoldurma yok */
 	long long fifo_ilk_us;
 	long long fifo_son_gelis_us;
-	long long fifo_dt_ewma_us;	/* kaynak kare araligi tahmini (30 vs 60 fps) */
+	int m4_fps;			/* G161-B4: M4 wfd_video_formats muzakere edilen fps (30/60) */
+	long long fps_pen_bas_us;	/* G161-B4: 500 ms pencere baslangici */
+	unsigned fps_pen_kare;
+	int son_500ms_fps;
 	long long son_sunum_us;
+	long long son_vbl_ts_us;	/* G161-B4: DRM page_flip vblank zaman damgasi takibi */
 	int imlec_kirli;
 	long long imlec_istek_us;
 	struct kk_imlec_goruntu imlec_kopya;
@@ -470,7 +493,7 @@ static void uyanik_tazele(struct e3_durum *st);
 static int uibc_ev_tara(struct e3_durum *st);
 static void uibc_evleri_kapat(struct e3_durum *st);
 static void yp_tazele(struct e3_durum *st, int zorla);
-static void olcum_ve_uibc_kaydet(struct e3_durum *st);
+static void olcum_ve_uibc_kaydet(struct e3_durum *st, int kalici);
 static void rtsp_teardown_gonder(struct e3_durum *st);
 static void rtsp_kapat(struct e3_durum *st);
 static void mice_istemci_kapat(struct e3_durum *st);
@@ -512,6 +535,19 @@ static void ekran_al(struct e3_durum *st)
 	st->yp_slot_aktif = 0;
 	st->yp_slot_yan = 0;
 	st->yp_slot_dugme = -1;
+	if (st->sunum_acik) {
+		pthread_mutex_lock(&st->sunum_mtx);
+		st->fifo_ondoldur = 1;
+		st->fifo_basladi = 0;
+		st->fifo_ilk_us = 0;
+		st->son_vbl_ts_us = 0;
+		st->fps_pen_bas_us = 0;
+		st->fps_pen_kare = 0;
+		st->son_500ms_fps = 0;
+		pthread_mutex_unlock(&st->sunum_mtx);
+	}
+	if (st->gpu_aktif)
+		st->gpu.son_flip_vbl_us = 0;
 	kk_perf_ac(&st->perf, st->sim_mod);
 	kk_olcum_sifirla(&st->olcum, st->sim_mod, st->iface);
 	if (!st->sim_mod)
@@ -584,7 +620,7 @@ static void ekran_birak(struct e3_durum *st)
 {
 	if (!st->ekran_alinmis)
 		return;
-	olcum_ve_uibc_kaydet(st);
+	olcum_ve_uibc_kaydet(st, 1);	/* G161-5: kalici yere YALNIZ oturum sonu ozeti yazilir */
 	sunum_bosa_bekle(st);
 	if (st->gpu_aktif)
 		kk_gpu_orig_geri(&st->gpu);
@@ -885,24 +921,26 @@ static void yp_tazele(struct e3_durum *st, int zorla)
 	if (st->yp_mtx_var) pthread_mutex_unlock(&st->yp_mtx);
 }
 
-static void olcum_ve_uibc_kaydet(struct e3_durum *st)
+static void olcum_ve_uibc_kaydet(struct e3_durum *st, int kalici)
 {
 	long long akis_ms = (st->akis_bas_ms && st->akis_son_ms > st->akis_bas_ms)
 			    ? (st->akis_son_ms - st->akis_bas_ms) : 0;
+	const char *ok_yol = kalici ? st->olcum_kal_yol : NULL;
+	const char *uk_yol = kalici ? st->uibc_kal_yol : NULL;
 	if (st->kare_coz > 0 || st->ts.rtp_pkt > 0) {
 		if (st->sunum_acik) pthread_mutex_lock(&st->sunum_mtx);
 		struct kk_olcum kopya = st->olcum;
 		unsigned long kc = st->kare_coz, kz = st->kare_ciz, kd = st->kare_dusen;
 		if (st->sunum_acik) pthread_mutex_unlock(&st->sunum_mtx);
 		kk_olcum_dosya_yaz(&kopya, st->sim_mod, st->iface,
-				   st->olcum_run_yol, st->olcum_kal_yol,
+				   st->olcum_run_yol, ok_yol,
 				   st->akicilik ? "akici" : "hizli", st->perf.acik,
 				   st->son_w, st->son_h, akis_ms, kc, kz, kd,
 				   st->ts.rtp_pkt, st->ts.rtp_kayip,
 				   st->idr_istek, st->idr_yanit_ok);
 	}
 	if (st->uibc.istendi || st->uibc.m4_ham[0] || st->yp_panel_tik > 0) {
-		kk_uibc_ozet_yaz(&st->uibc, st->uibc_run_yol, st->uibc_kal_yol,
+		kk_uibc_ozet_yaz(&st->uibc, st->uibc_run_yol, uk_yol,
 				 st->yp_panel_tik, akis_ms);
 	}
 }
@@ -944,21 +982,23 @@ static void *sunum_dongu(void *arg)
 					break;
 				pthread_cond_wait(&st->sunum_cv_hazir, &st->sunum_mtx);
 			} else {
-				/* Akici kipi: 2-3 karelik titreme tamponu + vsync'e hizali gosterim */
+				/* G161-B4 Akici kipi: 3 karelik ondoldurma (~50 ms); underrun'da yeniden ondoldurma YOK */
 				if (st->fifo_say > 0) {
 					long long now_u = mono_us();
-					if (st->fifo_ondoldur && !st->sunum_dur && !st->dosya_mod &&
-					    st->fifo_say < 2 && (now_u - st->fifo_ilk_us) < 45000LL) {
+					if (st->fifo_ondoldur && !st->fifo_basladi && !st->sunum_dur && !st->dosya_mod &&
+					    st->fifo_say < 3 && (now_u - st->fifo_ilk_us) < 80000LL) {
 						struct timespec ts;
 						clock_gettime(CLOCK_REALTIME, &ts);
-						ts.tv_nsec += 12000000L;
+						ts.tv_nsec += 10000000L;
 						if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
 						pthread_cond_timedwait(&st->sunum_cv_hazir, &st->sunum_mtx, &ts);
 						continue;
 					}
 					st->fifo_ondoldur = 0;
-					/* 30 fps akista kuyruk 1-2 kare ise 33 ms ritmini koru; >=3 ise hemen 16.6 ms ciz */
-					if (!st->dosya_mod && st->fifo_say <= 2 && st->fifo_dt_ewma_us > 25000LL && st->son_sunum_us > 0) {
+					/* 30 fps tespiti: yalniz M4 muzakere edilen fps veya 500 ms gercek ortalama */
+					int fps30 = (st->m4_fps > 0) ? (st->m4_fps <= 30)
+								     : (st->son_500ms_fps > 0 && st->son_500ms_fps <= 36);
+					if (!st->dosya_mod && fps30 && st->fifo_say <= 2 && st->son_sunum_us > 0) {
 						long long hedef = st->son_sunum_us + 32000LL;
 						if (now_u + 1500LL < hedef && (hedef - now_u) < 40000LL)
 							bekle_hedef_us = hedef;
@@ -967,7 +1007,8 @@ static void *sunum_dongu(void *arg)
 				}
 				if (st->imlec_kirli)
 					break;
-				st->fifo_ondoldur = 1;
+				if (st->fifo_basladi)
+					st->olcum.underrun_say++;	/* G161-B4: say ama yeniden ondoldur=1 YAPMA */
 				pthread_cond_wait(&st->sunum_cv_hazir, &st->sunum_mtx);
 			}
 		}
@@ -1014,18 +1055,35 @@ static void *sunum_dongu(void *arg)
 		}
 
 		if (video_var) {
-			struct yuv_yuva *yv = &st->yuva[ciz_i];
+			struct yuv_yuva *yv;
 			struct kk_yuv_kare k;
 			unsigned long long vbl_ek = 0;
-			long long tv0, t0, t1;
-
-			k.y = yv->y; k.u = yv->u; k.v = yv->v;
-			k.sy = yv->sy; k.su = yv->su; k.sv = yv->sv;
-			k.w = yv->w; k.h = yv->h; k.fmt = yv->fmt;
+			long long tv0, t0, t1, olc_ts;
 
 			tv0 = mono_us();
 			if (st->gpu_aktif) {
-				t0 = tv0;
+				/* G161-B4: onceki page_flip'i cizimden ONCE bekle -> Hizli kipinde latest-frame-wins */
+				if (st->gpu.flip_bekliyor)
+					kk_gpu_flip_bekle(&st->gpu, &vbl_ek);
+				if (!st->akicilik) {
+					pthread_mutex_lock(&st->sunum_mtx);
+					if (st->hazir_var) {
+						int tmp = st->idx_ciz;
+						st->idx_ciz = st->idx_hazir;
+						st->idx_hazir = tmp;
+						st->hazir_var = 0;
+						ciz_i = st->idx_ciz;
+						st->kare_dusen++;
+						st->olcum.lfw_atla_say++;
+					}
+					pthread_mutex_unlock(&st->sunum_mtx);
+				}
+				yv = &st->yuva[ciz_i];
+				k.y = yv->y; k.u = yv->u; k.v = yv->v;
+				k.sy = yv->sy; k.su = yv->su; k.sv = yv->sv;
+				k.w = yv->w; k.h = yv->h; k.fmt = yv->fmt;
+
+				t0 = mono_us();
 				if (st->yp_mtx_var) pthread_mutex_lock(&st->yp_mtx);
 				kk_gpu_ciz_imlecli_yp(&st->gpu, &k, st->imlec.etkin ? &im_yerel : NULL,
 						      &st->yp, &vbl_ek);
@@ -1033,21 +1091,47 @@ static void *sunum_dongu(void *arg)
 				t1 = mono_us();
 			} else {
 				kk_fb_vsync_bekle(&st->fb);
+				if (!st->akicilik) {
+					pthread_mutex_lock(&st->sunum_mtx);
+					if (st->hazir_var) {
+						int tmp = st->idx_ciz;
+						st->idx_ciz = st->idx_hazir;
+						st->idx_hazir = tmp;
+						st->hazir_var = 0;
+						ciz_i = st->idx_ciz;
+						st->kare_dusen++;
+						st->olcum.lfw_atla_say++;
+					}
+					pthread_mutex_unlock(&st->sunum_mtx);
+				}
+				yv = &st->yuva[ciz_i];
+				k.y = yv->y; k.u = yv->u; k.v = yv->v;
+				k.sy = yv->sy; k.su = yv->su; k.sv = yv->sv;
+				k.w = yv->w; k.h = yv->h; k.fmt = yv->fmt;
 				t0 = mono_us();
 				kk_fb_ciz_imlecli(&st->fb, &k, st->imlec.etkin ? &im_yerel : NULL, &vbl_ek);
 				t1 = mono_us();
 			}
 			unsigned long long ciz_du = (unsigned long long)(t1 - t0);
-			if (ciz_du >= vbl_ek)
-				ciz_du -= vbl_ek;
-			unsigned long long vbl_du = (unsigned long long)(t0 - tv0) + vbl_ek;
+			unsigned long long vbl_du = (unsigned long long)(t0 - tv0);
+			if (st->gpu_aktif && vbl_du < vbl_ek)
+				vbl_du = vbl_ek;
+
+			/* G161-B4: DRM page_flip cekirdek vblank zaman damgasi varsa gercek panel dt'sini olc */
+			olc_ts = t1;
+			if (st->gpu_aktif && st->gpu.son_flip_vbl_us > 0 &&
+			    st->gpu.son_flip_vbl_us != st->son_vbl_ts_us) {
+				olc_ts = st->gpu.son_flip_vbl_us;
+				st->son_vbl_ts_us = olc_ts;
+			}
 
 			pthread_mutex_lock(&st->sunum_mtx);
 			st->vbl_top_us += vbl_du;
 			st->ciz_top_us += ciz_du;
 			st->kare_ciz++;
+			st->fifo_basladi = 1;
 			st->son_sunum_us = t1;
-			kk_olcum_ciz_ekle(&st->olcum, t1, (uint32_t)ciz_du, (uint32_t)vbl_du);
+			kk_olcum_ciz_ekle(&st->olcum, olc_ts, (uint32_t)ciz_du, (uint32_t)vbl_du);
 			unsigned long kc = st->kare_ciz;
 			if (imlec_var && im_t0 > 0 && t1 >= im_t0) {
 				st->imlec_ciz_say++;
@@ -1116,10 +1200,14 @@ static void sunum_baslat(struct e3_durum *st)
 	st->fifo_bas = 0;
 	st->fifo_say = 0;
 	st->fifo_ondoldur = 1;
+	st->fifo_basladi = 0;
 	st->fifo_ilk_us = 0;
 	st->fifo_son_gelis_us = 0;
-	st->fifo_dt_ewma_us = 16667LL;
+	st->fps_pen_bas_us = 0;
+	st->fps_pen_kare = 0;
+	st->son_500ms_fps = 0;
 	st->son_sunum_us = 0;
+	st->son_vbl_ts_us = 0;
 	st->imlec_kirli = 0;
 	st->sunum_dur = 0;
 	st->sunum_mesgul = 0;
@@ -1242,12 +1330,20 @@ static void kare_yakala(const struct kk_yuv_kare *k, void *ctx)
 
 	long long now_u = mono_us();
 	pthread_mutex_lock(&st->sunum_mtx);
-	if (st->akicilik) {
-		if (st->fifo_son_gelis_us > 0) {
-			long long gdt = now_u - st->fifo_son_gelis_us;
-			if (gdt > 4000LL && gdt < 120000LL)
-				st->fifo_dt_ewma_us = (st->fifo_dt_ewma_us * 7LL + gdt) / 8LL;
+	/* G161-B4: 500 ms pencereyle gercek kaynak fps ortalamasi */
+	if (st->fps_pen_bas_us == 0) {
+		st->fps_pen_bas_us = now_u;
+		st->fps_pen_kare = 1u;
+	} else {
+		st->fps_pen_kare++;
+		long long pen_du = now_u - st->fps_pen_bas_us;
+		if (pen_du >= 500000LL) {
+			st->son_500ms_fps = (int)((long long)st->fps_pen_kare * 1000000LL / pen_du);
+			st->fps_pen_bas_us = now_u;
+			st->fps_pen_kare = 0u;
 		}
+	}
+	if (st->akicilik) {
 		st->fifo_son_gelis_us = now_u;
 		if (st->fifo_say == 0)
 			st->fifo_ilk_us = now_u;
@@ -1566,7 +1662,7 @@ static int uibc_baslat(struct e3_durum *st)
 		printf("UIBC_OLAY hidc_desc=%d kbd_desc=%d\n", dr, st->uibc.hidc_kbd_desc_gitti);
 	}
 	yp_tazele(st, 1);
-	olcum_ve_uibc_kaydet(st);
+	olcum_ve_uibc_kaydet(st, 0);
 	fflush(stdout);
 	return 0;
 }
@@ -1710,7 +1806,7 @@ static void uibc_ev_oku_idx(struct e3_durum *st, int idx)
 		printf("UIBC_TX down=%lu move=%lu up=%lu key=%lu kenar=%lu panel=%lu hata=%lu\n",
 		       st->uibc.tx_down, st->uibc.tx_move, st->uibc.tx_up, st->uibc.tx_key,
 		       st->uibc.kenar_red, st->yp_panel_tik, st->uibc.tx_hata);
-		olcum_ve_uibc_kaydet(st);
+		olcum_ve_uibc_kaydet(st, 0);
 		fflush(stdout);
 		break;
 	}
@@ -2175,7 +2271,9 @@ static void rtsp_mesaj_isle(struct e3_durum *st, const char *hdr, const char *bo
 				if (vl >= sizeof(vbuf)) vl = sizeof(vbuf) - 1;
 				memcpy(vbuf, v, vl);
 				vbuf[vl] = '\0';
-				m4_video_logla(vbuf);
+				int mfps = m4_video_logla(vbuf);
+				if (mfps > 0)
+					st->m4_fps = mfps;
 				video_degisti = 1;
 			} else if (ll > 27 && strncmp(p, "wfd_preferred_display_mode:", 27) == 0) {
 				char vbuf[256];
@@ -2213,7 +2311,7 @@ static void rtsp_mesaj_isle(struct e3_durum *st, const char *hdr, const char *bo
 				printf("RTSP_RX M4_UIBC port=%u mt=%d hidc=%d fare=%d kbd=%d ham=\"%s\"\n",
 				       st->uibc.port, st->uibc.multitouch, st->uibc.hidc,
 				       st->uibc.hidc_fare, st->uibc.hidc_kbd, st->uibc.m4_ham);
-				olcum_ve_uibc_kaydet(st);
+				olcum_ve_uibc_kaydet(st, 0);
 				fflush(stdout);
 			} else if (ll > 17 && strncmp(p, "wfd_uibc_setting:", 17) == 0) {
 				const char *v = p + 17;
@@ -2231,7 +2329,7 @@ static void rtsp_mesaj_isle(struct e3_durum *st, const char *hdr, const char *bo
 					printf("RTSP_RX UIBC_SET disable\n");
 					fflush(stdout);
 					uibc_baglanti_kapat(st);
-					olcum_ve_uibc_kaydet(st);
+					olcum_ve_uibc_kaydet(st, 0);
 				}
 			} else if (ll > 19 && strncmp(p, "wfd_trigger_method:", 19) == 0) {
 				const char *v = p + 19;
@@ -2853,7 +2951,7 @@ int main(int argc, char **argv)
 		if (st.ekran_alinmis) {
 			yp_tazele(&st, 0);
 			if (now - st.son_olcum_yaz_ms >= 5000) {
-				olcum_ve_uibc_kaydet(&st);
+				olcum_ve_uibc_kaydet(&st, 0);
 				st.son_olcum_yaz_ms = now;
 			}
 		}
@@ -3005,7 +3103,7 @@ int main(int argc, char **argv)
 					int dr = st.uibc.hidc ? kk_uibc_hidc_desc_gonder(&st.uibc, uibc_tx_gonder, &st) : 0;
 					printf("UIBC_OLAY baglandi hidc_desc=%d kbd_desc=%d\n", dr, st.uibc.hidc_kbd_desc_gitti);
 					yp_tazele(&st, 1);
-					olcum_ve_uibc_kaydet(&st);
+					olcum_ve_uibc_kaydet(&st, 0);
 					fflush(stdout);
 				} else {
 					printf("UIBC_HATA baglanti_err=%d\n", err);

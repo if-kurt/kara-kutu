@@ -28,6 +28,8 @@ struct kk_olcum {
 	uint32_t dt_us[KK_OLC_DT_N];
 	uint32_t dt_n, dt_i;
 	long long son_ciz_us;
+	unsigned long underrun_say;	/* G161-B4: Akici FIFO kuyruk bosalma sayaci */
+	unsigned long lfw_atla_say;	/* G161-B4: Hizli kipinde vblank oncesi daha taze kareye atlama */
 
 	uint32_t rtp_jit_us[KK_OLC_DT_N];
 	uint32_t rtp_jit_n, rtp_jit_i;
@@ -310,7 +312,7 @@ static inline void kk_olcum_dosya_yaz(struct kk_olcum *o, int sim_mod, const cha
 
 	snprintf(buf, sizeof(buf),
 		 "akicilik=%s\nperf_kip=%d\nw=%d\nh=%d\nakis_ms=%lld\n"
-		 "kare_coz=%lu\nkare_ciz=%lu\ndusen=%lu\nfps_coz=%.2f\nfps_ciz=%.2f\n"
+		 "kare_coz=%lu\nkare_ciz=%lu\ndusen=%lu\nunderrun=%lu\nlfw_atla=%lu\nfps_coz=%.2f\nfps_ciz=%.2f\n"
 		 "dt_ornek=%u\ndt_p50_ms=%.2f\ndt_p95_ms=%.2f\ndt_p99_ms=%.2f\ndt_max_ms=%.2f\n"
 		 "rtp_pkt=%lu\nrtp_kayip=%lu\nrtp_jit_p50_ms=%.2f\nrtp_jit_p95_ms=%.2f\nrtp_jit_max_ms=%.2f\n"
 		 "idr_istek=%lu\nidr_ok=%lu\n"
@@ -321,7 +323,7 @@ static inline void kk_olcum_dosya_yaz(struct kk_olcum *o, int sim_mod, const cha
 		 "cpu0_s0_ms=%.1f\ncpu0_s1_ms=%.1f\ncpu0_s2_ms=%.1f\n"
 		 "wifi_yoklama_ms=%s\nwifi_yoklama_kip=%s\nwifi_freq_mhz=%d\nwifi_bant=%s\nwifi_rssi_dbm=%d\n",
 		 akicilik_ad ? akicilik_ad : "hizli", perf_acik, w, h, akis_ms,
-		 kare_coz, kare_ciz, dusen, fps_coz, fps_ciz,
+		 kare_coz, kare_ciz, dusen, o->underrun_say, o->lfw_atla_say, fps_coz, fps_ciz,
 		 o->dt_n, dt50, dt95, dt99, dtmax,
 		 rtp_pkt, rtp_kayip, rj50, rj95, rjmax,
 		 idr_istek, idr_ok,

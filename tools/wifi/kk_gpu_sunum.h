@@ -184,6 +184,7 @@ struct kk_gpu_sunum {
 	int flip_bekliyor;
 	int crtc_kuruldu;
 	unsigned long long flip_say;
+	long long son_flip_vbl_us;	/* G161-B4: DRM page_flip olayinin cekirdek vblank zaman damgasi (us) */
 	char renderer[64];
 
 	/* GL program + dokular */
@@ -245,10 +246,22 @@ static inline void kk_gpu_flip_bekle(struct kk_gpu_sunum *g, unsigned long long 
 	struct timespec t0, t1;
 	if (vbl_us) clock_gettime(CLOCK_MONOTONIC, &t0);
 	struct pollfd pfd = { .fd = g->drm_fd, .events = POLLIN };
-	char buf[256];
+	unsigned char buf[256];
 	if (poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN)) {
 		ssize_t n = read(g->drm_fd, buf, sizeof(buf));
-		(void)n;
+		ssize_t off = 0;
+		while (n > 0 && off + (ssize_t)sizeof(struct drm_event) <= n) {
+			struct drm_event *ev = (struct drm_event *)(buf + off);
+			if (ev->length < sizeof(struct drm_event) || off + (ssize_t)ev->length > n)
+				break;
+			if (ev->type == DRM_EVENT_FLIP_COMPLETE &&
+			    ev->length >= sizeof(struct drm_event_vblank)) {
+				struct drm_event_vblank *vev = (struct drm_event_vblank *)ev;
+				g->son_flip_vbl_us = (long long)vev->tv_sec * 1000000LL +
+						     (long long)vev->tv_usec;
+			}
+			off += (ssize_t)ev->length;
+		}
 	}
 	if (vbl_us) {
 		clock_gettime(CLOCK_MONOTONIC, &t1);

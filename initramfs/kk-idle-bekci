@@ -135,7 +135,7 @@ uyanik_sn() {	# $1 = guc sinifi
 	echo "$v"
 }
 # G126 (plan): imaj etiketi derlemede bu dosyaya (initramfs) gomulur; acilista /run/kk-gunluk'a yazilir (kabuk okur).
-GUNLUK_ETIKET="33 (G160-SH)"
+GUNLUK_ETIKET="34 (G161-SH3A)"
 gunluk_yaz() { [ -n "$GUNLUK_ETIKET" ] && printf '%s\n' "$GUNLUK_ETIKET" > "${KK_IDLE_GUNLUK_DOSYA:-/run/kk-gunluk}" 2>/dev/null; return 0; }
 ekran_kip() {
 	k=$(sed -n '1s/^KIP=//p' "$KIPF" 2>/dev/null)
