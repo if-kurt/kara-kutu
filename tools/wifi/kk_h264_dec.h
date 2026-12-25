@@ -118,6 +118,7 @@ struct kk_h264_dec {
 	void (*av_log_set_level)(int level);
 
 	int threads;
+	int thread_tip;		/* 0=slice (low_delay), 1=frame (coklu kare) */
 	void *av_ctx;
 	void *av_pkt;
 	void *av_frm;
@@ -146,7 +147,34 @@ static inline void *kk_dl_liste(const char *env_ad, const char *const *adlar)
 	return NULL;
 }
 
-static inline int kk_h264_avc_ac(struct kk_h264_dec *d, int threads)
+static inline int kk_h264_au_dilim_say(const uint8_t *au, size_t len)
+{
+	size_t i = 0;
+	int dilim = 0;
+
+	if (!au || len < 5)
+		return 0;
+	while (i + 4 <= len) {
+		size_t sc = 0;
+		if (au[i] == 0 && au[i + 1] == 0) {
+			if (au[i + 2] == 1)
+				sc = 3;
+			else if (i + 4 < len && au[i + 2] == 0 && au[i + 3] == 1)
+				sc = 4;
+		}
+		if (sc) {
+			uint8_t nalu = au[i + sc] & 0x1Fu;
+			if (nalu == 1u || nalu == 5u)
+				dilim++;
+			i += sc + 1;
+		} else {
+			i++;
+		}
+	}
+	return dilim;
+}
+
+static inline int kk_h264_avc_ac_kip(struct kk_h264_dec *d, int threads, int frame_kip)
 {
 	static const char *const avu_ad[] = {
 		"libavutil.so.60", "libavutil.so.59", "libavutil.so.58", "libavutil.so.57", "libavutil.so", NULL
@@ -204,7 +232,12 @@ static inline int kk_h264_avc_ac(struct kk_h264_dec *d, int threads)
 		if (threads > 8) threads = 8;
 		snprintf(th_s, sizeof(th_s), "%d", threads);
 		d->av_dict_set(&opts, "threads", th_s, 0);
-		d->av_dict_set(&opts, "flags", "low_delay", 0);
+		if (frame_kip) {
+			d->av_dict_set(&opts, "thread_type", "frame", 0);
+		} else {
+			d->av_dict_set(&opts, "thread_type", "slice", 0);
+			d->av_dict_set(&opts, "flags", "low_delay", 0);
+		}
 	}
 	if (d->avcodec_open2(d->av_ctx, codec, &opts) < 0) {
 		if (opts && d->av_dict_free)
@@ -216,8 +249,14 @@ static inline int kk_h264_avc_ac(struct kk_h264_dec *d, int threads)
 
 	d->tip = 1;
 	d->threads = threads;
-	snprintf(d->ad, sizeof(d->ad), "libavcodec");
+	d->thread_tip = frame_kip ? 1 : 0;
+	snprintf(d->ad, sizeof(d->ad), "libavcodec(%s:%d)", frame_kip ? "frame" : "slice", threads);
 	return 0;
+}
+
+static inline int kk_h264_avc_ac(struct kk_h264_dec *d, int threads)
+{
+	return kk_h264_avc_ac_kip(d, threads, 0);
 }
 
 static inline int kk_h264_oh_ac(struct kk_h264_dec *d)
@@ -372,8 +411,8 @@ static inline void kk_h264_sifirla(struct kk_h264_dec *d)
 		d->avcodec_flush_buffers(d->av_ctx);
 }
 
-/* G150 B2: Oturum ici bicim degisiminde (cozunurluk/Hz) H.264 cozucu baglamini sifirdan yeniden kur */
-static inline int kk_h264_yeniden_kur(struct kk_h264_dec *d)
+/* G150 B2 + G162 A2: Oturum ici bicim / thread_type degisiminde H.264 cozucu baglamini yeniden kur */
+static inline int kk_h264_yeniden_kur_kip(struct kk_h264_dec *d, int frame_kip, int threads)
 {
 	if (!d)
 		return -1;
@@ -382,7 +421,7 @@ static inline int kk_h264_yeniden_kur(struct kk_h264_dec *d)
 		const void *codec = d->avcodec_find_decoder(27); /* AV_CODEC_ID_H264 */
 		void *opts = NULL;
 		char th_s[16];
-		int th = d->threads > 0 ? d->threads : 4;
+		int th = threads > 0 ? threads : (d->threads > 0 ? d->threads : 4);
 
 		if (!codec)
 			return -1;
@@ -396,11 +435,21 @@ static inline int kk_h264_yeniden_kur(struct kk_h264_dec *d)
 			if (th > 8) th = 8;
 			snprintf(th_s, sizeof(th_s), "%d", th);
 			d->av_dict_set(&opts, "threads", th_s, 0);
-			d->av_dict_set(&opts, "flags", "low_delay", 0);
+			if (frame_kip) {
+				d->av_dict_set(&opts, "thread_type", "frame", 0);
+			} else {
+				d->av_dict_set(&opts, "thread_type", "slice", 0);
+				d->av_dict_set(&opts, "flags", "low_delay", 0);
+			}
 		}
 		int r = d->avcodec_open2(d->av_ctx, codec, &opts);
 		if (opts && d->av_dict_free)
 			d->av_dict_free(&opts);
+		if (r >= 0) {
+			d->threads = th;
+			d->thread_tip = frame_kip ? 1 : 0;
+			snprintf(d->ad, sizeof(d->ad), "libavcodec(%s:%d)", frame_kip ? "frame" : "slice", th);
+		}
 		return r < 0 ? -1 : 0;
 	}
 	if (d->tip == 2 && d->oh_dec && d->oh_create && d->oh_destroy) {
@@ -417,6 +466,11 @@ static inline int kk_h264_yeniden_kur(struct kk_h264_dec *d)
 		return ((*d->oh_dec)->Initialize(d->oh_dec, &p) == 0) ? 0 : -1;
 	}
 	return 0;
+}
+
+static inline int kk_h264_yeniden_kur(struct kk_h264_dec *d)
+{
+	return kk_h264_yeniden_kur_kip(d, d ? d->thread_tip : 0, d ? d->threads : 4);
 }
 
 #endif /* KK_H264_DEC_H */

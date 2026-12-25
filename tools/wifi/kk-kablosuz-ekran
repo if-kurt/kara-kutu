@@ -1,8 +1,9 @@
 #!/bin/sh
-# Kara Kutu G159: Kablosuz ekran karti yonetici betigi.
-# - G159-A3: UIBC 4 secenek (dokun | fare | genel | kapali).
-# - G159-B3: Akicilik (hizli | akici -> 2-3 kare titreme tamponu + vsync).
-# - G159-D : Yan paneller (acik | kapali, varsayilan acik; Sigdir kipinde).
+# Kara Kutu G162: Kablosuz ekran karti yonetici betigi.
+# - G162-A1: Akis (PLAY / durum=akis) baslayinca kk-nl80211 P2P_LISTEN durur, ekran_birak'ta (bekliyor) yeniden baslar.
+# - G162-A3: e3.log sifirlanmadan once zaman damgali arsivlenir (son 8 arsiv tutulur).
+# - G162-B : UIBC 3 secenek (dokun | fare | kapali; genel kaldirildi, varsayilan dokun).
+# - G159-B3/D: Akicilik (hizli | akici), Yan paneller v2 (acik | kapali, varsayilan acik; Sigdir kipinde).
 # - G159-B2: temizle() guvenlik agi (e3 beklenmedik olse bile schedutil + 1000 ms geri yukler).
 # Alt komutlar:
 #   kk-kablosuz-ekran baslat                           -> aliciyi acar ve etkin=1 kaydeder
@@ -65,7 +66,7 @@ mod_oku() {
 uibc_oku() {
 	v=$(cat "$UIBC_KAL" 2>/dev/null || true)
 	case "$v" in
-		dokun|fare|genel|kapali) printf '%s' "$v" ;;
+		dokun|fare|kapali) printf '%s' "$v" ;;
 		*) printf 'dokun' ;;
 	esac
 }
@@ -220,9 +221,16 @@ calis() {
 	case "$uibc" in
 		dokun) UIBC_ARG="--uibc" ;;
 		fare)  UIBC_ARG="--uibc-fare" ;;
-		genel) UIBC_ARG="--uibc-genel" ;;
 		*)     UIBC_ARG="" ;;
 	esac
+
+	# G162-A3: e3.log sifirlanmadan once zaman damgali arsivle (son 8 arsivi tut)
+	if [ -s "$RUN_DIR/e3.log" ]; then
+		ars="$RUN_DIR/e3-arsiv-$(date -u +%Y%m%d-%H%M%S).log"
+		mv -f "$RUN_DIR/e3.log" "$ars" 2>/dev/null || true
+		# shellcheck disable=SC2012
+		ls -1t "$RUN_DIR"/e3-arsiv-*.log 2>/dev/null | sed -n '9,$p' | xargs -r rm -f 2>/dev/null || true
+	fi
 
 	# shellcheck disable=SC2086
 	"$E3_BIN" --iface wlan0 --mod "$mod" --bicim-degis --edid-olcek --idr --imlec $UIBC_ARG \
@@ -232,13 +240,32 @@ calis() {
 		--rtp-zaman-asimi 1800 --threads 4 --sure 0 --durum-dosya "$DURUM_F" > "$RUN_DIR/e3.log" 2>&1 &
 	E3_PID=$!
 
+	NL_DURDURULDU=0
 	while [ "$TERM_ISTEK" = 0 ] && kill -0 "$E3_PID" 2>/dev/null; do
-		sleep 1 &
+		sleep 0.25 &
 		wait $! 2>/dev/null || true
 		[ "$TERM_ISTEK" = 0 ] && kill -0 "$E3_PID" 2>/dev/null || break
 		now=$(simdi_sn)
 		akis=0
-		grep -q '^durum=akis$' "$DURUM_F" 2>/dev/null && akis=1
+		grep -qE '^durum=(akis|baglaniyor)$' "$DURUM_F" 2>/dev/null && akis=1
+
+		# G162-A1: Akis (PLAY) baslayinca P2P_LISTEN derhal dursun; ekran_birak'ta (bekliyor) yeniden baslasin.
+		if [ "$akis" = 1 ]; then
+			if [ "$NL_DURDURULDU" = 0 ]; then
+				nl_durdur
+				echo 0 > "$P_DINLE" 2>/dev/null || true
+				NL_DURDURULDU=1
+			fi
+		else
+			if [ "$NL_DURDURULDU" = 1 ]; then
+				yenile_say=$((yenile_say + 1))
+				pencere_bas=$now
+				meta_yaz 1 "$yenile_say" $((pencere_bas + YENILE_SN))
+				nl_baslat
+				NL_DURDURULDU=0
+			fi
+		fi
+
 		if [ "$KALP_ZAMAN_ASIMI" -gt 0 ]; then
 			kalp=$(cat "$KALP_F" 2>/dev/null || echo 0)
 			case "$kalp" in ''|*[!0-9]*) kalp=0;; esac
@@ -248,16 +275,16 @@ calis() {
 		fi
 
 		gecen=$((now - pencere_bas))
-		if [ "$gecen" -ge "$YENILE_SN" ] || { [ -n "$NL_PID" ] && ! kill -0 "$NL_PID" 2>/dev/null; }; then
-			if [ "$akis" = 0 ]; then
+		if [ "$akis" = 0 ]; then
+			if [ "$gecen" -ge "$YENILE_SN" ] || { [ -n "$NL_PID" ] && ! kill -0 "$NL_PID" 2>/dev/null; }; then
 				yenile_say=$((yenile_say + 1))
 				pencere_bas=$now
 				meta_yaz 1 "$yenile_say" $((pencere_bas + YENILE_SN))
 				nl_baslat
-			else
-				pencere_bas=$now
-				meta_yaz 1 "$yenile_say" $((pencere_bas + YENILE_SN))
 			fi
+		else
+			pencere_bas=$now
+			meta_yaz 1 "$yenile_say" $((pencere_bas + YENILE_SN))
 		fi
 	done
 }
@@ -346,14 +373,14 @@ case "${1:-}" in
 		;;
 	uibc)
 		case "${2:-}" in
-			dokun|fare|genel|kapali)
+			dokun|fare|kapali)
 				mkdir -p "$CONF_DIR" 2>/dev/null || true
 				printf '%s\n' "$2" > "$UIBC_KAL.tmp.$$" && mv -f "$UIBC_KAL.tmp.$$" "$UIBC_KAL"
 				yeniden_baslat_bosta
 				echo "TAMAM uibc=$2"
 				;;
 			*)
-				echo "HATA: gecerli uibc: dokun | fare | genel | kapali" >&2
+				echo "HATA: gecerli uibc: dokun | fare | kapali" >&2
 				exit 64
 				;;
 		esac

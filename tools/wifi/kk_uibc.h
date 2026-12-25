@@ -89,7 +89,6 @@ static inline const char *kk_uibc_kip_ad(int istendi)
 	if (istendi == 1) return "dokun";
 	if (istendi == 2) return "tam";
 	if (istendi == 3) return "fare";
-	if (istendi == 4) return "genel";
 	return "kapali";
 }
 
@@ -124,11 +123,9 @@ static inline const char *kk_uibc_m3_satir(int uibc_acik)
 		return "wfd_uibc_capability: none\r\n";
 	if (uibc_acik == 3)
 		return "wfd_uibc_capability: input_category_list=HIDC; generic_cap_list=none; hidc_cap_list=Mouse/USB, Keyboard/USB; port=none\r\n";
-	if (uibc_acik == 4)
-		return "wfd_uibc_capability: input_category_list=GENERIC; generic_cap_list=SingleTouch, MultiTouch, Mouse, Keyboard; hidc_cap_list=none; port=none\r\n";
 	if (uibc_acik == 2)
-		return "wfd_uibc_capability: input_category_list=GENERIC, HIDC; generic_cap_list=Keyboard, Mouse, SingleTouch, MultiTouch; hidc_cap_list=Keyboard/USB, Mouse/USB, SingleTouch/USB, MultiTouch/USB; port=none\r\n";
-	return "wfd_uibc_capability: input_category_list=GENERIC, HIDC; generic_cap_list=SingleTouch, MultiTouch; hidc_cap_list=SingleTouch/USB, MultiTouch/USB, Keyboard/USB; port=none\r\n";
+		return "wfd_uibc_capability: input_category_list=HIDC; generic_cap_list=none; hidc_cap_list=Keyboard/USB, Mouse/USB, SingleTouch/USB, MultiTouch/USB; port=none\r\n";
+	return "wfd_uibc_capability: input_category_list=HIDC; generic_cap_list=none; hidc_cap_list=SingleTouch/USB, MultiTouch/USB, Keyboard/USB; port=none\r\n";
 }
 
 /* M4/M14 SET_PARAMETER satirindan port, HIDC, MultiTouch, Mouse ve Keyboard secimini ayristir */

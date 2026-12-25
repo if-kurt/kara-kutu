@@ -1,16 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Kara Kutu G159-D: Win+K Sigdir kipinde yan paneller (sol bilgi bandi + sag kontrol bandi).
+ * Kara Kutu G162-C: Win+K Sigdir kipinde Yan Panel v2 (tam 196x1080 sol bilgi + sag kontrol bandi).
  * - P30 Lite fiziksel panel 1080x2312; Sigdir 16:9 alani y=196..2116 (1080x1920).
- * - Guvenli bant kutulari (centik y=0..84 ve yuvarlak koselerden >= 76 px uzak):
- *     * Ust bant: x=76..1004 (928 px), y=88..190 (102 px)
- *     * Alt bant: x=76..1004 (928 px), y=2122..2224 (102 px)
+ * - Iki bant da tam yukseklik (1080 px) ve tam genislikte (196 px):
+ *     * Ust bant: x=0..1080, y=0..196    (centik y=0..76, orta x=470..610)
+ *     * Alt bant: x=0..1080, y=2116..2312
  * - Yone gore yer degistirir:
  *     * yatay == 1 (yatay_sag / 90° CW):  SOL = Ust bant, SAG = Alt bant
  *     * yatay == 2 (yatay_sol / 270° CW): SOL = Alt bant, SAG = Ust bant
- * - Sol bant (1 Hz guncelleme): saat, pil % + sarj, Wi-Fi bandi + sinyali (SSID/MAC YOK!), SoC °C.
- * - Sag bant (6 dugme): WIN, ALT+TAB, KOPYA, YAPIS, KLAVYE (UIBC hazir degilse sonuk), KES (her zaman etkin).
- * - Sifir dis bagimlilik: gomulu 5x7 yazi tipi ile RGBA8888 (B,G,R,A -> prog_cur shader) tamponlari.
+ * - Yazi tipi: 4-bpp antialias Turkce TTF (0x20-0x7E, 0xA0-0x17F) + LVGL montserrat_36 simgeleri (kk_yp_font.h).
+ * - Windows logosu 4 kare (2x2) olarak cizilir; dBm yazisi yok (yalniz 4 sinyal cubugu).
+ * - Renkler: zemin #1E1E1E, dugme #2C2C2C, basili #444444, yazi #EFEFEF, ikincil #B3B3B3, vurgu #378ADD, Kes #E24B4A.
  */
 #ifndef KK_YAN_PANEL_H
 #define KK_YAN_PANEL_H
@@ -20,13 +20,47 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include "kk_yp_font.h"
 
-#define KK_YP_W		102u	/* Kullanici bakisinda genislik (ekran Y ekseni) */
-#define KK_YP_H		928u	/* Kullanici bakisinda yukseklik (ekran X ekseni) */
-#define KK_YP_X0	76u	/* Koselerden guvenli ic pay (76..1004) */
-#define KK_YP_UST_Y0	88u	/* Centik (0..84) altinda guvenli baslangic (88..190) */
-#define KK_YP_ALT_Y0	2122u	/* Alt siyah bant icinde guvenli baslangic (2122..2224) */
+#define KK_YP_W		196u	/* Kullanici bakisinda genislik (ekran Y ekseni: 0..196 ve 2116..2312) */
+#define KK_YP_H		1080u	/* Kullanici bakisinda yukseklik (ekran X ekseni: 0..1080) */
+#define KK_YP_X0	0u
+#define KK_YP_UST_Y0	0u
+#define KK_YP_ALT_Y0	2116u
+#define KK_YP_PAD_Y	24u	/* Yuvarlak koselerden guvenli ust/alt pay (uy=24..1056, ic=1032 px) */
+#define KK_YP_PAD_X	8u	/* Kutu kenar payi (ux=8..188, 180 px genislik) */
+#define KK_YP_GAP_SOL	10u
+#define KK_YP_GAP_SAG	8u
+#define KK_YP_KUTU_R	12u
 #define KK_YP_DUGME_N	6
+
+/* Renk paleti (BGRA LE 0xAARRGGBB -> prog_cur shader c.b,c.g,c.r,c.a) */
+#define KK_YP_COL_ZEMIN		0xFF1E1E1Eu
+#define KK_YP_COL_DUGME		0xFF2C2C2Cu
+#define KK_YP_COL_BASILI	0xFF444444u
+#define KK_YP_COL_SONUK_BG	0xFF232323u
+#define KK_YP_COL_YAZI		0xFFEFEFEFu
+#define KK_YP_COL_IKINCIL	0xFFB3B3B3u
+#define KK_YP_COL_SONUK_TX	0xFF5E5E5Eu
+#define KK_YP_COL_VURGU		0xFF378ADDu
+#define KK_YP_COL_KES		0xFFE24B4Au
+#define KK_YP_COL_KES_BAS	0xFFB83232u
+#define KK_YP_COL_CUBUK_BOS	0xFF444444u
+#define KK_YP_COL_SARJ		0xFF4CD964u
+
+/* LVGL yerlesik simge kod noktalari (kk_yp_f_simge) */
+#define KK_YP_SYM_KES		0xF00Du	/* LV_SYMBOL_CLOSE */
+#define KK_YP_SYM_ALTTAB	0xF079u	/* LV_SYMBOL_LOOP */
+#define KK_YP_SYM_KOPYA		0xF0C5u	/* LV_SYMBOL_COPY */
+#define KK_YP_SYM_SARJ		0xF0E7u	/* LV_SYMBOL_CHARGE */
+#define KK_YP_SYM_YAPIS		0xF0EAu	/* LV_SYMBOL_PASTE */
+#define KK_YP_SYM_KLAVYE	0xF11Cu	/* LV_SYMBOL_KEYBOARD */
+#define KK_YP_SYM_WIFI		0xF1EBu	/* LV_SYMBOL_WIFI */
+#define KK_YP_SYM_PIL_TAM	0xF240u	/* LV_SYMBOL_BATTERY_FULL */
+#define KK_YP_SYM_PIL_3		0xF241u	/* LV_SYMBOL_BATTERY_3 */
+#define KK_YP_SYM_PIL_2		0xF242u	/* LV_SYMBOL_BATTERY_2 */
+#define KK_YP_SYM_PIL_1		0xF243u	/* LV_SYMBOL_BATTERY_1 */
+#define KK_YP_SYM_PIL_BOS	0xF244u	/* LV_SYMBOL_BATTERY_EMPTY */
 
 enum kk_yp_dugme {
 	KK_YP_WIN = 0,
@@ -39,74 +73,33 @@ enum kk_yp_dugme {
 
 struct kk_yp_durum {
 	int gorunur;		/* 1 = Sigdir + yanpanel_acik + yatay != 0 */
-	int yatay;		/* 1 = yatay_sag, 2 = yatay_sol */
+	int yatay;		/* 1 = yatay_sag (SOL=ust/centikli, SAG=alt), 2 = yatay_sol (SOL=alt, SAG=ust/centikli) */
 	int uibc_hazir;		/* 1 = UIBC TCP bagli -> ilk 5 dugme etkin */
-	int basili_dugme;	/* -1 veya 0..5 (gorsel vurgu) */
+	int basili_dugme;	/* -1 veya 0..5 */
 
 	/* Sol bant verileri (Kural 22: SSID/BSSID/MAC ASLA tutulmaz!) */
-	char saat[8];		/* "HH:MM" */
+	char saat[8];		/* "HH:MM" (Europe/Istanbul) */
+	char tarih[16];		/* "25 Ara" (Turkce kisa tarih) */
 	int pil_yuzde;		/* 0..100, -1=bilinmiyor */
-	char pil_durum;		/* '+' sarj, '-' desarj, '=' dolu, '?' */
+	char pil_durum;		/* '+' sarj, '=' dolu, '-' pil, '?' */
 	int wifi_freq;		/* MHz (5500 / 2452 / 0) */
-	int wifi_rssi;		/* dBm (-35 / 0) */
+	int wifi_rssi;		/* dBm (yalniz cubuk hesabi; ekrana dBm yazilmaz!) */
 	int soc_c;		/* °C */
 
 	unsigned long surum;
-	/* Kullanici bakisinda (ux=0..101 soldan saga, uy=0..927 ustten alta) BGRA piksel tamponlari
-	 * (prog_cur shader c.b,c.g,c.r,c.a okudugu icin LE uint32_t 0xAARRGGBB birebir dogru renk verir!) */
 	uint32_t sol_px[KK_YP_W * KK_YP_H];
 	uint32_t sag_px[KK_YP_W * KK_YP_H];
 };
 
-/* Minimal 5x7 buyuk harf / rakam / sembol yazi tipi (her satir 5 bit, MSB solda) */
-static inline void kk_yp_glip(char c, uint8_t out[7])
+static inline uint32_t kk_yp_karistir(uint32_t bg, uint32_t fg, uint8_t a4)
 {
-	static const uint8_t bos[7] = {0,0,0,0,0,0,0};
-	if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
-	switch (c) {
-	case '0': { static const uint8_t g[7]={0x0e,0x11,0x13,0x15,0x19,0x11,0x0e}; memcpy(out,g,7); return; }
-	case '1': { static const uint8_t g[7]={0x04,0x0c,0x04,0x04,0x04,0x04,0x0e}; memcpy(out,g,7); return; }
-	case '2': { static const uint8_t g[7]={0x0e,0x11,0x01,0x06,0x08,0x10,0x1f}; memcpy(out,g,7); return; }
-	case '3': { static const uint8_t g[7]={0x1e,0x01,0x01,0x0e,0x01,0x01,0x1e}; memcpy(out,g,7); return; }
-	case '4': { static const uint8_t g[7]={0x02,0x06,0x0a,0x12,0x1f,0x02,0x02}; memcpy(out,g,7); return; }
-	case '5': { static const uint8_t g[7]={0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e}; memcpy(out,g,7); return; }
-	case '6': { static const uint8_t g[7]={0x06,0x08,0x10,0x1e,0x11,0x11,0x0e}; memcpy(out,g,7); return; }
-	case '7': { static const uint8_t g[7]={0x1f,0x01,0x02,0x04,0x08,0x08,0x08}; memcpy(out,g,7); return; }
-	case '8': { static const uint8_t g[7]={0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e}; memcpy(out,g,7); return; }
-	case '9': { static const uint8_t g[7]={0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c}; memcpy(out,g,7); return; }
-	case 'A': { static const uint8_t g[7]={0x0e,0x11,0x11,0x1f,0x11,0x11,0x11}; memcpy(out,g,7); return; }
-	case 'B': { static const uint8_t g[7]={0x1e,0x11,0x11,0x1e,0x11,0x11,0x1e}; memcpy(out,g,7); return; }
-	case 'C': { static const uint8_t g[7]={0x0e,0x11,0x10,0x10,0x10,0x11,0x0e}; memcpy(out,g,7); return; }
-	case 'D': { static const uint8_t g[7]={0x1c,0x12,0x11,0x11,0x11,0x12,0x1c}; memcpy(out,g,7); return; }
-	case 'E': { static const uint8_t g[7]={0x1f,0x10,0x10,0x1e,0x10,0x10,0x1f}; memcpy(out,g,7); return; }
-	case 'F': { static const uint8_t g[7]={0x1f,0x10,0x10,0x1e,0x10,0x10,0x10}; memcpy(out,g,7); return; }
-	case 'G': { static const uint8_t g[7]={0x0e,0x11,0x10,0x17,0x11,0x11,0x0f}; memcpy(out,g,7); return; }
-	case 'H': { static const uint8_t g[7]={0x11,0x11,0x11,0x1f,0x11,0x11,0x11}; memcpy(out,g,7); return; }
-	case 'I': { static const uint8_t g[7]={0x0e,0x04,0x04,0x04,0x04,0x04,0x0e}; memcpy(out,g,7); return; }
-	case 'K': { static const uint8_t g[7]={0x11,0x12,0x14,0x18,0x14,0x12,0x11}; memcpy(out,g,7); return; }
-	case 'L': { static const uint8_t g[7]={0x10,0x10,0x10,0x10,0x10,0x10,0x1f}; memcpy(out,g,7); return; }
-	case 'M': { static const uint8_t g[7]={0x11,0x1b,0x15,0x15,0x11,0x11,0x11}; memcpy(out,g,7); return; }
-	case 'N': { static const uint8_t g[7]={0x11,0x19,0x15,0x13,0x11,0x11,0x11}; memcpy(out,g,7); return; }
-	case 'O': { static const uint8_t g[7]={0x0e,0x11,0x11,0x11,0x11,0x11,0x0e}; memcpy(out,g,7); return; }
-	case 'P': { static const uint8_t g[7]={0x1e,0x11,0x11,0x1e,0x10,0x10,0x10}; memcpy(out,g,7); return; }
-	case 'R': { static const uint8_t g[7]={0x1e,0x11,0x11,0x1e,0x14,0x12,0x11}; memcpy(out,g,7); return; }
-	case 'S': { static const uint8_t g[7]={0x0f,0x10,0x10,0x0e,0x01,0x01,0x1e}; memcpy(out,g,7); return; }
-	case 'T': { static const uint8_t g[7]={0x1f,0x04,0x04,0x04,0x04,0x04,0x04}; memcpy(out,g,7); return; }
-	case 'U': { static const uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x11,0x0e}; memcpy(out,g,7); return; }
-	case 'V': { static const uint8_t g[7]={0x11,0x11,0x11,0x11,0x11,0x0a,0x04}; memcpy(out,g,7); return; }
-	case 'W': { static const uint8_t g[7]={0x11,0x11,0x11,0x15,0x15,0x1b,0x11}; memcpy(out,g,7); return; }
-	case 'X': { static const uint8_t g[7]={0x11,0x11,0x0a,0x04,0x0a,0x11,0x11}; memcpy(out,g,7); return; }
-	case 'Y': { static const uint8_t g[7]={0x11,0x11,0x0a,0x04,0x04,0x04,0x04}; memcpy(out,g,7); return; }
-	case 'Z': { static const uint8_t g[7]={0x1f,0x01,0x02,0x04,0x08,0x10,0x1f}; memcpy(out,g,7); return; }
-	case ':': { static const uint8_t g[7]={0x00,0x04,0x04,0x00,0x04,0x04,0x00}; memcpy(out,g,7); return; }
-	case '.': { static const uint8_t g[7]={0x00,0x00,0x00,0x00,0x00,0x0c,0x0c}; memcpy(out,g,7); return; }
-	case '-': { static const uint8_t g[7]={0x00,0x00,0x00,0x1f,0x00,0x00,0x00}; memcpy(out,g,7); return; }
-	case '+': { static const uint8_t g[7]={0x00,0x04,0x04,0x1f,0x04,0x04,0x00}; memcpy(out,g,7); return; }
-	case '=': { static const uint8_t g[7]={0x00,0x00,0x1f,0x00,0x1f,0x00,0x00}; memcpy(out,g,7); return; }
-	case '%': { static const uint8_t g[7]={0x19,0x19,0x02,0x04,0x08,0x13,0x13}; memcpy(out,g,7); return; }
-	case '^': { static const uint8_t g[7]={0x06,0x09,0x09,0x06,0x00,0x00,0x00}; memcpy(out,g,7); return; } /* derece */
-	default: memcpy(out, bos, 7); return;
-	}
+	if (a4 == 0u) return bg;
+	if (a4 >= 15u) return fg;
+	uint32_t inv = 15u - (uint32_t)a4;
+	uint32_t r = ((((bg >> 16) & 0xFFu) * inv + ((fg >> 16) & 0xFFu) * a4 + 7u) / 15u);
+	uint32_t g = ((((bg >> 8)  & 0xFFu) * inv + ((fg >> 8)  & 0xFFu) * a4 + 7u) / 15u);
+	uint32_t b = ((((bg)       & 0xFFu) * inv + ((fg)       & 0xFFu) * a4 + 7u) / 15u);
+	return 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
 static inline void kk_yp_kutu(uint32_t *buf, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint32_t col)
@@ -118,141 +111,314 @@ static inline void kk_yp_kutu(uint32_t *buf, uint32_t x0, uint32_t y0, uint32_t 
 	}
 }
 
-static inline void kk_yp_cerceve(uint32_t *buf, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint32_t col)
+static inline void kk_yp_yuvarlak_kutu(uint32_t *buf, uint32_t x0, uint32_t y0,
+				       uint32_t w, uint32_t h, uint32_t r, uint32_t col)
 {
-	if (w < 2 || h < 2) return;
-	kk_yp_kutu(buf, x0, y0, w, 2, col);
-	kk_yp_kutu(buf, x0, y0 + h - 2, w, 2, col);
-	kk_yp_kutu(buf, x0, y0, 2, h, col);
-	kk_yp_kutu(buf, x0 + w - 2, y0, 2, h, col);
-}
+	if (r * 2u > w) r = w / 2u;
+	if (r * 2u > h) r = h / 2u;
+	int r2 = (int)(r * r);
 
-static inline void kk_yp_yazi(uint32_t *buf, const char *s, uint32_t cx, uint32_t cy,
-			      uint32_t olc, uint32_t col)
-{
-	size_t n = strlen(s);
-	if (!n || !olc) return;
-	uint32_t gw = 5u * olc;
-	uint32_t step = 6u * olc;
-	uint32_t tw = (uint32_t)n * step - olc;
-	uint32_t th = 7u * olc;
-	int sx = (int)cx - (int)(tw / 2u);
-	int sy = (int)cy - (int)(th / 2u);
-
-	for (size_t i = 0; i < n; i++) {
-		uint8_t g[7];
-		kk_yp_glip(s[i], g);
-		int gx0 = sx + (int)(i * step);
-		for (uint32_t r = 0; r < 7u; r++) {
-			for (uint32_t c = 0; c < 5u; c++) {
-				if (!(g[r] & (1u << (4u - c))))
+	for (uint32_t dy = 0; dy < h; dy++) {
+		uint32_t py = y0 + dy;
+		if (py >= KK_YP_H) break;
+		uint32_t *row = buf + py * KK_YP_W;
+		int cy = -1;
+		if (dy < r) cy = (int)r - 1 - (int)dy;
+		else if (dy >= h - r) cy = (int)dy - (int)(h - r);
+		for (uint32_t dx = 0; dx < w; dx++) {
+			uint32_t px = x0 + dx;
+			if (px >= KK_YP_W) break;
+			if (cy >= 0) {
+				int cx = -1;
+				if (dx < r) cx = (int)r - 1 - (int)dx;
+				else if (dx >= w - r) cx = (int)dx - (int)(w - r);
+				if (cx >= 0 && cx * cx + cy * cy > r2)
 					continue;
-				for (uint32_t dy = 0; dy < olc; dy++) {
-					int py = sy + (int)(r * olc + dy);
-					if (py < 0 || py >= (int)KK_YP_H) continue;
-					for (uint32_t dx = 0; dx < olc; dx++) {
-						int px = gx0 + (int)(c * olc + dx);
-						if (px < 0 || px >= (int)KK_YP_W) continue;
-						buf[(uint32_t)py * KK_YP_W + (uint32_t)px] = col;
-					}
-				}
 			}
+			row[px] = col;
 		}
 	}
-	(void)gw;
+}
+
+static inline const struct kk_yp_glif *kk_yp_glif_bul(const struct kk_yp_yazi_tipi *ft, uint16_t cp)
+{
+	uint32_t lo = 0, hi = ft->n;
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2u;
+		uint16_t v = ft->gl[mid].cp;
+		if (v == cp) return &ft->gl[mid];
+		if (v < cp) lo = mid + 1u;
+		else hi = mid;
+	}
+	return NULL;
+}
+
+static inline uint32_t kk_yp_utf8_al(const char **ps)
+{
+	const unsigned char *s = (const unsigned char *)*ps;
+	uint32_t cp;
+
+	if (!s || !s[0]) return 0;
+	if (s[0] < 0x80u) {
+		*ps += 1;
+		return s[0];
+	}
+	if ((s[0] & 0xE0u) == 0xC0u && (s[1] & 0xC0u) == 0x80u) {
+		cp = ((uint32_t)(s[0] & 0x1Fu) << 6) | (uint32_t)(s[1] & 0x3Fu);
+		*ps += 2;
+		return cp;
+	}
+	if ((s[0] & 0xF0u) == 0xE0u && (s[1] & 0xC0u) == 0x80u && (s[2] & 0xC0u) == 0x80u) {
+		cp = ((uint32_t)(s[0] & 0x0Fu) << 12) | ((uint32_t)(s[1] & 0x3Fu) << 6) | (uint32_t)(s[2] & 0x3Fu);
+		*ps += 3;
+		return cp;
+	}
+	*ps += 1;
+	return '?';
+}
+
+static inline void kk_yp_glif_ciz(uint32_t *buf, const struct kk_yp_yazi_tipi *ft,
+				  const struct kk_yp_glif *g, int x0, int y0, uint32_t col)
+{
+	if (!g || g->w == 0 || g->h == 0) return;
+	const uint8_t *bm = ft->bmp + g->off;
+	uint32_t idx = 0;
+
+	for (uint32_t r = 0; r < g->h; r++) {
+		int py = y0 + (int)r;
+		for (uint32_t c = 0; c < g->w; c++, idx++) {
+			uint8_t byte = bm[idx >> 1];
+			uint8_t a4 = (idx & 1u) ? (byte & 0x0Fu) : ((byte >> 4) & 0x0Fu);
+			if (!a4) continue;
+			int px = x0 + (int)c;
+			if (px < 0 || px >= (int)KK_YP_W || py < 0 || py >= (int)KK_YP_H) continue;
+			uint32_t *dst = &buf[(uint32_t)py * KK_YP_W + (uint32_t)px];
+			*dst = kk_yp_karistir(*dst, col, a4);
+		}
+	}
+}
+
+static inline int kk_yp_metin_genislik(const struct kk_yp_yazi_tipi *ft, const char *s)
+{
+	int w = 0;
+	const char *p = s;
+	while (p && *p) {
+		uint32_t cp = kk_yp_utf8_al(&p);
+		const struct kk_yp_glif *g = kk_yp_glif_bul(ft, (uint16_t)cp);
+		if (!g) g = kk_yp_glif_bul(ft, ' ');
+		if (g) w += (int)g->adv;
+	}
+	return w;
+}
+
+static inline void kk_yp_metin_ciz(uint32_t *buf, const struct kk_yp_yazi_tipi *ft,
+				   const char *s, int cx, int cy, uint32_t col)
+{
+	if (!s || !s[0]) return;
+	int tw = kk_yp_metin_genislik(ft, s);
+	int x = cx - tw / 2;
+	int y_top = cy - (int)(ft->ascent + ft->descent) / 2;
+	const char *p = s;
+
+	while (*p) {
+		uint32_t cp = kk_yp_utf8_al(&p);
+		const struct kk_yp_glif *g = kk_yp_glif_bul(ft, (uint16_t)cp);
+		if (!g) g = kk_yp_glif_bul(ft, ' ');
+		if (!g) continue;
+		kk_yp_glif_ciz(buf, ft, g, x + g->xoff, y_top + g->yoff, col);
+		x += (int)g->adv;
+	}
+}
+
+static inline void kk_yp_simge_ciz(uint32_t *buf, uint16_t cp, int cx, int cy, uint32_t col)
+{
+	const struct kk_yp_glif *g = kk_yp_glif_bul(&kk_yp_f_simge, cp);
+	if (!g) return;
+	kk_yp_glif_ciz(buf, &kk_yp_f_simge, g, cx - (int)g->w / 2, cy - (int)g->h / 2, col);
+}
+
+/* Windows logosu: 4 kare (2x2 izgarasi) */
+static inline void kk_yp_win_logo_ciz(uint32_t *buf, int cx, int cy, int kare, int ara, uint32_t col)
+{
+	int tot = 2 * kare + ara;
+	int x0 = cx - tot / 2;
+	int y0 = cy - tot / 2;
+	if (x0 < 0 || y0 < 0) return;
+	kk_yp_kutu(buf, (uint32_t)x0, (uint32_t)y0, (uint32_t)kare, (uint32_t)kare, col);
+	kk_yp_kutu(buf, (uint32_t)(x0 + kare + ara), (uint32_t)y0, (uint32_t)kare, (uint32_t)kare, col);
+	kk_yp_kutu(buf, (uint32_t)x0, (uint32_t)(y0 + kare + ara), (uint32_t)kare, (uint32_t)kare, col);
+	kk_yp_kutu(buf, (uint32_t)(x0 + kare + ara), (uint32_t)(y0 + kare + ara), (uint32_t)kare, (uint32_t)kare, col);
+}
+
+/* 4 kademe sinyal cubugu (dBm yazisi yok!) */
+static inline void kk_yp_sinyal_cubuk_ciz(uint32_t *buf, int cx, int y_alt, int rssi, uint32_t dolu_col)
+{
+	int kademe = 0;
+	if (rssi < 0) {
+		if (rssi >= -55) kademe = 4;
+		else if (rssi >= -67) kademe = 3;
+		else if (rssi >= -77) kademe = 2;
+		else kademe = 1;
+	}
+	const int cw = 12, gap = 6;
+	const int yuk[4] = { 10, 17, 24, 32 };
+	int tot = 4 * cw + 3 * gap;
+	int x0 = cx - tot / 2;
+
+	for (int i = 0; i < 4; i++) {
+		int x = x0 + i * (cw + gap);
+		int y = y_alt - yuk[i];
+		uint32_t col = (i < kademe) ? dolu_col : KK_YP_COL_CUBUK_BOS;
+		if (x >= 0 && y >= 0)
+			kk_yp_yuvarlak_kutu(buf, (uint32_t)x, (uint32_t)y, (uint32_t)cw, (uint32_t)yuk[i], 3u, col);
+	}
+}
+
+static inline uint16_t kk_yp_pil_simge(int yuzde)
+{
+	if (yuzde < 0) return KK_YP_SYM_PIL_2;
+	if (yuzde >= 85) return KK_YP_SYM_PIL_TAM;
+	if (yuzde >= 60) return KK_YP_SYM_PIL_3;
+	if (yuzde >= 35) return KK_YP_SYM_PIL_2;
+	if (yuzde >= 15) return KK_YP_SYM_PIL_1;
+	return KK_YP_SYM_PIL_BOS;
+}
+
+/* Centik koruma ofseti: ust bant y=0..76 (orta uy=460..620) centikli.
+ * yatay==1 (yatay_sag): SOL ustte -> centik sol dis kenarda (ux=0..76) -> orta kutulari +24 px saga kaydir.
+ * yatay==2 (yatay_sol): SAG ustte -> centik sag dis kenarda (ux=120..196) -> orta dugmeleri -24 px sola kaydir.
+ */
+static inline int kk_yp_centik_cx(int ust_bant, int yatay, uint32_t y0, uint32_t h)
+{
+	int cx = (int)(KK_YP_W / 2u);
+	if (!ust_bant)
+		return cx;
+	uint32_t y1 = y0 + h;
+	if (y1 > 450u && y0 < 630u)
+		return (yatay == 1) ? (cx + 18) : (cx - 18);
+	return cx;
 }
 
 static inline void kk_yp_ciz(struct kk_yp_durum *yp)
 {
-	static const char *const ust_etk[KK_YP_DUGME_N] = {
-		"WIN", "ALT", "KOPYA", "YAPIS", "KLAV", "KES"
+	static const char *const dugme_etk[KK_YP_DUGME_N] = {
+		"Başlat", "Alt+Tab", "Kopyala", "Yapıştır", "Klavye", "Kes"
 	};
-	static const char *const alt_etk[KK_YP_DUGME_N] = {
-		"BASL", "TAB", "CTRLC", "CTRLV", "WINO", "BAGL"
+	static const uint16_t dugme_sym[KK_YP_DUGME_N] = {
+		0u, KK_YP_SYM_ALTTAB, KK_YP_SYM_KOPYA, KK_YP_SYM_YAPIS, KK_YP_SYM_KLAVYE, KK_YP_SYM_KES
 	};
-	char b1[16], b2[16];
+	char b1[24];
+	int sol_ust = (yp->yatay == 1) ? 1 : 0;
+	int sag_ust = (yp->yatay == 2) ? 1 : 0;
+	uint32_t ic_h = KK_YP_H - 2u * KK_YP_PAD_Y;	/* 984 px */
+	uint32_t kw = KK_YP_W - 2u * KK_YP_PAD_X;	/* 180 px */
 
-	/* Sol bilgi bandi */
-	kk_yp_kutu(yp->sol_px, 0, 0, KK_YP_W, KK_YP_H, 0xFF101318u);
-	kk_yp_cerceve(yp->sol_px, 2, 4, KK_YP_W - 4, KK_YP_H - 8, 0xFF283240u);
+	/* === SOL BILGI BANDI (4 esit kutu, bosluksuz, esit aralikli) === */
+	kk_yp_kutu(yp->sol_px, 0, 0, KK_YP_W, KK_YP_H, KK_YP_COL_ZEMIN);
 
-	/* 4 bilgi karti (saat, pil, wifi, soc) */
-	uint32_t kh = (KK_YP_H - 40u) / 4u; /* ~222 px */
+	uint32_t sh = (ic_h - 3u * KK_YP_GAP_SOL) / 4u; /* 238 px */
 	for (int i = 0; i < 4; i++) {
-		uint32_t y0 = 12u + (uint32_t)i * (kh + 6u);
-		kk_yp_kutu(yp->sol_px, 6, y0, KK_YP_W - 12, kh - 4, 0xFF181E27u);
-		kk_yp_cerceve(yp->sol_px, 6, y0, KK_YP_W - 12, kh - 4, 0xFF2E3A4Bu);
+		uint32_t y0 = KK_YP_PAD_Y + (uint32_t)i * (sh + KK_YP_GAP_SOL);
+		uint32_t h = (i == 3) ? (KK_YP_PAD_Y + ic_h - y0) : sh;
+		kk_yp_yuvarlak_kutu(yp->sol_px, KK_YP_PAD_X, y0, kw, h, KK_YP_KUTU_R, KK_YP_COL_DUGME);
 	}
-	/* 0: Saat */
-	kk_yp_yazi(yp->sol_px, "SAAT", KK_YP_W / 2u, 12u + kh / 2u - 30u, 2u, 0xFF8AA0B8u);
-	kk_yp_yazi(yp->sol_px, yp->saat[0] ? yp->saat : "--:--", KK_YP_W / 2u, 12u + kh / 2u + 12u, 3u, 0xFFFFFFFFu);
 
-	/* 1: Pil */
-	uint32_t cy1 = 12u + (kh + 6u) + kh / 2u;
-	kk_yp_yazi(yp->sol_px, "PIL", KK_YP_W / 2u, cy1 - 36u, 2u, 0xFF8AA0B8u);
-	if (yp->pil_yuzde >= 0) {
-		snprintf(b1, sizeof(b1), "%d%%", yp->pil_yuzde);
-		snprintf(b2, sizeof(b2), "%s", yp->pil_durum == '+' ? "SARJ" : (yp->pil_durum == '=' ? "DOLU" : "PIL"));
-	} else {
-		snprintf(b1, sizeof(b1), "--%%");
-		snprintf(b2, sizeof(b2), "-");
+	/* 0: Saat + Tarih (Europe/Istanbul) */
+	{
+		uint32_t y0 = KK_YP_PAD_Y;
+		int cx = kk_yp_centik_cx(sol_ust, yp->yatay, y0, sh);
+		int cy = (int)(y0 + sh / 2u);
+		kk_yp_metin_ciz(yp->sol_px, &kk_yp_f_saat,
+				yp->saat[0] ? yp->saat : "--:--", cx, cy - 16, KK_YP_COL_YAZI);
+		kk_yp_metin_ciz(yp->sol_px, &kk_yp_f_alt,
+				yp->tarih[0] ? yp->tarih : "-- ---", cx, cy + 30, KK_YP_COL_IKINCIL);
 	}
-	uint32_t pil_col = (yp->pil_durum == '+') ? 0xFF55E080u : ((yp->pil_yuzde >= 0 && yp->pil_yuzde <= 20) ? 0xFFFF6655u : 0xFFFFFFFFu);
-	kk_yp_yazi(yp->sol_px, b1, KK_YP_W / 2u, cy1 + 2u, 3u, pil_col);
-	kk_yp_yazi(yp->sol_px, b2, KK_YP_W / 2u, cy1 + 40u, 2u, 0xFFAAB8C8u);
 
-	/* 2: Wi-Fi bandi ve sinyali (SSID/MAC YOK!) */
-	uint32_t cy2 = 12u + 2u * (kh + 6u) + kh / 2u;
-	kk_yp_yazi(yp->sol_px, "WIFI", KK_YP_W / 2u, cy2 - 36u, 2u, 0xFF8AA0B8u);
-	snprintf(b1, sizeof(b1), "%s", yp->wifi_freq >= 4900 ? "5GHZ" : (yp->wifi_freq > 0 ? "2.4G" : "--"));
-	if (yp->wifi_rssi < 0)
-		snprintf(b2, sizeof(b2), "%dDB", yp->wifi_rssi);
-	else
-		snprintf(b2, sizeof(b2), "--DB");
-	kk_yp_yazi(yp->sol_px, b1, KK_YP_W / 2u, cy2 + 2u, 3u, yp->wifi_freq >= 4900 ? 0xFF66D9FFu : 0xFFFFCC55u);
-	kk_yp_yazi(yp->sol_px, b2, KK_YP_W / 2u, cy2 + 40u, 2u, 0xFFD0DCE8u);
+	/* 1: Pil simgesi + yuzde + sarjdayken simsek */
+	{
+		uint32_t y0 = KK_YP_PAD_Y + (sh + KK_YP_GAP_SOL);
+		int cx = kk_yp_centik_cx(sol_ust, yp->yatay, y0, sh);
+		int cy = (int)(y0 + sh / 2u);
+		int sarjda = (yp->pil_durum == '+');
+		uint32_t pcol = sarjda ? KK_YP_COL_SARJ :
+				((yp->pil_yuzde >= 0 && yp->pil_yuzde <= 20) ? KK_YP_COL_KES : KK_YP_COL_YAZI);
+		if (sarjda) {
+			kk_yp_simge_ciz(yp->sol_px, kk_yp_pil_simge(yp->pil_yuzde), cx - 18, cy - 34, pcol);
+			kk_yp_simge_ciz(yp->sol_px, KK_YP_SYM_SARJ, cx + 26, cy - 34, KK_YP_COL_SARJ);
+		} else {
+			kk_yp_simge_ciz(yp->sol_px, kk_yp_pil_simge(yp->pil_yuzde), cx, cy - 34, pcol);
+		}
+		if (yp->pil_yuzde >= 0)
+			snprintf(b1, sizeof(b1), "%%%d", yp->pil_yuzde);
+		else
+			snprintf(b1, sizeof(b1), "--%%");
+		kk_yp_metin_ciz(yp->sol_px, &kk_yp_f_deger, b1, cx, cy + 16, pcol);
+		kk_yp_metin_ciz(yp->sol_px, &kk_yp_f_alt,
+				sarjda ? "Şarj" : (yp->pil_durum == '=' ? "Dolu" : "Pil"),
+				cx, cy + 52, KK_YP_COL_IKINCIL);
+	}
 
-	/* 3: SoC sicaklik */
-	uint32_t cy3 = 12u + 3u * (kh + 6u) + kh / 2u;
-	kk_yp_yazi(yp->sol_px, "SOC", KK_YP_W / 2u, cy3 - 30u, 2u, 0xFF8AA0B8u);
-	if (yp->soc_c > 0)
-		snprintf(b1, sizeof(b1), "%d^C", yp->soc_c);
-	else
-		snprintf(b1, sizeof(b1), "--^C");
-	uint32_t soc_col = (yp->soc_c >= 60) ? 0xFFFF7744u : 0xFFE8F0F8u;
-	kk_yp_yazi(yp->sol_px, b1, KK_YP_W / 2u, cy3 + 12u, 3u, soc_col);
+	/* 2: Wi-Fi simgesi + bant + sinyal cubuklari (dBm yazisi YOK!) */
+	{
+		uint32_t y0 = KK_YP_PAD_Y + 2u * (sh + KK_YP_GAP_SOL);
+		int cx = kk_yp_centik_cx(sol_ust, yp->yatay, y0, sh);
+		int cy = (int)(y0 + sh / 2u);
+		int g5 = (yp->wifi_freq >= 4900);
+		uint32_t wcol = g5 ? KK_YP_COL_VURGU : (yp->wifi_freq > 0 ? KK_YP_COL_YAZI : KK_YP_COL_SONUK_TX);
+		kk_yp_simge_ciz(yp->sol_px, KK_YP_SYM_WIFI, cx, cy - 48, wcol);
+		snprintf(b1, sizeof(b1), "%s", g5 ? "5 GHz" : (yp->wifi_freq > 0 ? "2.4 GHz" : "Yok"));
+		kk_yp_metin_ciz(yp->sol_px, &kk_yp_f_etiket, b1, cx, cy - 2, KK_YP_COL_YAZI);
+		kk_yp_sinyal_cubuk_ciz(yp->sol_px, cx, cy + 62, yp->wifi_rssi, wcol);
+	}
 
-	/* Sag kontrol bandi: 6 dugme */
-	kk_yp_kutu(yp->sag_px, 0, 0, KK_YP_W, KK_YP_H, 0xFF101318u);
-	kk_yp_cerceve(yp->sag_px, 2, 4, KK_YP_W - 4, KK_YP_H - 8, 0xFF283240u);
+	/* 3: SoC sicakligi */
+	{
+		uint32_t y0 = KK_YP_PAD_Y + 3u * (sh + KK_YP_GAP_SOL);
+		uint32_t h = KK_YP_PAD_Y + ic_h - y0;
+		int cx = kk_yp_centik_cx(sol_ust, yp->yatay, y0, h);
+		int cy = (int)(y0 + h / 2u);
+		kk_yp_metin_ciz(yp->sol_px, &kk_yp_f_alt, "SoC", cx, cy - 26, KK_YP_COL_IKINCIL);
+		if (yp->soc_c > 0)
+			snprintf(b1, sizeof(b1), "%d\xC2\xB0" "C", yp->soc_c);
+		else
+			snprintf(b1, sizeof(b1), "--\xC2\xB0" "C");
+		uint32_t scol = (yp->soc_c >= 60) ? KK_YP_COL_KES : KK_YP_COL_YAZI;
+		kk_yp_metin_ciz(yp->sol_px, &kk_yp_f_deger, b1, cx, cy + 16, scol);
+	}
 
-	uint32_t dh = (KK_YP_H - 48u) / (uint32_t)KK_YP_DUGME_N; /* ~146 px */
+	/* === SAG KONTROL BANDI (6 esit dugme, simge ustte + Turkce etiket altta) === */
+	kk_yp_kutu(yp->sag_px, 0, 0, KK_YP_W, KK_YP_H, KK_YP_COL_ZEMIN);
+
+	uint32_t dh = (ic_h - (KK_YP_DUGME_N - 1u) * KK_YP_GAP_SAG) / (uint32_t)KK_YP_DUGME_N; /* 157 px */
 	for (int i = 0; i < KK_YP_DUGME_N; i++) {
-		uint32_t y0 = 10u + (uint32_t)i * (dh + 6u);
+		uint32_t y0 = KK_YP_PAD_Y + (uint32_t)i * (dh + KK_YP_GAP_SAG);
+		uint32_t h = (i == KK_YP_DUGME_N - 1) ? (KK_YP_PAD_Y + ic_h - y0) : dh;
 		int etkin = (i == KK_YP_KES) ? 1 : yp->uibc_hazir;
 		int basili = (i == yp->basili_dugme && etkin);
-		uint32_t bg, bd, fg, fg2;
+		uint32_t bg, fg, simge_col;
+
 		if (i == KK_YP_KES) {
-			bg = basili ? 0xFFCC2828u : 0xFF8E1C1Cu;
-			bd = 0xFFFF5555u;
-			fg = 0xFFFFFFFFu;
-			fg2 = 0xFFFFCCCCu;
+			bg = basili ? KK_YP_COL_KES_BAS : KK_YP_COL_KES;
+			fg = KK_YP_COL_YAZI;
+			simge_col = KK_YP_COL_YAZI;
 		} else if (etkin) {
-			bg = basili ? 0xFF2E5E9Au : 0xFF1C2B3Eu;
-			bd = 0xFF4A86C8u;
-			fg = 0xFFFFFFFFu;
-			fg2 = 0xFF9AC0E8u;
+			bg = basili ? KK_YP_COL_BASILI : KK_YP_COL_DUGME;
+			fg = KK_YP_COL_YAZI;
+			simge_col = (i == KK_YP_WIN) ? KK_YP_COL_VURGU : KK_YP_COL_YAZI;
 		} else {
-			/* UIBC calismiyorsa sonuk */
-			bg = 0xFF15181Du;
-			bd = 0xFF262C34u;
-			fg = 0xFF55606Cu;
-			fg2 = 0xFF424A54u;
+			bg = KK_YP_COL_SONUK_BG;
+			fg = KK_YP_COL_SONUK_TX;
+			simge_col = KK_YP_COL_SONUK_TX;
 		}
-		kk_yp_kutu(yp->sag_px, 6, y0, KK_YP_W - 12, dh - 2, bg);
-		kk_yp_cerceve(yp->sag_px, 6, y0, KK_YP_W - 12, dh - 2, bd);
-		kk_yp_yazi(yp->sag_px, ust_etk[i], KK_YP_W / 2u, y0 + dh / 2u - 16u, 2u, fg);
-		kk_yp_yazi(yp->sag_px, alt_etk[i], KK_YP_W / 2u, y0 + dh / 2u + 18u, 2u, fg2);
+
+		kk_yp_yuvarlak_kutu(yp->sag_px, KK_YP_PAD_X, y0, kw, h, KK_YP_KUTU_R, bg);
+		int cx = kk_yp_centik_cx(sag_ust, yp->yatay, y0, h);
+		int cy = (int)(y0 + h / 2u);
+		if (i == KK_YP_WIN)
+			kk_yp_win_logo_ciz(yp->sag_px, cx, cy - 22, 14, 4, simge_col);
+		else
+			kk_yp_simge_ciz(yp->sag_px, dugme_sym[i], cx, cy - 22, simge_col);
+		kk_yp_metin_ciz(yp->sag_px, &kk_yp_f_etiket, dugme_etk[i], cx, cy + 28, fg);
 	}
 
 	yp->surum++;
@@ -273,28 +439,19 @@ static inline int kk_yp_dokun_test(int tx, int ty, int yatay, uint32_t oy, uint3
 	if (!ustte && !altta)
 		return 0;
 
-	/* Sag bant hangisi? yatay==1 -> altta; yatay==2 -> ustte */
 	int sagda = (yatay == 1) ? altta : ustte;
 	if (!sagda || !dugme_out)
 		return 1;
 
-	/* Guvenli dugme alani icinde mi? */
-	uint32_t by0 = altta ? KK_YP_ALT_Y0 : KK_YP_UST_Y0;
-	if (tx < (int)KK_YP_X0 || tx >= (int)(KK_YP_X0 + KK_YP_H) ||
-	    ty < (int)by0 || ty >= (int)(by0 + KK_YP_W))
-		return 1;
-
-	/* Kullanici yukari->asagi (uy: 0..KK_YP_H-1):
-	 * yatay==1 (90° CW): ekran x=1004 (ust) -> x=76 (alt) => uy = (KK_YP_X0 + KK_YP_H - 1) - tx
-	 * yatay==2 (270° CW): ekran x=76 (ust) -> x=1004 (alt) => uy = tx - KK_YP_X0
-	 */
-	uint32_t uy = (yatay == 1) ? (uint32_t)((int)(KK_YP_X0 + KK_YP_H - 1u) - tx)
-				   : (uint32_t)(tx - (int)KK_YP_X0);
-	uint32_t dh = (KK_YP_H - 48u) / (uint32_t)KK_YP_DUGME_N;
-	if (uy >= 10u) {
-		uint32_t idx = (uy - 10u) / (dh + 6u);
-		if (idx < (uint32_t)KK_YP_DUGME_N)
-			*dugme_out = (int)idx;
+	/* Kullanici yukari->asagi (uy: 0..1079) */
+	uint32_t uy = (yatay == 1) ? (uint32_t)((int)(KK_YP_H - 1u) - tx) : (uint32_t)tx;
+	uint32_t ic_h = KK_YP_H - 2u * KK_YP_PAD_Y;
+	uint32_t dh = (ic_h - (KK_YP_DUGME_N - 1u) * KK_YP_GAP_SAG) / (uint32_t)KK_YP_DUGME_N;
+	if (uy >= KK_YP_PAD_Y && uy < KK_YP_PAD_Y + ic_h) {
+		uint32_t idx = (uy - KK_YP_PAD_Y) / (dh + KK_YP_GAP_SAG);
+		if (idx >= (uint32_t)KK_YP_DUGME_N)
+			idx = (uint32_t)(KK_YP_DUGME_N - 1);
+		*dugme_out = (int)idx;
 	}
 	return 1;
 }
