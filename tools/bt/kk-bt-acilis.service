@@ -1,0 +1,11 @@
+[Unit]
+Description=Kara Kutu Bluetooth kalici durum geri yukleme (G160-B)
+After=multi-user.target kk-wifi-yukle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kk-bt-yonet acilis-geri
+RemainAfterExit=no
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,206 @@
+#!/bin/sh
+# Kara Kutu G160-B: Bluetooth yonetim betigi (kullanici alani, yalniz ac/kapat/tarama; eslestirme YOK).
+# - Varsayilan kapali; son durum /var/lib/kk-kok/bt-etkin'de saklanir (acilis-geri acilista geri yukler).
+# - Kural 22: BT MAC adresleri NE ekranda NE kayitta; yalniz cihaz adlari doner (adsiz/MAC-benzeri adlar maskelenir).
+# Alt komutlar:
+#   kk-bt-yonet ac          -> etkin=1 kaydeder, kapi + kk-bt-kopru + bluetoothd + power on acar
+#   kk-bt-yonet kapat       -> etkin=0 kaydeder, bluetoothd + kopru + bcpu + kapi temiz kapatir
+#   kk-bt-yonet acilis-geri -> kalici etkin=1 ise acar, degilse KAPALI
+#   kk-bt-yonet durum       -> tek satir: etkin=0|1 hci0=0|1 acik=0|1
+#   kk-bt-yonet tara [sn]   -> [sn=6] sn tarar, yalniz MAC'siz cihaz adlarini (AD|<ad>) yazar
+set -u
+export LC_ALL=C
+
+CONF_DIR=${KK_BT_CONF:-/var/lib/kk-kok}
+RUN_DIR=${KK_BT_RUN:-/run/kk-bt}
+ETKIN_F=$CONF_DIR/bt-etkin
+TARAMA_F=$RUN_DIR/son-tarama.txt
+KAPI_GLOB=${KK_BT_KAPI_GLOB:-/sys/bus/platform/devices/*bt-kapi*/kapi}
+BCPU=${KK_BT_BCPU:-/sys/kernel/kk_m3b/bcpu}
+KOPRU=${KK_BT_KOPRU:-/usr/local/bin/kk-bt-kopru}
+UNIT=${KK_BT_UNIT:-kk-bt-kopru.service}
+BAUD=${KK_BT_BAUD:-5000000}
+SINAMA=${KK_BT_SINAMA:-0}
+
+kapi_bul() {
+	for p in $KAPI_GLOB; do
+		[ -e "$p" ] && { printf '%s' "$p"; return 0; }
+	done
+	return 1
+}
+
+etkin_yaz() {
+	mkdir -p "$CONF_DIR" 2>/dev/null || true
+	printf '%s\n' "$1" > "$ETKIN_F.tmp.$$" && mv -f "$ETKIN_F.tmp.$$" "$ETKIN_F"
+}
+
+etkin_oku() {
+	v=$(cat "$ETKIN_F" 2>/dev/null || echo 0)
+	[ "$v" = 1 ] && printf '1' || printf '0'
+}
+
+hci0_var() {
+	[ "$SINAMA" = 1 ] && { [ -f "$RUN_DIR/hci0-ok" ] && return 0 || return 1; }
+	[ -d /sys/class/bluetooth/hci0 ]
+}
+
+acik_mi() {
+	if [ "$SINAMA" = 1 ]; then
+		[ -f "$RUN_DIR/hci0-ok" ] && return 0 || return 1
+	fi
+	hci0_var && systemctl is-active -q bluetooth.service 2>/dev/null
+}
+
+# MAC adresi temizleyici: "Device XX:XX:XX:XX:XX:XX <ad>" satirlarindan yalniz MAC'siz cihaz adini cikarir.
+# Ad bos ya da XX-XX-XX-XX-XX-XX / XX:XX:XX:XX:XX:XX bicimindeyse "(Adsiz cihaz)" yazar (MAC ASLA gecmez).
+cihaz_ad_suz() {
+	awk '
+	/^Device[[:space:]]+[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}[[:space:]]+/ {
+		sub(/^Device[[:space:]]+[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}[[:space:]]+/, "", $0)
+		gsub(/\r/, "", $0)
+		gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+		if ($0 == "" || $0 ~ /^[0-9A-Fa-f]{2}([-:][0-9A-Fa-f]{2}){5}$/) {
+			adsiz++
+			next
+		}
+		# Icinde kalan olasi MAC kalibini da temizle
+		gsub(/[0-9A-Fa-f]{2}([-:][0-9A-Fa-f]{2}){5}/, "", $0)
+		gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
+		if ($0 == "") { adsiz++; next }
+		if (!gor[$0]++) {
+			print "AD|" $0
+			say++
+		}
+	}
+	END {
+		printf "OZET|adli=%d adsiz=%d toplam=%d\n", say + 0, adsiz + 0, (say + 0) + (adsiz + 0)
+	}'
+}
+
+ac_ic() {
+	mkdir -p "$RUN_DIR" 2>/dev/null || true
+	if [ "$SINAMA" = 1 ]; then
+		touch "$RUN_DIR/hci0-ok"
+		echo "TAMAM acildi"
+		return 0
+	fi
+	if acik_mi; then
+		bluetoothctl power on >/dev/null 2>&1 || true
+		echo "ZATEN_ACIK"
+		return 0
+	fi
+	kapi=$(kapi_bul || true)
+	[ -n "$kapi" ] && [ -w "$kapi" ] || { echo "HATA: bt-kapi yok" >&2; return 1; }
+	[ -w "$BCPU" ] || { echo "HATA: bcpu yok" >&2; return 1; }
+	[ -x "$KOPRU" ] || { echo "HATA: kk-bt-kopru yok" >&2; return 1; }
+
+	echo ac > "$kapi"
+	sleep 0.2
+	systemctl stop "$UNIT" >/dev/null 2>&1 || true
+	systemd-run --unit="$UNIT" --collect "$KOPRU" --tty /dev/ttyAMA4 --baud "$BAUD" --crtscts 1 >/dev/null 2>&1
+	i=0
+	while [ $i -lt 50 ]; do
+		[ -d /sys/class/bluetooth/hci0 ] && break
+		sleep 0.1
+		i=$((i + 1))
+	done
+	if [ ! -d /sys/class/bluetooth/hci0 ]; then
+		kapat_ic >/dev/null 2>&1 || true
+		echo "HATA: hci0 olusmadi" >&2
+		return 1
+	fi
+	systemctl start bluetooth.service >/dev/null 2>&1 || true
+	sleep 0.6
+	bluetoothctl power on >/dev/null 2>&1 || true
+	echo "TAMAM acildi"
+}
+
+kapat_ic() {
+	if [ "$SINAMA" = 1 ]; then
+		rm -f "$RUN_DIR/hci0-ok" "$TARAMA_F" 2>/dev/null || true
+		echo "TAMAM kapatildi"
+		return 0
+	fi
+	bluetoothctl scan off >/dev/null 2>&1 || true
+	bluetoothctl power off >/dev/null 2>&1 || true
+	systemctl stop bluetooth.service >/dev/null 2>&1 || true
+	systemctl stop "$UNIT" >/dev/null 2>&1 || true
+	sleep 0.2
+	echo kapa > "$BCPU" 2>/dev/null || true
+	kapi=$(kapi_bul || true)
+	[ -n "$kapi" ] && echo kapa > "$kapi" 2>/dev/null || true
+	rm -f "$TARAMA_F" 2>/dev/null || true
+	echo "TAMAM kapatildi"
+}
+
+durum_oku() {
+	e=$(etkin_oku)
+	h=0; hci0_var && h=1
+	a=0; acik_mi && a=1
+	printf 'etkin=%s hci0=%s acik=%s\n' "$e" "$h" "$a"
+}
+
+tara_ic() {
+	sure=${1:-6}
+	case "$sure" in ''|*[!0-9]*) sure=6 ;; esac
+	[ "$sure" -lt 2 ] && sure=2
+	[ "$sure" -gt 15 ] && sure=15
+	mkdir -p "$RUN_DIR" 2>/dev/null || true
+
+	if ! acik_mi; then
+		echo "HATA: bluetooth kapali" >&2
+		return 1
+	fi
+	if [ "$SINAMA" = 1 ]; then
+		if [ -f "${KK_BT_SINAMA_HAM:-}" ]; then
+			cihaz_ad_suz < "$KK_BT_SINAMA_HAM" | tee "$TARAMA_F.tmp.$$"
+			mv -f "$TARAMA_F.tmp.$$" "$TARAMA_F"
+		else
+			printf 'AD|Deneme Kulaklik\nOZET|adli=1 adsiz=0 toplam=1\n' | tee "$TARAMA_F"
+		fi
+		return 0
+	fi
+	bluetoothctl power on >/dev/null 2>&1 || true
+	bluetoothctl --timeout "$sure" scan on >/dev/null 2>&1 || true
+	bluetoothctl devices 2>/dev/null | cihaz_ad_suz > "$TARAMA_F.tmp.$$"
+	mv -f "$TARAMA_F.tmp.$$" "$TARAMA_F"
+	cat "$TARAMA_F"
+}
+
+case "${1:-}" in
+	ac)
+		if ac_ic; then
+			etkin_yaz 1
+		else
+			return 1 2>/dev/null || exit 1
+		fi
+		;;
+	kapat)
+		etkin_yaz 0
+		kapat_ic
+		;;
+	acilis-geri)
+		if [ "$(etkin_oku)" = 1 ]; then
+			ac_ic
+		else
+			echo "KAPALI"
+		fi
+		;;
+	durum)
+		durum_oku
+		;;
+	tara)
+		tara_ic "${2:-6}"
+		;;
+	liste)
+		if acik_mi && [ -f "$TARAMA_F" ]; then
+			cat "$TARAMA_F"
+		else
+			echo "OZET|adli=0 adsiz=0 toplam=0"
+		fi
+		;;
+	*)
+		echo "kullanim: kk-bt-yonet ac | kapat | acilis-geri | durum | tara [sn] | liste" >&2
+		exit 64
+		;;
+esac

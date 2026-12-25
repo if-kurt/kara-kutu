@@ -1,14 +1,16 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Kara Kutu G156 (G146 + G154 + G156-B/E): Wi-Fi Display v1.1 UIBC (User Input Back Channel).
- * - Protokol: WFD v1.1 Bolum 4.11:
- *   * HIDC Touch Screen (Windows 10/11 win32k uyumlu: Confidence, TipSwitch, InRange,
- *     Physical Min/Max + Unit cm, Scan Time 100 us, Contact Count, Feature Contact Count Max);
- *   * HIDC Mouse/USB Absolute Pointer yedegi (--uibc-fare: 0 Feature/ScanTime, dogrudan mutlak imlec);
- *   * GENERIC SingleTouch / MultiTouch yedegi.
- * - Kirpma dikdortgeni (src_x0/src_y0/src_cw/src_ch) destekli esleme: panel ve doldur kiplerinde
- *   dokunus tam aktif video bolgesine eslenir.
- * - Kural 22: koordinat, IP veya kimlik gunluge basilmaz; yalniz olay sayaclari tutulur.
+ * Kara Kutu G159 (G146 + G154 + G156 + G159-A/D): Wi-Fi Display v1.1 UIBC (User Input Back Channel).
+ * - A2 duzeltmesi: WFD UIBC HIDC tek yonlu TCP akisidir ve Feature Report (GET_REPORT) tasimaz.
+ *   Touch Screen descriptor'undan Feature Report ID 2 (Contact Count Maximum) cikarildi ve
+ *   SingleTouch/USB (5 B Feature'suz) + MultiTouch/USB (Feature'suz) + Keyboard/USB destegi eklendi.
+ * - A3 3 secilebilir yol:
+ *     1 (--uibc / dokun):       HIDC Touch (SingleTouch/USB + MultiTouch/USB + Keyboard/USB)
+ *     3 (--uibc-fare / fare):   HIDC Mouse/USB Absolute Pointer + Keyboard/USB (Feature Report gerektirmez)
+ *     4 (--uibc-genel / genel): WFD GENERIC (SingleTouch, MultiTouch, Mouse, Keyboard)
+ *     2 (--uibc-tam):           GENERIC + HIDC tam ilan (tanilama/uyumluluk)
+ * - D: Sag yan panel kisayollari icin HIDC Boot Keyboard + GENERIC KeyDown/KeyUp gonderimi.
+ * - Kural 22: koordinat, IP veya kimlik gunluge basilmaz; yalniz sayaclar ve M4 yetenek satiri tutulur.
  */
 #ifndef KK_UIBC_H
 #define KK_UIBC_H
@@ -24,12 +26,14 @@
 #define KK_UIBC_TIP_DOWN	0x00u
 #define KK_UIBC_TIP_UP		0x01u
 #define KK_UIBC_TIP_MOVE	0x02u
+#define KK_UIBC_TIP_KEY_DOWN	0x03u
+#define KK_UIBC_TIP_KEY_UP	0x04u
 
 #define KK_UIBC_CAT_GENERIC	0u
 #define KK_UIBC_CAT_HIDC	1u
 #define KK_UIBC_HIDC_PATH_USB	1u
 #define KK_UIBC_HIDC_TIP_KBD	0u	/* Keyboard */
-#define KK_UIBC_HIDC_TIP_MOUSE	1u	/* Mouse (Absolute Pointer yedegi) */
+#define KK_UIBC_HIDC_TIP_MOUSE	1u	/* Mouse (Absolute Pointer) */
 #define KK_UIBC_HIDC_TIP_ST	3u	/* SingleTouch */
 #define KK_UIBC_HIDC_TIP_MT	4u	/* MultiTouch */
 #define KK_UIBC_HIDC_USG_RPT	0u	/* HID Input Report */
@@ -50,14 +54,16 @@ struct kk_uibc_slot {
 };
 
 struct kk_uibc_durum {
-	int istendi;		/* 0=kapali, 1=--uibc (Touch), 2=--uibc-tam, 3=--uibc-fare (Mouse/USB) */
+	int istendi;		/* 0=kapali, 1=dokun(HIDC), 2=tam, 3=fare(HIDC), 4=genel(GENERIC) */
 	int etkin;		/* RTSP wfd_uibc_setting: enable */
 	int multitouch;		/* M4'te MultiTouch onaylandi */
 	int hidc;		/* M4'te HIDC secildi */
 	int hidc_fare;		/* 1=HIDC Mouse/USB Absolute Pointer kipi */
-	int hidc_desc_gitti;	/* HIDC Report Descriptor baglanti basinda gonderildi */
+	int hidc_kbd;		/* M4'te Keyboard/USB onaylandi */
+	int hidc_desc_gitti;	/* Touch/Mouse HIDC Report Descriptor gonderildi */
+	int hidc_kbd_desc_gitti;/* Keyboard HIDC Report Descriptor gonderildi */
 	unsigned port;		/* Windows TCP UIBC portu */
-	uint16_t scan_time;	/* 100 us birimi (her raporda artar) */
+	uint16_t scan_time;	/* 100 us birimi */
 	uint64_t t0_us;
 
 	int tcp_fd;
@@ -67,12 +73,25 @@ struct kk_uibc_durum {
 	int aktif_slot;
 	struct kk_uibc_slot sl[KK_UIBC_MAX_SLOT];
 
+	char m4_ham[256];	/* G159-A1/A4: Windows M4 wfd_uibc_capability ham satiri (yalniz ASCII yetenek) */
+	char m14_durum[16];	/* "yok" | "enable" | "disable" */
+
 	unsigned long tx_down;
 	unsigned long tx_move;
 	unsigned long tx_up;
+	unsigned long tx_key;
 	unsigned long kenar_red;
 	unsigned long tx_hata;
 };
+
+static inline const char *kk_uibc_kip_ad(int istendi)
+{
+	if (istendi == 1) return "dokun";
+	if (istendi == 2) return "tam";
+	if (istendi == 3) return "fare";
+	if (istendi == 4) return "genel";
+	return "kapali";
+}
 
 static inline void kk_uibc_sifirla(struct kk_uibc_durum *u)
 {
@@ -80,46 +99,69 @@ static inline void kk_uibc_sifirla(struct kk_uibc_durum *u)
 	u->multitouch = 0;
 	u->hidc = 0;
 	u->hidc_fare = 0;
+	u->hidc_kbd = 0;
 	u->hidc_desc_gitti = 0;
+	u->hidc_kbd_desc_gitti = 0;
 	u->port = 0;
 	u->scan_time = 0;
 	u->t0_us = 0;
 	u->baglaniyor = 0;
 	u->aktif_slot = 0;
+	u->m4_ham[0] = '\0';
+	snprintf(u->m14_durum, sizeof(u->m14_durum), "yok");
 	memset(u->sl, 0, sizeof(u->sl));
 }
 
 /* M3 yaniti:
- * 1 (--uibc):      GENERIC + HIDC (SingleTouch/USB, MultiTouch/USB)
- * 2 (--uibc-tam):  GENERIC + HIDC (Keyboard/USB, Mouse/USB, SingleTouch/USB, MultiTouch/USB)
- * 3 (--uibc-fare): HIDC Mouse/USB Absolute Pointer yedegi
+ * 1 (dokun): HIDC SingleTouch/USB + MultiTouch/USB + Keyboard/USB
+ * 2 (tam):   GENERIC + HIDC tam
+ * 3 (fare):  HIDC Mouse/USB + Keyboard/USB
+ * 4 (genel): WFD GENERIC (SingleTouch, MultiTouch, Mouse, Keyboard)
  */
 static inline const char *kk_uibc_m3_satir(int uibc_acik)
 {
 	if (!uibc_acik)
 		return "wfd_uibc_capability: none\r\n";
 	if (uibc_acik == 3)
-		return "wfd_uibc_capability: input_category_list=HIDC; generic_cap_list=none; hidc_cap_list=Mouse/USB; port=none\r\n";
+		return "wfd_uibc_capability: input_category_list=HIDC; generic_cap_list=none; hidc_cap_list=Mouse/USB, Keyboard/USB; port=none\r\n";
+	if (uibc_acik == 4)
+		return "wfd_uibc_capability: input_category_list=GENERIC; generic_cap_list=SingleTouch, MultiTouch, Mouse, Keyboard; hidc_cap_list=none; port=none\r\n";
 	if (uibc_acik == 2)
 		return "wfd_uibc_capability: input_category_list=GENERIC, HIDC; generic_cap_list=Keyboard, Mouse, SingleTouch, MultiTouch; hidc_cap_list=Keyboard/USB, Mouse/USB, SingleTouch/USB, MultiTouch/USB; port=none\r\n";
-	return "wfd_uibc_capability: input_category_list=GENERIC, HIDC; generic_cap_list=SingleTouch, MultiTouch; hidc_cap_list=SingleTouch/USB, MultiTouch/USB; port=none\r\n";
+	return "wfd_uibc_capability: input_category_list=GENERIC, HIDC; generic_cap_list=SingleTouch, MultiTouch; hidc_cap_list=SingleTouch/USB, MultiTouch/USB, Keyboard/USB; port=none\r\n";
 }
 
-/* M4/M14 SET_PARAMETER satirindan port, HIDC, MultiTouch ve Mouse secimini ayristir */
+/* M4/M14 SET_PARAMETER satirindan port, HIDC, MultiTouch, Mouse ve Keyboard secimini ayristir */
 static inline void kk_uibc_cap_coz(struct kk_uibc_durum *u, const char *val)
 {
 	const char *p;
+	size_t o = 0;
 
 	if (!u || !val)
 		return;
-	if (strstr(val, "MultiTouch"))
-		u->multitouch = 1;
+	for (size_t i = 0; val[i] && o + 1 < sizeof(u->m4_ham); i++) {
+		char ch = val[i];
+		if ((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+		    ch == '=' || ch == ';' || ch == ',' || ch == '/' || ch == '_' || ch == '-' || ch == ' ')
+			u->m4_ham[o++] = ch;
+	}
+	u->m4_ham[o] = '\0';
+
+	u->multitouch = strstr(val, "MultiTouch") ? 1 : 0;
 	if (strstr(val, "HIDC") && !strstr(val, "hidc_cap_list=none"))
 		u->hidc = 1;
 	else if (strstr(val, "input_category_list=HIDC"))
 		u->hidc = 1;
-	if (u->istendi == 3 || (strstr(val, "Mouse/USB") && !strstr(val, "MultiTouch") && !strstr(val, "SingleTouch")))
+	else
+		u->hidc = 0;
+
+	u->hidc_kbd = (u->hidc && strstr(val, "Keyboard/USB")) ? 1 : 0;
+	if (u->istendi == 3 || (u->hidc && strstr(val, "Mouse/USB") &&
+				!strstr(val, "MultiTouch") && !strstr(val, "SingleTouch")))
 		u->hidc_fare = 1;
+	else
+		u->hidc_fare = 0;
+
 	p = strstr(val, "port=");
 	if (p) {
 		unsigned pv = 0;
@@ -154,10 +196,12 @@ static inline int kk_uibc_esle_bolge(int tx, int ty, int yatay,
 		return 0;
 	rx = (uint32_t)(tx - (int)ox);
 	ry = (uint32_t)(ty - (int)oy);
-	if (yatay) {
-		/* 90° CW tersi: ry -> [src_x0 .. src_x0+src_cw), rx -> [src_y0+src_ch-1 .. src_y0] */
+	if (yatay == 1) {
 		x = src_x0 + (uint32_t)(((uint64_t)ry * src_cw) / out_h);
 		y = (src_y0 + src_ch - 1u) - (uint32_t)(((uint64_t)rx * src_ch) / out_w);
+	} else if (yatay == 2) {
+		x = (src_x0 + src_cw - 1u) - (uint32_t)(((uint64_t)ry * src_cw) / out_h);
+		y = src_y0 + (uint32_t)(((uint64_t)rx * src_ch) / out_w);
 	} else {
 		x = src_x0 + (uint32_t)(((uint64_t)rx * src_cw) / out_w);
 		y = src_y0 + (uint32_t)(((uint64_t)ry * src_ch) / out_h);
@@ -169,7 +213,6 @@ static inline int kk_uibc_esle_bolge(int tx, int ty, int yatay,
 	return 1;
 }
 
-/* Geriye donuk uyumlu sarmalayici (tam video karesi) */
 static inline int kk_uibc_esle(int tx, int ty, int yatay,
 			       uint32_t ox, uint32_t oy, uint32_t out_w, uint32_t out_h,
 			       int vid_w, int vid_h, uint16_t *vx, uint16_t *vy)
@@ -179,7 +222,7 @@ static inline int kk_uibc_esle(int tx, int ty, int yatay,
 				  vid_w, vid_h, vx, vy);
 }
 
-/* WFD v1.1 Bolum 4.11.2 GENERIC UIBC ikili paketi uret (Big-Endian). */
+/* WFD v1.1 Bolum 4.11.2 GENERIC UIBC dokunma paketi (Big-Endian). */
 static inline size_t kk_uibc_paket_uret(uint8_t *out, size_t max_out, uint8_t tip,
 					const struct kk_uibc_nokta *pts, unsigned n_ptr)
 {
@@ -213,11 +256,60 @@ static inline size_t kk_uibc_paket_uret(uint8_t *out, size_t max_out, uint8_t ti
 	return total_len;
 }
 
-/* Windows 10/11 uyumlu USB HID Digitizer MultiTouch (5 parmak, 0..32767) Report Descriptor.
- * Her parmak (6 B): [Confidence(1b)+TipSwitch(1b)+InRange(1b)+Pad(5b), ContactID(1B), X(2B LE), Y(2B LE)]
- * + Scan Time (2 B LE, 100 us) + Contact Count (1 B) -> Report ID 1 toplam 34 B.
- * + Feature Report ID 2: Contact Count Maximum (5).
- */
+/* WFD v1.1 Bolum 4.11.2 GENERIC KeyDown (0x03) / KeyUp (0x04) paketi (5B govde: rsv(1B)+k1(2B)+k2(2B)) */
+static inline size_t kk_uibc_genel_tus_paket(uint8_t *out, size_t max_out, uint8_t tip,
+					     uint16_t kod1, uint16_t kod2)
+{
+	size_t total = 4u + 3u + 5u;
+	if (!out || max_out < total)
+		return 0;
+	out[0] = 0x00u;
+	out[1] = KK_UIBC_CAT_GENERIC;
+	out[2] = (uint8_t)((total >> 8) & 0xffu);
+	out[3] = (uint8_t)(total & 0xffu);
+	out[4] = tip;
+	out[5] = 0x00u;
+	out[6] = 0x05u;
+	out[7] = 0x00u; /* reserved */
+	out[8] = (uint8_t)((kod1 >> 8) & 0xffu);
+	out[9] = (uint8_t)(kod1 & 0xffu);
+	out[10] = (uint8_t)((kod2 >> 8) & 0xffu);
+	out[11] = (uint8_t)(kod2 & 0xffu);
+	return total;
+}
+
+/* Feature Report'suz (tek yonlu WFD HIDC uyumlu) USB HID SingleTouch (5 B: flags + X + Y) */
+static const uint8_t kk_uibc_hid_st_desc[] = {
+	0x05, 0x0d,        /* Usage Page (Digitizers) */
+	0x09, 0x04,        /* Usage (Touch Screen) */
+	0xa1, 0x01,        /* Collection (Application) */
+	0x09, 0x22,        /*   Usage (Finger) */
+	0xa1, 0x02,        /*   Collection (Logical) */
+	0x09, 0x42,        /*     Usage (Tip Switch) */
+	0x09, 0x32,        /*     Usage (In Range) */
+	0x15, 0x00,        /*     Logical Minimum (0) */
+	0x25, 0x01,        /*     Logical Maximum (1) */
+	0x75, 0x01,        /*     Report Size (1) */
+	0x95, 0x02,        /*     Report Count (2) */
+	0x81, 0x02,        /*     Input (Data,Var,Abs) */
+	0x95, 0x06,        /*     Report Count (6) pad */
+	0x81, 0x03,        /*     Input (Const,Var,Abs) */
+	0x05, 0x01,        /*     Usage Page (Generic Desktop) */
+	0x09, 0x30,        /*     Usage (X) */
+	0x09, 0x31,        /*     Usage (Y) */
+	0x15, 0x00,        /*     Logical Minimum (0) */
+	0x26, 0xff, 0x7f,  /*     Logical Maximum (32767) */
+	0x35, 0x00,        /*     Physical Minimum (0) */
+	0x46, 0xff, 0x7f,  /*     Physical Maximum (32767) */
+	0x75, 0x10,        /*     Report Size (16) */
+	0x95, 0x02,        /*     Report Count (2) */
+	0x81, 0x02,        /*     Input (Data,Var,Abs) */
+	0xc0,              /*   End Collection */
+	0xc0               /* End Collection */
+};
+
+/* Feature Report'suz USB HID MultiTouch (5 parmak, Report ID 1 toplam 34 B;
+ * G159-A2: Feature Report ID 2 cikarildi — WFD HIDC GET_REPORT tasimadigi icin) */
 #define KK_HID_FINGER_DESC \
 	0x05, 0x0d,              /* Usage Page (Digitizers) */ \
 	0x09, 0x22,              /* Usage (Finger) */ \
@@ -241,7 +333,7 @@ static inline size_t kk_uibc_paket_uret(uint8_t *out, size_t max_out, uint8_t ti
 	0x15, 0x00,              /*   Logical Minimum (0) */ \
 	0x26, 0xff, 0x7f,        /*   Logical Maximum (32767) */ \
 	0x35, 0x00,              /*   Physical Minimum (0) */ \
-	0x55, 0x0e,              /*   Unit Exponent (-2: 0.01 cm = 0.1 mm) */ \
+	0x55, 0x0e,              /*   Unit Exponent (-2: 0.1 mm) */ \
 	0x65, 0x11,              /*   Unit (SI Lin: cm) */ \
 	0x75, 0x10,              /*   Report Size (16) */ \
 	0x95, 0x01,              /*   Report Count (1) */ \
@@ -264,28 +356,22 @@ static const uint8_t kk_uibc_hid_mt_desc[] = {
 	KK_HID_FINGER_DESC,
 	KK_HID_FINGER_DESC,
 	KK_HID_FINGER_DESC,
-	/* Scan Time (16-bit LE, 100 us birimi) */
 	0x05, 0x0d,
 	0x09, 0x56,        /*   Usage (Scan Time) */
-	0x55, 0x0c,        /*   Unit Exponent (-4: 100 us) */
-	0x66, 0x01, 0x10,  /*   Unit (SI Lin: Time s) */
+	0x55, 0x0c,
+	0x66, 0x01, 0x10,
 	0x15, 0x00,
 	0x27, 0xff, 0xff, 0x00, 0x00,
 	0x75, 0x10,
 	0x95, 0x01,
 	0x81, 0x02,
 	0x55, 0x00, 0x65, 0x00,
-	/* Contact Count */
 	0x09, 0x54,        /*   Usage (Contact Count) */
 	0x15, 0x00, 0x25, 0x05, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
-	/* Contact Count Maximum (Feature Report ID 2) */
-	0x85, 0x02,
-	0x09, 0x55,        /*   Usage (Contact Count Maximum) */
-	0x15, 0x00, 0x25, 0x05, 0x75, 0x08, 0x95, 0x01, 0xb1, 0x02,
 	0xc0               /* End Collection */
 };
 
-/* Yedek: USB HID Absolute Mouse / Pointer (5 B Input Report: buttons(1B) + X(2B LE) + Y(2B LE)) */
+/* USB HID Absolute Mouse / Pointer (5 B Input Report: buttons(1B) + X(2B LE) + Y(2B LE)) */
 static const uint8_t kk_uibc_hid_mouse_desc[] = {
 	0x05, 0x01,        /* Usage Page (Generic Desktop) */
 	0x09, 0x02,        /* Usage (Mouse) */
@@ -312,6 +398,33 @@ static const uint8_t kk_uibc_hid_mouse_desc[] = {
 	0x95, 0x02,        /*     Report Count (2) */
 	0x81, 0x02,        /*     Input (Data,Var,Abs) */
 	0xc0,              /*   End Collection */
+	0xc0               /* End Collection */
+};
+
+/* Standart 8 B USB HID Boot Keyboard Report Descriptor (G159-D sag yan panel kisayollari) */
+static const uint8_t kk_uibc_hid_kbd_desc[] = {
+	0x05, 0x01,        /* Usage Page (Generic Desktop) */
+	0x09, 0x06,        /* Usage (Keyboard) */
+	0xa1, 0x01,        /* Collection (Application) */
+	0x05, 0x07,        /*   Usage Page (Keyboard/Keypad) */
+	0x19, 0xe0,        /*   Usage Minimum (Left Control) */
+	0x29, 0xe7,        /*   Usage Maximum (Right GUI) */
+	0x15, 0x00,        /*   Logical Minimum (0) */
+	0x25, 0x01,        /*   Logical Maximum (1) */
+	0x75, 0x01,        /*   Report Size (1) */
+	0x95, 0x08,        /*   Report Count (8) */
+	0x81, 0x02,        /*   Input (Data,Var,Abs) — Modifier byte */
+	0x95, 0x01,        /*   Report Count (1) */
+	0x75, 0x08,        /*   Report Size (8) */
+	0x81, 0x03,        /*   Input (Const) — Reserved byte */
+	0x95, 0x06,        /*   Report Count (6) */
+	0x75, 0x08,        /*   Report Size (8) */
+	0x15, 0x00,        /*   Logical Minimum (0) */
+	0x25, 0x65,        /*   Logical Maximum (101) */
+	0x05, 0x07,        /*   Usage Page (Keyboard/Keypad) */
+	0x19, 0x00,        /*   Usage Minimum (0) */
+	0x29, 0x65,        /*   Usage Maximum (101) */
+	0x81, 0x00,        /*   Input (Data,Array) — 6 keycodes */
 	0xc0               /* End Collection */
 };
 
@@ -360,24 +473,96 @@ static inline int kk_uibc_hidc_desc_gonder(struct kk_uibc_durum *u, kk_uibc_tx_c
 	uint8_t hid_tip;
 	const uint8_t *desc;
 	size_t desc_len, dlen;
+	int ret = 0;
 
-	if (!u || !cb || !u->hidc || u->hidc_desc_gitti)
+	if (!u || !cb || !u->hidc)
 		return 0;
-	if (u->hidc_fare) {
-		hid_tip = KK_UIBC_HIDC_TIP_MOUSE;
-		desc = kk_uibc_hid_mouse_desc;
-		desc_len = sizeof(kk_uibc_hid_mouse_desc);
-	} else {
-		hid_tip = u->multitouch ? KK_UIBC_HIDC_TIP_MT : KK_UIBC_HIDC_TIP_ST;
-		desc = kk_uibc_hid_mt_desc;
-		desc_len = sizeof(kk_uibc_hid_mt_desc);
+	if (!u->hidc_desc_gitti) {
+		if (u->hidc_fare) {
+			hid_tip = KK_UIBC_HIDC_TIP_MOUSE;
+			desc = kk_uibc_hid_mouse_desc;
+			desc_len = sizeof(kk_uibc_hid_mouse_desc);
+		} else if (u->multitouch) {
+			hid_tip = KK_UIBC_HIDC_TIP_MT;
+			desc = kk_uibc_hid_mt_desc;
+			desc_len = sizeof(kk_uibc_hid_mt_desc);
+		} else {
+			hid_tip = KK_UIBC_HIDC_TIP_ST;
+			desc = kk_uibc_hid_st_desc;
+			desc_len = sizeof(kk_uibc_hid_st_desc);
+		}
+		dlen = kk_uibc_hidc_sar(dpkt, sizeof(dpkt), hid_tip, KK_UIBC_HIDC_USG_DESC, desc, desc_len);
+		if (dlen > 0 && cb(dpkt, dlen, ctx) == 0) {
+			u->hidc_desc_gitti = 1;
+			ret = 1;
+		} else {
+			return -1;
+		}
 	}
-	dlen = kk_uibc_hidc_sar(dpkt, sizeof(dpkt), hid_tip, KK_UIBC_HIDC_USG_DESC, desc, desc_len);
-	if (dlen > 0 && cb(dpkt, dlen, ctx) == 0) {
-		u->hidc_desc_gitti = 1;
-		return 1;
+	if (u->hidc_kbd && !u->hidc_kbd_desc_gitti) {
+		dlen = kk_uibc_hidc_sar(dpkt, sizeof(dpkt), KK_UIBC_HIDC_TIP_KBD, KK_UIBC_HIDC_USG_DESC,
+					kk_uibc_hid_kbd_desc, sizeof(kk_uibc_hid_kbd_desc));
+		if (dlen > 0 && cb(dpkt, dlen, ctx) == 0)
+			u->hidc_kbd_desc_gitti = 1;
 	}
-	return -1;
+	return ret;
+}
+
+/* G159-D: Klavye kisayolu gonder (HIDC Boot Keyboard veya WFD GENERIC KeyDown+KeyUp).
+ * mod: USB HID modifier biti (0x01=LCtrl, 0x04=LAlt, 0x08=LGui)
+ * hid_key: USB HID Usage ID (0x00=yalniz modifier, 0x06='c', 0x19='v', 0x12='o', 0x2b=Tab)
+ * gen_k1/gen_k2: GENERIC fallback 16-bit ASCII/tus kodlari
+ */
+static inline int kk_uibc_klavye_tus(struct kk_uibc_durum *u, uint8_t mod, uint8_t hid_key,
+				     uint16_t gen_k1, uint16_t gen_k2,
+				     kk_uibc_tx_cb cb, void *ctx)
+{
+	if (!u || !cb || !u->etkin || u->tcp_fd < 0 || u->baglaniyor)
+		return -1;
+	if (u->hidc) {
+		uint8_t rpt[8], pkt[32];
+		size_t plen;
+		if (!u->hidc_kbd_desc_gitti) {
+			uint8_t dpkt[128];
+			size_t dl = kk_uibc_hidc_sar(dpkt, sizeof(dpkt), KK_UIBC_HIDC_TIP_KBD,
+						     KK_UIBC_HIDC_USG_DESC, kk_uibc_hid_kbd_desc,
+						     sizeof(kk_uibc_hid_kbd_desc));
+			if (dl > 0 && cb(dpkt, dl, ctx) == 0)
+				u->hidc_kbd_desc_gitti = 1;
+		}
+		memset(rpt, 0, sizeof(rpt));
+		rpt[0] = mod;
+		rpt[2] = hid_key;
+		plen = kk_uibc_hidc_sar(pkt, sizeof(pkt), KK_UIBC_HIDC_TIP_KBD,
+					KK_UIBC_HIDC_USG_RPT, rpt, sizeof(rpt));
+		if (!plen || cb(pkt, plen, ctx) != 0) {
+			u->tx_hata++;
+			return -1;
+		}
+		memset(rpt, 0, sizeof(rpt));
+		plen = kk_uibc_hidc_sar(pkt, sizeof(pkt), KK_UIBC_HIDC_TIP_KBD,
+					KK_UIBC_HIDC_USG_RPT, rpt, sizeof(rpt));
+		if (!plen || cb(pkt, plen, ctx) != 0) {
+			u->tx_hata++;
+			return -1;
+		}
+		u->tx_key++;
+		return 0;
+	}
+	/* WFD GENERIC KeyDown + KeyUp */
+	uint8_t pkt[32];
+	size_t plen = kk_uibc_genel_tus_paket(pkt, sizeof(pkt), KK_UIBC_TIP_KEY_DOWN, gen_k1, gen_k2);
+	if (!plen || cb(pkt, plen, ctx) != 0) {
+		u->tx_hata++;
+		return -1;
+	}
+	plen = kk_uibc_genel_tus_paket(pkt, sizeof(pkt), KK_UIBC_TIP_KEY_UP, gen_k1, gen_k2);
+	if (!plen || cb(pkt, plen, ctx) != 0) {
+		u->tx_hata++;
+		return -1;
+	}
+	u->tx_key++;
+	return 0;
 }
 
 /* Linux input_event (EV_ABS / EV_SYN) besle; kirpma dikdortgeni ile UIBC paketi uret */
@@ -461,7 +646,7 @@ static inline void kk_uibc_ev_besle_bolge(struct kk_uibc_durum *u, const struct 
 			uint16_t hx = (uint16_t)(((uint32_t)pts[0].x * 32767u) / (uint32_t)(vid_w > 1 ? vid_w - 1 : 1));
 			uint16_t hy = (uint16_t)(((uint32_t)pts[0].y * 32767u) / (uint32_t)(vid_h > 1 ? vid_h - 1 : 1));
 			uint8_t rpt[5];
-			rpt[0] = pt_aktif[0] ? 0x01u : 0x00u; /* Sol tus: basili / birak */
+			rpt[0] = pt_aktif[0] ? 0x01u : 0x00u;
 			rpt[1] = (uint8_t)(hx & 0xffu);
 			rpt[2] = (uint8_t)((hx >> 8) & 0xffu);
 			rpt[3] = (uint8_t)(hy & 0xffu);
@@ -481,7 +666,31 @@ static inline void kk_uibc_ev_besle_bolge(struct kk_uibc_durum *u, const struct 
 			return;
 		}
 
-		uint8_t hid_tip = u->multitouch ? KK_UIBC_HIDC_TIP_MT : KK_UIBC_HIDC_TIP_ST;
+		if (!u->multitouch) {
+			/* SingleTouch/USB (5 B, Feature'suz) */
+			uint16_t hx = (uint16_t)(((uint32_t)pts[0].x * 32767u) / (uint32_t)(vid_w > 1 ? vid_w - 1 : 1));
+			uint16_t hy = (uint16_t)(((uint32_t)pts[0].y * 32767u) / (uint32_t)(vid_h > 1 ? vid_h - 1 : 1));
+			uint8_t rpt[5];
+			rpt[0] = pt_aktif[0] ? 0x03u : 0x00u; /* TipSwitch(b0)+InRange(b1) */
+			rpt[1] = (uint8_t)(hx & 0xffu);
+			rpt[2] = (uint8_t)((hx >> 8) & 0xffu);
+			rpt[3] = (uint8_t)(hy & 0xffu);
+			rpt[4] = (uint8_t)((hy >> 8) & 0xffu);
+			uint8_t pkt[32];
+			size_t plen = kk_uibc_hidc_sar(pkt, sizeof(pkt), KK_UIBC_HIDC_TIP_ST,
+						       KK_UIBC_HIDC_USG_RPT, rpt, sizeof(rpt));
+			if (plen > 0) {
+				if (cb(pkt, plen, ctx) == 0) {
+					if (tip == KK_UIBC_TIP_DOWN) u->tx_down++;
+					else if (tip == KK_UIBC_TIP_UP) u->tx_up++;
+					else u->tx_move++;
+				} else {
+					u->tx_hata++;
+				}
+			}
+			return;
+		}
+
 		uint8_t rpt[34];
 		memset(rpt, 0, sizeof(rpt));
 		rpt[0] = 0x01u; /* Report ID 1 */
@@ -489,7 +698,6 @@ static inline void kk_uibc_ev_besle_bolge(struct kk_uibc_durum *u, const struct 
 			uint16_t hx = (uint16_t)(((uint32_t)pts[i].x * 32767u) / (uint32_t)(vid_w > 1 ? vid_w - 1 : 1));
 			uint16_t hy = (uint16_t)(((uint32_t)pts[i].y * 32767u) / (uint32_t)(vid_h > 1 ? vid_h - 1 : 1));
 			size_t o = 1u + i * 6u;
-			/* b0=Confidence(1), b1=TipSwitch, b2=InRange */
 			rpt[o + 0] = pt_aktif[i] ? 0x07u : 0x01u;
 			rpt[o + 1] = pts[i].id;
 			rpt[o + 2] = (uint8_t)(hx & 0xffu);
@@ -502,7 +710,8 @@ static inline void kk_uibc_ev_besle_bolge(struct kk_uibc_durum *u, const struct 
 		rpt[32] = (uint8_t)((stime >> 8) & 0xffu);
 		rpt[33] = (uint8_t)n_ptr;
 		uint8_t pkt[64];
-		size_t plen = kk_uibc_hidc_sar(pkt, sizeof(pkt), hid_tip, KK_UIBC_HIDC_USG_RPT, rpt, sizeof(rpt));
+		size_t plen = kk_uibc_hidc_sar(pkt, sizeof(pkt), KK_UIBC_HIDC_TIP_MT,
+					       KK_UIBC_HIDC_USG_RPT, rpt, sizeof(rpt));
 		if (plen > 0) {
 			if (cb(pkt, plen, ctx) == 0) {
 				if (tip == KK_UIBC_TIP_DOWN) u->tx_down++;

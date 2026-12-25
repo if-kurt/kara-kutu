@@ -27,6 +27,7 @@
 #include "kk_h264_dec.h"
 #include "kk_imlec.h"
 #include "kk_fb_sunum.h"
+#include "kk_yan_panel.h"
 
 /* Minimal GBM/EGL/GLES2 sabitleri (dis baslik gerekmez) */
 #define KK_GBM_FMT_XRGB8888	0x34325258u
@@ -97,6 +98,7 @@ struct kk_gpu_sunum {
 
 	/* Geometri (UIBC eslemesi icin kk_fb_sunum ile ayni alanlar) */
 	int son_sw, son_sh;
+	int son_yatay;
 	enum kk_pix_fmt son_fmt;
 	enum kk_olcek_kip son_olcek;
 	uint32_t src_x0, src_y0, src_cw, src_ch;
@@ -189,9 +191,11 @@ struct kk_gpu_sunum {
 	unsigned prog_nv12;
 	unsigned prog_cur;
 	unsigned tex_y, tex_u, tex_v, tex_cur;
+	unsigned tex_yp_sol, tex_yp_sag;
 	int tex_w, tex_h;
 	enum kk_pix_fmt tex_fmt;
 	unsigned long cur_nesil;
+	unsigned long yp_nesil;
 	uint32_t cur_w, cur_h;
 	int video_var;
 };
@@ -288,35 +292,60 @@ static inline unsigned kk_gpu_prog_derle(struct kk_gpu_sunum *g, const char *vs_
 	return pr;
 }
 
+static inline void kk_gpu_orig_geri(struct kk_gpu_sunum *g)
+{
+	if (!g || g->drm_fd < 0)
+		return;
+	kk_gpu_flip_bekle(g, NULL);
+	if (g->crtc_kuruldu && g->orig_fb_id) {
+		struct drm_mode_crtc_page_flip pf;
+		memset(&pf, 0, sizeof(pf));
+		pf.crtc_id = g->crtc_id;
+		pf.fb_id = g->orig_fb_id;
+		pf.flags = DRM_MODE_PAGE_FLIP_EVENT;
+		if (ioctl(g->drm_fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0) {
+			g->flip_bekliyor = 1;
+			kk_gpu_flip_bekle(g, NULL);
+		} else {
+			struct drm_mode_crtc crtc;
+			memset(&crtc, 0, sizeof(crtc));
+			crtc.crtc_id = g->crtc_id;
+			if (ioctl(g->drm_fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0) {
+				struct drm_mode_card_res res;
+				uint32_t conns[8];
+				memset(&res, 0, sizeof(res));
+				res.connector_id_ptr = (uint64_t)(uintptr_t)conns;
+				res.count_connectors = 8;
+				if (ioctl(g->drm_fd, DRM_IOCTL_MODE_GETRESOURCES, &res) == 0 && res.count_connectors > 0) {
+					crtc.fb_id = g->orig_fb_id;
+					crtc.set_connectors_ptr = (uint64_t)(uintptr_t)&conns[0];
+					crtc.count_connectors = 1;
+					(void)ioctl(g->drm_fd, DRM_IOCTL_MODE_SETCRTC, &crtc);
+				}
+			}
+		}
+		g->crtc_kuruldu = 0;
+	}
+	g->video_var = 0;
+	if (g->curr_bo && g->gbm_surf) {
+		g->gbm_surface_release_buffer(g->gbm_surf, g->curr_bo);
+		g->curr_bo = NULL;
+	}
+}
+
 static inline void kk_gpu_kapat(struct kk_gpu_sunum *g)
 {
 	if (!g)
 		return;
-	if (g->drm_fd >= 0) {
-		kk_gpu_flip_bekle(g, NULL);
-		if (g->crtc_kuruldu && g->orig_fb_id) {
-			struct drm_mode_crtc_page_flip pf;
-			memset(&pf, 0, sizeof(pf));
-			pf.crtc_id = g->crtc_id;
-			pf.fb_id = g->orig_fb_id;
-			pf.flags = DRM_MODE_PAGE_FLIP_EVENT;
-			if (ioctl(g->drm_fd, DRM_IOCTL_MODE_PAGE_FLIP, &pf) == 0) {
-				g->flip_bekliyor = 1;
-				kk_gpu_flip_bekle(g, NULL);
-			}
-			g->crtc_kuruldu = 0;
-		}
-		if (g->curr_bo && g->gbm_surf) {
-			g->gbm_surface_release_buffer(g->gbm_surf, g->curr_bo);
-			g->curr_bo = NULL;
-		}
-	}
+	kk_gpu_orig_geri(g);
 	if (g->egl_dpy && g->eglMakeCurrent) {
 		if (g->egl_ctx) {
 			if (g->tex_y) g->glDeleteTextures(1, &g->tex_y);
 			if (g->tex_u) g->glDeleteTextures(1, &g->tex_u);
 			if (g->tex_v) g->glDeleteTextures(1, &g->tex_v);
 			if (g->tex_cur) g->glDeleteTextures(1, &g->tex_cur);
+			if (g->tex_yp_sol) g->glDeleteTextures(1, &g->tex_yp_sol);
+			if (g->tex_yp_sag) g->glDeleteTextures(1, &g->tex_yp_sag);
 			if (g->prog_i420) g->glDeleteProgram(g->prog_i420);
 			if (g->prog_nv12) g->glDeleteProgram(g->prog_nv12);
 			if (g->prog_cur) g->glDeleteProgram(g->prog_cur);
@@ -341,7 +370,8 @@ static inline int kk_gpu_ac(struct kk_gpu_sunum *g, int yatay, enum kk_olcek_kip
 	const char *adim = "env";
 	memset(g, 0, sizeof(*g));
 	g->drm_fd = -1;
-	g->yatay = yatay ? 1 : 0;
+	g->yatay = (yatay == 2) ? 2 : (yatay ? 1 : 0);
+	g->son_yatay = -1;
 	g->olcek = olcek;
 
 	if (getenv("KK_FB_SINAMA") || getenv("KK_FB"))
@@ -573,10 +603,11 @@ static inline int kk_gpu_ac(struct kk_gpu_sunum *g, int yatay, enum kk_olcek_kip
 	g->glUseProgram(g->prog_cur);
 	g->glUniform1i(g->glGetUniformLocation(g->prog_cur, "uCur"), 0);
 
-	unsigned t[4] = { 0, 0, 0, 0 };
-	g->glGenTextures(4, t);
+	unsigned t[6] = { 0, 0, 0, 0, 0, 0 };
+	g->glGenTextures(6, t);
 	g->tex_y = t[0]; g->tex_u = t[1]; g->tex_v = t[2]; g->tex_cur = t[3];
-	for (int i = 0; i < 4; i++) {
+	g->tex_yp_sol = t[4]; g->tex_yp_sag = t[5];
+	for (int i = 0; i < 6; i++) {
 		g->glBindTexture(KK_GL_TEXTURE_2D, t[i]);
 		g->glTexParameteri(KK_GL_TEXTURE_2D, KK_GL_TEXTURE_MIN_FILT, KK_GL_LINEAR);
 		g->glTexParameteri(KK_GL_TEXTURE_2D, KK_GL_TEXTURE_MAG_FILT, KK_GL_LINEAR);
@@ -655,6 +686,7 @@ static inline void kk_gpu_geometri_kur(struct kk_gpu_sunum *g, int sw, int sh)
 	g->src_x0 = src_x0; g->src_y0 = src_y0;
 	g->src_cw = src_cw; g->src_ch = src_ch;
 	g->son_sw = sw; g->son_sh = sh;
+	g->son_yatay = g->yatay;
 	g->son_olcek = g->olcek;
 }
 
@@ -688,8 +720,39 @@ static inline void kk_gpu_sunum_bitir(struct kk_gpu_sunum *g, unsigned long long
 	}
 }
 
-static inline void kk_gpu_sahne_ciz(struct kk_gpu_sunum *g, const struct kk_imlec_goruntu *im,
-				    unsigned long long *vbl_us)
+static inline void kk_gpu_yp_dortgen(struct kk_gpu_sunum *g, unsigned tex,
+				     float ex0, float ey0, float ex1, float ey1, int yatay)
+{
+	float p[8] = {
+		2.0f * ex0 / (float)g->w - 1.0f, 1.0f - 2.0f * ey0 / (float)g->h,
+		2.0f * ex1 / (float)g->w - 1.0f, 1.0f - 2.0f * ey0 / (float)g->h,
+		2.0f * ex0 / (float)g->w - 1.0f, 1.0f - 2.0f * ey1 / (float)g->h,
+		2.0f * ex1 / (float)g->w - 1.0f, 1.0f - 2.0f * ey1 / (float)g->h
+	};
+	float uv[8];
+	if (yatay == 1) {
+		/* 90° CW: uy=0 (ust) -> ex1, uy=1 (alt) -> ex0; ux=0 (sol) -> ey0, ux=1 (sag) -> ey1 */
+		uv[0] = 0.0f; uv[1] = 1.0f;
+		uv[2] = 0.0f; uv[3] = 0.0f;
+		uv[4] = 1.0f; uv[5] = 1.0f;
+		uv[6] = 1.0f; uv[7] = 0.0f;
+	} else {
+		/* 270° CW: uy=0 (ust) -> ex0, uy=1 (alt) -> ex1; ux=0 (sol) -> ey1, ux=1 (sag) -> ey0 */
+		uv[0] = 1.0f; uv[1] = 0.0f;
+		uv[2] = 1.0f; uv[3] = 1.0f;
+		uv[4] = 0.0f; uv[5] = 0.0f;
+		uv[6] = 0.0f; uv[7] = 1.0f;
+	}
+	g->glUseProgram(g->prog_cur);
+	g->glActiveTexture(KK_GL_TEXTURE0);
+	g->glBindTexture(KK_GL_TEXTURE_2D, tex);
+	g->glVertexAttribPointer(0, 2, KK_GL_FLOAT, 0, 0, p);
+	g->glVertexAttribPointer(1, 2, KK_GL_FLOAT, 0, 0, uv);
+	g->glDrawArrays(KK_GL_TRIANGLE_STRIP, 0, 4);
+}
+
+static inline void kk_gpu_sahne_ciz_yp(struct kk_gpu_sunum *g, const struct kk_imlec_goruntu *im,
+				       const struct kk_yp_durum *yp, unsigned long long *vbl_us)
 {
 	if (!g || !g->aktif || !g->video_var || g->son_sw <= 0 || g->son_sh <= 0)
 		return;
@@ -706,12 +769,18 @@ static inline void kk_gpu_sahne_ciz(struct kk_gpu_sunum *g, const struct kk_imle
 
 	float pos[8] = { xL, yT,  xR, yT,  xL, yB,  xR, yB };
 	float uv[8];
-	if (g->yatay) {
-		/* 90° CW: ekran ust->alt = video u0->u1, ekran sol->sag = video v1->v0 */
+	if (g->yatay == 1) {
+		/* 90° CW (kablo sagda / dikeye cevrilmis monitor): ust->alt = u0->u1, sol->sag = v1->v0 */
 		uv[0] = u0; uv[1] = v1;
 		uv[2] = u0; uv[3] = v0;
 		uv[4] = u1; uv[5] = v1;
 		uv[6] = u1; uv[7] = v0;
+	} else if (g->yatay == 2) {
+		/* 270° CW / 90° CCW (kablo solda): ust->alt = u1->u0, sol->sag = v0->v1 */
+		uv[0] = u1; uv[1] = v0;
+		uv[2] = u1; uv[3] = v1;
+		uv[4] = u0; uv[5] = v0;
+		uv[6] = u0; uv[7] = v1;
 	} else {
 		uv[0] = u0; uv[1] = v0;
 		uv[2] = u1; uv[3] = v0;
@@ -755,7 +824,7 @@ static inline void kk_gpu_sahne_ciz(struct kk_gpu_sunum *g, const struct kk_imle
 		float sx1 = sx0 + (float)im->w, sy1 = sy0 + (float)im->h;
 		float ex0, ex1, ey0, ey1;
 		float cuv[8];
-		if (g->yatay) {
+		if (g->yatay == 1) {
 			ey0 = (float)g->oy + ((sx0 - cx0) / cw) * (float)g->out_h;
 			ey1 = (float)g->oy + ((sx1 - cx0) / cw) * (float)g->out_h;
 			ex0 = (float)g->ox + (((cy0 + ch) - sy1) / ch) * (float)g->out_w;
@@ -764,6 +833,15 @@ static inline void kk_gpu_sahne_ciz(struct kk_gpu_sunum *g, const struct kk_imle
 			cuv[2] = 0.0f; cuv[3] = 0.0f;
 			cuv[4] = 1.0f; cuv[5] = 1.0f;
 			cuv[6] = 1.0f; cuv[7] = 0.0f;
+		} else if (g->yatay == 2) {
+			ey0 = (float)g->oy + (((cx0 + cw) - sx1) / cw) * (float)g->out_h;
+			ey1 = (float)g->oy + (((cx0 + cw) - sx0) / cw) * (float)g->out_h;
+			ex0 = (float)g->ox + ((sy0 - cy0) / ch) * (float)g->out_w;
+			ex1 = (float)g->ox + ((sy1 - cy0) / ch) * (float)g->out_w;
+			cuv[0] = 1.0f; cuv[1] = 0.0f;
+			cuv[2] = 1.0f; cuv[3] = 1.0f;
+			cuv[4] = 0.0f; cuv[5] = 0.0f;
+			cuv[6] = 0.0f; cuv[7] = 1.0f;
 		} else {
 			ex0 = (float)g->ox + ((sx0 - cx0) / cw) * (float)g->out_w;
 			ex1 = (float)g->ox + ((sx1 - cx0) / cw) * (float)g->out_w;
@@ -791,17 +869,51 @@ static inline void kk_gpu_sahne_ciz(struct kk_gpu_sunum *g, const struct kk_imle
 		g->glDisable(KK_GL_BLEND);
 	}
 
+	/* G159-D: Sigdir kipinde yan paneller (1 Hz doku yukleme, 2 GPU cizim cagrisi) */
+	if (yp && yp->gorunur && g->olcek == KK_OLCEK_SIGDIR && g->yatay && g->oy >= 100u) {
+		if (yp->surum != g->yp_nesil) {
+			g->glActiveTexture(KK_GL_TEXTURE0);
+			g->glPixelStorei(KK_GL_UNPACK_ROW_LEN, 0);
+			g->glBindTexture(KK_GL_TEXTURE_2D, g->tex_yp_sol);
+			g->glTexImage2D(KK_GL_TEXTURE_2D, 0, KK_GL_RGBA, (int)KK_YP_W, (int)KK_YP_H, 0,
+					KK_GL_RGBA, KK_GL_UNSIGNED_BYTE, yp->sol_px);
+			g->glBindTexture(KK_GL_TEXTURE_2D, g->tex_yp_sag);
+			g->glTexImage2D(KK_GL_TEXTURE_2D, 0, KK_GL_RGBA, (int)KK_YP_W, (int)KK_YP_H, 0,
+					KK_GL_RGBA, KK_GL_UNSIGNED_BYTE, yp->sag_px);
+			g->yp_nesil = yp->surum;
+		}
+		float x0 = (float)KK_YP_X0;
+		float x1 = (float)(KK_YP_X0 + KK_YP_H);
+		float uy0 = (float)KK_YP_UST_Y0, uy1 = (float)(KK_YP_UST_Y0 + KK_YP_W);
+		float ay0 = (float)KK_YP_ALT_Y0, ay1 = (float)(KK_YP_ALT_Y0 + KK_YP_W);
+		g->glDisable(KK_GL_BLEND);
+		if (g->yatay == 1) {
+			kk_gpu_yp_dortgen(g, g->tex_yp_sol, x0, uy0, x1, uy1, 1);
+			kk_gpu_yp_dortgen(g, g->tex_yp_sag, x0, ay0, x1, ay1, 1);
+		} else {
+			kk_gpu_yp_dortgen(g, g->tex_yp_sol, x0, ay0, x1, ay1, 2);
+			kk_gpu_yp_dortgen(g, g->tex_yp_sag, x0, uy0, x1, uy1, 2);
+		}
+	}
+
 	kk_gpu_sunum_bitir(g, vbl_us);
 }
 
-static inline void kk_gpu_ciz_imlecli(struct kk_gpu_sunum *g, const struct kk_yuv_kare *k,
-				      const struct kk_imlec_goruntu *im,
-				      unsigned long long *vbl_us)
+static inline void kk_gpu_sahne_ciz(struct kk_gpu_sunum *g, const struct kk_imlec_goruntu *im,
+				    unsigned long long *vbl_us)
+{
+	kk_gpu_sahne_ciz_yp(g, im, NULL, vbl_us);
+}
+
+static inline void kk_gpu_ciz_imlecli_yp(struct kk_gpu_sunum *g, const struct kk_yuv_kare *k,
+					 const struct kk_imlec_goruntu *im,
+					 const struct kk_yp_durum *yp,
+					 unsigned long long *vbl_us)
 {
 	if (!g || !g->aktif || !k || k->w <= 0 || k->h <= 0)
 		return;
 	int panel_deg = (g->olcek == KK_OLCEK_PANEL) ? kk_panel_serit_tara(&g->panel, k) : 0;
-	if (panel_deg || k->w != g->son_sw || k->h != g->son_sh || g->olcek != g->son_olcek)
+	if (panel_deg || k->w != g->son_sw || k->h != g->son_sh || g->olcek != g->son_olcek || g->yatay != g->son_yatay)
 		kk_gpu_geometri_kur(g, k->w, k->h);
 
 	int yeni_doku = (k->w != g->tex_w || k->h != g->tex_h || k->fmt != g->tex_fmt);
@@ -857,7 +969,14 @@ static inline void kk_gpu_ciz_imlecli(struct kk_gpu_sunum *g, const struct kk_yu
 	g->son_fmt = k->fmt;
 	g->video_var = 1;
 
-	kk_gpu_sahne_ciz(g, im, vbl_us);
+	kk_gpu_sahne_ciz_yp(g, im, yp, vbl_us);
+}
+
+static inline void kk_gpu_ciz_imlecli(struct kk_gpu_sunum *g, const struct kk_yuv_kare *k,
+				      const struct kk_imlec_goruntu *im,
+				      unsigned long long *vbl_us)
+{
+	kk_gpu_ciz_imlecli_yp(g, k, im, NULL, vbl_us);
 }
 
 #endif /* KK_GPU_SUNUM_H */
