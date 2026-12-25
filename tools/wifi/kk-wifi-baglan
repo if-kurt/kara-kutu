@@ -1,0 +1,207 @@
+#!/bin/sh
+# Kara Kutu G156-F: Guvenli Wi-Fi sec-baglan yoneticisi.
+# - Sifre YALNIZ stdin'den okunur (argv, ps, gunluk ve ekranda ASLA yer almaz).
+# - 60 sn guvenlik agi: yeni agda IP + varsayilan ag gecidi yoksa onceki aga ve ag profiline doner.
+# - Statik adres yalniz ev aginda (ev ag adi sha256 eslesmesi); diger aglarda DHCP.
+# - Islem sirasinda /run/kk-wifi/bekci.kapali birakir (kk-wifi-bekci3 ile cakismaz), cikista siler.
+set -u
+export LC_ALL=C
+
+RUN_DIR=${KK_WB_RUN:-/run/kk-wifi}
+CONF_DIR=${KK_WB_KOK:-/var/lib/kk-kok}
+WPA_CONF=${KK_WB_WPA_CONF:-/etc/wpa_supplicant/wpa_supplicant-wlan0.conf}
+NET_STATIK=${KK_WB_NET_STATIK:-/etc/systemd/network/18-kk-wifi-statik.network}
+NET_STATIK_YEDEK="${NET_STATIK}.ev"
+EV_HASH_F=${KK_WB_EV_HASH:-$CONF_DIR/wifi-ev-ssid.sha256}
+WPA_CTRL=${KK_WB_WPA_CTRL:-/run/wpa_supplicant}
+IFACE=${KK_WB_IFACE:-wlan0}
+BEKCI_KAPALI="$RUN_DIR/bekci.kapali"
+DURUM_F="$RUN_DIR/baglan-durum"
+BEKLE_SN=${KK_WB_BEKLE_SN:-60}
+
+WPA_CLI=${KK_WB_WPA_CLI:-wpa_cli}
+WPA_PASS=${KK_WB_WPA_PASS:-wpa_passphrase}
+NETCTL=${KK_WB_NETCTL:-networkctl}
+IP_BIN=${KK_WB_IP:-ip}
+
+durum_yaz() {
+	mkdir -p "$RUN_DIR" 2>/dev/null || true
+	printf 'durum=%s mesaj=%s\n' "$1" "$2" > "$DURUM_F.tmp.$$" && mv -f "$DURUM_F.tmp.$$" "$DURUM_F"
+}
+
+ssid_hash() {
+	printf '%s' "$1" | sha256sum | cut -d' ' -f1
+}
+
+# Ilk calistirmada mevcut wpa_supplicant-wlan0.conf'taki ilk agi ev agi hash'i olarak kaydet (duz SSID yazilmaz)
+ev_hash_hazirla() {
+	if [ -f "$EV_HASH_F" ]; then
+		tr -d ' \r\n' < "$EV_HASH_F"
+		return 0
+	fi
+	if [ -f "$WPA_CONF" ]; then
+		cur_ssid=$(awk -F'"' '$1 ~ /^[[:space:]]*ssid=$/ { print $2; exit }' "$WPA_CONF" 2>/dev/null || true)
+		if [ -n "$cur_ssid" ]; then
+			h=$(ssid_hash "$cur_ssid")
+			mkdir -p "$CONF_DIR" 2>/dev/null || true
+			printf '%s\n' "$h" > "$EV_HASH_F.tmp.$$" && mv -f "$EV_HASH_F.tmp.$$" "$EV_HASH_F"
+			chmod 0600 "$EV_HASH_F" 2>/dev/null || true
+			printf '%s' "$h"
+			return 0
+		fi
+	fi
+	printf ''
+}
+
+ag_hazir_mi() {
+	st=$("$WPA_CLI" -p "$WPA_CTRL" -i "$IFACE" status 2>/dev/null | awk -F= '/^wpa_state=/ {print $2; exit}')
+	[ "$st" = "COMPLETED" ] || return 1
+	"$IP_BIN" -4 addr show dev "$IFACE" 2>/dev/null | grep -q 'inet ' || return 1
+	"$IP_BIN" -4 route show dev "$IFACE" 2>/dev/null | grep -q '^default via ' || return 1
+	return 0
+}
+
+statik_uygula() {
+	# $1: 1=ev agi (statik acik), 0=diger ag (DHCP)
+	if [ "$1" = "1" ]; then
+		if [ ! -f "$NET_STATIK" ] && [ -f "$NET_STATIK_YEDEK" ]; then
+			mv -f "$NET_STATIK_YEDEK" "$NET_STATIK"
+		fi
+	else
+		if [ -f "$NET_STATIK" ]; then
+			mv -f "$NET_STATIK" "$NET_STATIK_YEDEK"
+		fi
+	fi
+	"$NETCTL" reload >/dev/null 2>&1 || true
+	"$NETCTL" reconfigure "$IFACE" >/dev/null 2>&1 || true
+}
+
+baglan_is() {
+	SSID=$1
+	if [ -z "$SSID" ] || [ "${#SSID}" -gt 32 ] || printf '%s' "$SSID" | grep -q '[[:cntrl:]"\\]'; then
+		durum_yaz hata "gecersiz_ssid"
+		exit 64
+	fi
+	# Sifreyi yalniz stdin'den oku (argv/gunlukte asla yok)
+	PSK=""
+	IFS= read -r PSK || true
+	if [ -n "$PSK" ] && { [ "${#PSK}" -lt 8 ] || [ "${#PSK}" -gt 63 ]; }; then
+		PSK=""
+		durum_yaz hata "sifre_8_63_karakter"
+		exit 64
+	fi
+
+	mkdir -p "$RUN_DIR" 2>/dev/null || true
+	YEDEK_WPA="$RUN_DIR/onceki-wpa.$$"
+	YEDEK_STATIK=0
+	[ -f "$NET_STATIK" ] && YEDEK_STATIK=1
+	if [ -f "$WPA_CONF" ]; then
+		cp -p "$WPA_CONF" "$YEDEK_WPA"
+		chmod 0600 "$YEDEK_WPA"
+	else
+		: > "$YEDEK_WPA"
+		chmod 0600 "$YEDEK_WPA"
+	fi
+
+	# kk-wifi-bekci3 ile cakismayi onle
+	printf 'kk-wifi-baglan %s\n' "$$" > "$BEKCI_KAPALI"
+	temizle() {
+		PSK=""
+		unset PSK
+		rm -f "$BEKCI_KAPALI" "$YEDEK_WPA" "$RUN_DIR/yeni-wpa.$$" 2>/dev/null || true
+	}
+	trap temizle EXIT INT TERM
+
+	durum_yaz baglaniyor "baglaniyor"
+
+	EV_H=$(ev_hash_hazirla)
+	YENI_H=$(ssid_hash "$SSID")
+	EV_MI=0
+	if [ -n "$EV_H" ] && [ "$EV_H" = "$YENI_H" ]; then
+		EV_MI=1
+	fi
+
+	# Yeni wpa_supplicant-wlan0.conf uret (p2p_disabled=1 zorunlu, 0600)
+	YENI_WPA="$RUN_DIR/yeni-wpa.$$"
+	umask 077
+	{
+		printf 'ctrl_interface=DIR=%s GROUP=netdev\n' "$WPA_CTRL"
+		printf 'update_config=1\n'
+		printf 'p2p_disabled=1\n'
+		printf 'country=TR\n\n'
+		if [ -z "$PSK" ]; then
+			printf 'network={\n\tssid="%s"\n\tscan_ssid=1\n\tkey_mgmt=NONE\n\tpriority=10\n}\n' "$SSID"
+		else
+			# wpa_passphrase stdin'den alir (ps'te sifre gorunmez), #psk yorum satirini cikarir!
+			printf '%s\n' "$PSK" | "$WPA_PASS" "$SSID" 2>/dev/null | \
+				awk '/^[[:space:]]*#psk=/ { next }
+				     /^}$/ { print "\tscan_ssid=1"; print "\tpriority=10"; print "}"; next }
+				     { print }'
+		fi
+	} > "$YENI_WPA"
+	PSK=""
+	unset PSK
+
+	if ! grep -q 'network={' "$YENI_WPA"; then
+		durum_yaz hata "yapilandirma_uretilemedi"
+		exit 1
+	fi
+
+	cp "$YENI_WPA" "$WPA_CONF"
+	chmod 0600 "$WPA_CONF"
+	statik_uygula "$EV_MI"
+	"$WPA_CLI" -p "$WPA_CTRL" -i "$IFACE" reconfigure >/dev/null 2>&1 || true
+	"$WPA_CLI" -p "$WPA_CTRL" -i "$IFACE" reconnect >/dev/null 2>&1 || true
+
+	# 60 sn guvenlik agi: IP + varsayilan ag gecidi beklenir
+	t=0
+	BASARILI=0
+	while [ "$t" -lt "$BEKLE_SN" ]; do
+		if ag_hazir_mi; then
+			BASARILI=1
+			break
+		fi
+		sleep 1
+		t=$((t + 1))
+	done
+
+	if [ "$BASARILI" = "1" ]; then
+		if [ "$EV_MI" = "1" ]; then
+			durum_yaz tamam "baglandi_statik"
+		else
+			durum_yaz tamam "baglandi_dhcp"
+		fi
+		echo "TAMAM ev=$EV_MI"
+		return 0
+	fi
+
+	# 60 sn icinde IP + ag gecidi yok -> ONCEKI AGA VE AG PROFILINE GERI DON!
+	if [ -s "$YEDEK_WPA" ]; then
+		cp -p "$YEDEK_WPA" "$WPA_CONF"
+		chmod 0600 "$WPA_CONF"
+	fi
+	statik_uygula "$YEDEK_STATIK"
+	"$WPA_CLI" -p "$WPA_CTRL" -i "$IFACE" reconfigure >/dev/null 2>&1 || true
+	"$WPA_CLI" -p "$WPA_CTRL" -i "$IFACE" reconnect >/dev/null 2>&1 || true
+	durum_yaz geri_dondu "60sn_zaman_asimi_onceki_ag"
+	echo "GERI_DONDU"
+	return 1
+}
+
+case "${1:-}" in
+	baglan)
+		shift
+		baglan_is "${1:-}"
+		;;
+	durum)
+		if [ -f "$DURUM_F" ]; then
+			cat "$DURUM_F"
+		else
+			echo "durum=hazir mesaj=-"
+		fi
+		;;
+	*)
+		echo "kullanim: kk-wifi-baglan baglan <SSID> (sifre stdin) | durum" >&2
+		exit 64
+		;;
+esac

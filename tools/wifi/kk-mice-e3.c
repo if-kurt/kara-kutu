@@ -587,6 +587,7 @@ static enum kk_olcek_kip olcek_coz(const char *s)
 	if (!s) return KK_OLCEK_SIGDIR;
 	if (!strcmp(s, "doldur") || !strcmp(s, "1")) return KK_OLCEK_DOLDUR;
 	if (!strcmp(s, "uzat") || !strcmp(s, "2")) return KK_OLCEK_UZAT;
+	if (!strcmp(s, "panel") || !strcmp(s, "3")) return KK_OLCEK_PANEL;
 	return KK_OLCEK_SIGDIR;
 }
 
@@ -594,6 +595,7 @@ static const char *olcek_ad(enum kk_olcek_kip o)
 {
 	if (o == KK_OLCEK_DOLDUR) return "doldur";
 	if (o == KK_OLCEK_UZAT) return "uzat";
+	if (o == KK_OLCEK_PANEL) return "panel";
 	return "sigdir";
 }
 
@@ -1200,14 +1202,19 @@ static void uibc_ev_oku_idx(struct e3_durum *st, int idx)
 	int vh = st->son_h > 0 ? st->son_h : 720;
 	uint32_t ox = 0u, oy = st->yatay ? 196u : 852u;
 	uint32_t ow = 1080u, oh = st->yatay ? 1920u : 607u;
+	uint32_t sx0 = 0u, sy0 = 0u, scw = (uint32_t)vw, sch = (uint32_t)vh;
 	if (st->fb_acik) {
 		if (st->sunum_acik) pthread_mutex_lock(&st->sunum_mtx);
 		if (st->gpu_aktif && st->gpu.out_w && st->gpu.out_h) {
 			ox = st->gpu.ox; oy = st->gpu.oy;
 			ow = st->gpu.out_w; oh = st->gpu.out_h;
+			sx0 = st->gpu.src_x0; sy0 = st->gpu.src_y0;
+			scw = st->gpu.src_cw; sch = st->gpu.src_ch;
 		} else if (!st->gpu_aktif && st->fb.out_w && st->fb.out_h) {
 			ox = st->fb.ox; oy = st->fb.oy;
 			ow = st->fb.out_w; oh = st->fb.out_h;
+			sx0 = st->fb.src_x0; sy0 = st->fb.src_y0;
+			scw = st->fb.src_cw; sch = st->fb.src_ch;
 		}
 		if (st->sunum_acik) pthread_mutex_unlock(&st->sunum_mtx);
 	}
@@ -1216,7 +1223,8 @@ static void uibc_ev_oku_idx(struct e3_durum *st, int idx)
 		if (r > 0) {
 			size_t n = (size_t)r / sizeof(struct input_event);
 			for (size_t i = 0; i < n; i++)
-				kk_uibc_ev_besle(&st->uibc, &evs[i], st->yatay, ox, oy, ow, oh, vw, vh, uibc_tx_gonder, st);
+				kk_uibc_ev_besle_bolge(&st->uibc, &evs[i], st->yatay, ox, oy, ow, oh,
+						       sx0, sy0, scw, sch, vw, vh, uibc_tx_gonder, st);
 			continue;
 		}
 		if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
@@ -1234,7 +1242,8 @@ static void uibc_ev_oku_idx(struct e3_durum *st, int idx)
 			if (st->uibc.sl[s].aktif || st->uibc.sl[s].onceki_aktif) {
 				up_evs[0].value = s;
 				for (int j = 0; j < 3; j++)
-					kk_uibc_ev_besle(&st->uibc, &up_evs[j], st->yatay, ox, oy, ow, oh, vw, vh, uibc_tx_gonder, st);
+					kk_uibc_ev_besle_bolge(&st->uibc, &up_evs[j], st->yatay, ox, oy, ow, oh,
+							       sx0, sy0, scw, sch, vw, vh, uibc_tx_gonder, st);
 			}
 		}
 		printf("UIBC_TX down=%lu move=%lu up=%lu kenar=%lu hata=%lu\n",
@@ -2131,6 +2140,8 @@ int main(int argc, char **argv)
 			st.uibc.istendi = 1;
 		} else if (!strcmp(argv[i], "--uibc-tam")) {
 			st.uibc.istendi = 2;
+		} else if (!strcmp(argv[i], "--uibc-fare")) {
+			st.uibc.istendi = 3;
 		} else if (!strcmp(argv[i], "--dokun-dev") && i + 1 < argc) {
 			st.dokun_dev = argv[++i];
 		} else if (!strcmp(argv[i], "--olcek") && i + 1 < argc) st.olcek = olcek_coz(argv[++i]);
@@ -2154,7 +2165,7 @@ int main(int argc, char **argv)
 			printf("kullanim: %s [--iface wlan0] [--mod 720p30|720p60|1080p30|1080p60|hepsi] "
 			       "[--pref-mod] [--edid-oran akici|keskin|panel|16x9] [--edid-olcek] [--edid-olcek-ppi 190] "
 			       "[--bicim-degis] [--imlec] [--imlec-port 19002] [--idr] [--uibc] [--dokun-dev yol] "
-			       "[--olcek sigdir|doldur|uzat] [--fb-yalniz] [--vsync-yok] [--sure 600] "
+			       "[--olcek sigdir|doldur|uzat|panel] [--fb-yalniz] [--vsync-yok] [--sure 600] "
 			       "[--yon yatay|dikey] [--threads 4] [--ts-girdi dosya.ts]\n", argv[0]);
 			return 64;
 		}

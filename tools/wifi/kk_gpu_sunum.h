@@ -101,6 +101,7 @@ struct kk_gpu_sunum {
 	enum kk_olcek_kip son_olcek;
 	uint32_t src_x0, src_y0, src_cw, src_ch;
 	uint32_t out_w, out_h, ox, oy;
+	struct kk_panel_algi panel;
 
 	/* dlopen taniticilari */
 	void *dl_gbm, *dl_egl, *dl_gl;
@@ -614,6 +615,14 @@ static inline void kk_gpu_geometri_kur(struct kk_gpu_sunum *g, int sw, int sh)
 	if (g->olcek == KK_OLCEK_UZAT) {
 		g->out_w = g->w;
 		g->out_h = g->h;
+	} else if (g->olcek == KK_OLCEK_PANEL) {
+		g->out_w = g->w;
+		g->out_h = g->h;
+		if (g->panel.kurulu && g->panel.aktif_ch > 0 &&
+		    g->panel.aktif_y0 + g->panel.aktif_ch <= (uint32_t)sh) {
+			src_y0 = g->panel.aktif_y0;
+			src_ch = g->panel.aktif_ch;
+		}
 	} else if (g->olcek == KK_OLCEK_DOLDUR) {
 		g->out_w = g->w;
 		g->out_h = g->h;
@@ -791,7 +800,8 @@ static inline void kk_gpu_ciz_imlecli(struct kk_gpu_sunum *g, const struct kk_yu
 {
 	if (!g || !g->aktif || !k || k->w <= 0 || k->h <= 0)
 		return;
-	if (k->w != g->son_sw || k->h != g->son_sh || g->olcek != g->son_olcek)
+	int panel_deg = (g->olcek == KK_OLCEK_PANEL) ? kk_panel_serit_tara(&g->panel, k) : 0;
+	if (panel_deg || k->w != g->son_sw || k->h != g->son_sh || g->olcek != g->son_olcek)
 		kk_gpu_geometri_kur(g, k->w, k->h);
 
 	int yeni_doku = (k->w != g->tex_w || k->h != g->tex_h || k->fmt != g->tex_fmt);

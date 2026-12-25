@@ -33,7 +33,122 @@ enum kk_olcek_kip {
 	KK_OLCEK_SIGDIR = 0,	/* orani koru, siyah kenar (varsayilan) */
 	KK_OLCEK_DOLDUR = 1,	/* orani koru, tasan ust-alt/yan kirpilir (bozulmasiz tam ekran) */
 	KK_OLCEK_UZAT   = 2,	/* tum ekrana esnet */
+	KK_OLCEK_PANEL  = 3,	/* G156-E: 2312x1080 sanal ekran -> ust-alt siyah serit varsa kirp+olcekle, yoksa yatayda ac */
 };
+
+/* G156-E: Panel kipi otomatik ust-alt siyah serit (letterbox) vs anamorfik sikistirma algilayici */
+struct kk_panel_algi {
+	int kurulu;
+	int serit;		/* 1=ust-alt siyah serit kirpiliyor, 0=sikistirilmis (tam kare yatayda ac) */
+	uint32_t aktif_y0;
+	uint32_t aktif_ch;
+	uint32_t aday_y0;
+	uint32_t aday_ch;
+	int aday_say;
+	unsigned kare_say;
+	int son_w, son_h;
+};
+
+static inline int kk_panel_satir_siyah(const uint8_t *satir, int w)
+{
+	int adim = w / 32;
+	unsigned top = 0, n = 0;
+
+	if (adim < 1) adim = 1;
+	for (int x = adim / 2; x < w; x += adim) {
+		uint8_t y = satir[x];
+		if (y > 24u)
+			return 0;
+		top += y;
+		n++;
+	}
+	return (n > 0 && (top / n) <= 20u) ? 1 : 0;
+}
+
+/* 1 donerse src_y0/src_ch degisti (geometri yeniden kurulmali) */
+static inline int kk_panel_serit_tara(struct kk_panel_algi *pa, const struct kk_yuv_kare *k)
+{
+	if (!pa || !k || !k->y || k->w <= 0 || k->h <= 0)
+		return 0;
+	if (k->w != pa->son_w || k->h != pa->son_h) {
+		memset(pa, 0, sizeof(*pa));
+		pa->son_w = k->w;
+		pa->son_h = k->h;
+		pa->aktif_y0 = 0u;
+		pa->aktif_ch = (uint32_t)k->h;
+	}
+	pa->kare_say++;
+	if (pa->kurulu && (pa->kare_say % 15u) != 0u)
+		return 0;
+
+	int maks_b = k->h / 4;
+	int min_b = k->h / 20;	/* 1080p'de >= 54 px (2312x1080 letterbox ~91 px) */
+	uint32_t top = 0, bot = 0;
+
+	for (int y = 0; y < maks_b; y++) {
+		if (kk_panel_satir_siyah(k->y + (size_t)y * (size_t)k->sy, k->w))
+			top = (uint32_t)(y + 1);
+		else
+			break;
+	}
+	for (int y = 0; y < maks_b; y++) {
+		int ry = k->h - 1 - y;
+		if (kk_panel_satir_siyah(k->y + (size_t)ry * (size_t)k->sy, k->w))
+			bot = (uint32_t)(y + 1);
+		else
+			break;
+	}
+
+	uint32_t ny0 = 0u, nch = (uint32_t)k->h;
+	int nserit = 0;
+	int fark = (top > bot) ? (int)(top - bot) : (int)(bot - top);
+	if ((int)top >= min_b && (int)bot >= min_b && fark <= 16 && (top + bot) <= (uint32_t)(k->h / 2)) {
+		/* Simetrik ortalama ile titremsiz kirpma */
+		uint32_t b = (top + bot) / 2u;
+		b &= ~1u;	/* 4:2:0 chroma hizalamasi */
+		ny0 = b;
+		nch = (uint32_t)k->h - 2u * b;
+		nserit = 1;
+	}
+
+	if (!pa->kurulu) {
+		pa->kurulu = 1;
+		pa->serit = nserit;
+		pa->aktif_y0 = ny0;
+		pa->aktif_ch = nch;
+		pa->aday_say = 0;
+		printf("E3_PANEL_ALGI tip=%s top=%u bot=%u src=%dx%u@0,%u\n",
+		       nserit ? "serit" : "sikistirma", top, bot, k->w, nch, ny0);
+		fflush(stdout);
+		return 1;
+	}
+
+	int dy = (ny0 > pa->aktif_y0) ? (int)(ny0 - pa->aktif_y0) : (int)(pa->aktif_y0 - ny0);
+	int dh = (nch > pa->aktif_ch) ? (int)(nch - pa->aktif_ch) : (int)(pa->aktif_ch - nch);
+	if (nserit == pa->serit && dy <= 4 && dh <= 8) {
+		pa->aday_say = 0;
+		return 0;
+	}
+	int ady = (ny0 > pa->aday_y0) ? (int)(ny0 - pa->aday_y0) : (int)(pa->aday_y0 - ny0);
+	if (pa->aday_say > 0 && ady <= 4) {
+		pa->aday_say++;
+	} else {
+		pa->aday_y0 = ny0;
+		pa->aday_ch = nch;
+		pa->aday_say = 1;
+	}
+	if (pa->aday_say >= 3) {
+		pa->serit = nserit;
+		pa->aktif_y0 = ny0;
+		pa->aktif_ch = nch;
+		pa->aday_say = 0;
+		printf("E3_PANEL_ALGI tip=%s top=%u bot=%u src=%dx%u@0,%u\n",
+		       nserit ? "serit" : "sikistirma", top, bot, k->w, nch, ny0);
+		fflush(stdout);
+		return 1;
+	}
+	return 0;
+}
 
 struct kk_fb_sunum;
 
@@ -101,6 +216,7 @@ struct kk_fb_sunum {
 	int son_sw, son_sh;
 	enum kk_olcek_kip son_olcek;
 	uint32_t src_x0, src_y0, src_cw, src_ch;
+	struct kk_panel_algi panel;
 	uint32_t out_w, out_h, ox, oy;
 	uint16_t map_x[KK_FB_MAX_DIM];
 	uint16_t map_y[KK_FB_MAX_DIM];
@@ -694,6 +810,14 @@ static inline void kk_fb_geometri_kur(struct kk_fb_sunum *f, int sw, int sh)
 	if (f->olcek == KK_OLCEK_UZAT) {
 		f->out_w = f->w;
 		f->out_h = f->h;
+	} else if (f->olcek == KK_OLCEK_PANEL) {
+		f->out_w = f->w;
+		f->out_h = f->h;
+		if (f->panel.kurulu && f->panel.aktif_ch > 0 &&
+		    f->panel.aktif_y0 + f->panel.aktif_ch <= (uint32_t)sh) {
+			src_y0 = f->panel.aktif_y0;
+			src_ch = f->panel.aktif_ch;
+		}
 	} else if (f->olcek == KK_OLCEK_DOLDUR) {
 		f->out_w = f->w;
 		f->out_h = f->h;
@@ -943,7 +1067,8 @@ static inline void kk_fb_ciz_imlecli(struct kk_fb_sunum *f, const struct kk_yuv_
 		return;
 	if (!f->drm_aktif && !f->fb_map)
 		return;
-	if (k->w != f->son_sw || k->h != f->son_sh || f->olcek != f->son_olcek || !f->siyah_temiz)
+	int panel_deg = (f->olcek == KK_OLCEK_PANEL) ? kk_panel_serit_tara(&f->panel, k) : 0;
+	if (panel_deg || k->w != f->son_sw || k->h != f->son_sh || f->olcek != f->son_olcek || !f->siyah_temiz)
 		kk_fb_geometri_kur(f, k->w, k->h);
 
 	if (f->drm_aktif) {
