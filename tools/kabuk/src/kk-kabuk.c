@@ -65,7 +65,7 @@ _Static_assert(sizeof(struct input_event) == 24, "input_event 24 bayt olmali");
 #define PAR_ARALIK_MS 100
 #define MAXG 4
 #define MAXSLOT 10
-#define KABUK_SURUM "G164-21"
+#define KABUK_SURUM "G168-23"
 #define TIK_DIS_MS 250		/* G158-A1: Win+K birakinca <= 250 ms'de kabuga don */
 enum { YON_DIKEY = 0, YON_YATAY_SOL = 1, YON_YATAY_SAG = 2, YON_OTO = 3 };
 static int g_yon;		/* 0=dikey, 1=yatay_sol (kablo solda), 2=yatay_sag (kablo sagda) */
@@ -5710,6 +5710,193 @@ static int g_ar_hid_n, g_ar_hid_sec;
 static char g_ar_hid_ad[ARAC_HID_MAX][68], g_ar_hid_acik[ARAC_HID_MAX][96];
 static char g_ar_metin[3072];
 
+/* G168: NFC durumu ve arka plan (non-blocking) islem takip durumu (acilista KAPALI) */
+static int g_ar_nfc_acik;
+static int g_ar_nfc_n, g_ar_nfc_sec;
+static char g_ar_nfc_ad[ARAC_HID_MAX][40], g_ar_nfc_ozet[ARAC_HID_MAX][96];
+static char g_ar_nfc_bilgi[128] = "Kapalı · Besleme kesik";
+static pid_t g_nfc_pid = -1;
+static int g_nfc_fd = -1;
+static int g_nfc_kip;		/* 0=bosta, 1=oku, 2=yaz, 3=taklit */
+static char g_nfc_buf[2048];
+static size_t g_nfc_blen;
+static lv_timer_t *g_nfc_t;
+
+static int nfc_komut_calistir(const char *arg, char *cikti, size_t n)
+{
+	char cmd[256];
+	FILE *f;
+	size_t off = 0;
+
+	if (cikti && n) cikti[0] = 0;
+	if (g_goruntu_modu) return 0;
+	snprintf(cmd, sizeof(cmd), "%s %s 2>/dev/null",
+		 yol("KK_NFC_BIN", "/usr/local/sbin/kk-nfc"), arg ? arg : "");
+	f = popen(cmd, "r");
+	if (!f) return -1;
+	while (cikti && off + 1 < n) {
+		size_t r = fread(cikti + off, 1, n - 1 - off, f);
+		if (r == 0) break;
+		off += r;
+	}
+	if (cikti && n) cikti[off] = 0;
+	return pclose(f);
+}
+
+static void nfc_durum_coz(const char *s, int *acik_out, char *bilgi_out, size_t bsz)
+{
+	*acik_out = 0;
+	snprintf(bilgi_out, bsz, "Kapalı · Besleme kesik");
+	if (!s || strncmp(s, "NFC_DURUM|", 10) != 0)
+		return;
+	if (strncmp(s + 10, "ACIK|", 5) == 0) {
+		*acik_out = 1;
+		snprintf(bilgi_out, bsz, "Açık · NXP PN553 (DLOAD=0 · HISEE kapalı)");
+	}
+}
+
+static int nfc_liste_coz(const char *s, char ad[][40], char acik[][96], int max_n)
+{
+	int n = 0;
+	if (!s) return 0;
+	const char *p = s;
+	while (*p && n < max_n) {
+		const char *nl = strchr(p, '\n');
+		size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+		if (ll > 7 && ll < 240 && strncmp(p, "ETIKET|", 7) == 0) {
+			char sat[256];
+			memcpy(sat, p + 7, ll - 7);
+			sat[ll - 7] = 0;
+			char *a = sat, *b = strchr(a, '|');
+			char *c = b ? strchr(b + 1, '|') : NULL;
+			char *d = c ? strchr(c + 1, '|') : NULL;
+			char *e = d ? strchr(d + 1, '|') : NULL;
+			if (b && c && d && e) {
+				*b = *c = *d = *e = 0;
+				snprintf(ad[n], 40, "%.32s", a);
+				snprintf(acik[n], 96, "%s · %s", b + 1, e + 1);
+				n++;
+			}
+		}
+		if (!nl) break;
+		p = nl + 1;
+	}
+	return n;
+}
+
+static void arac_nfc_yukle(void)
+{
+	char raw[2048];
+	if (g_goruntu_modu) {
+		g_ar_nfc_acik = 0;
+		snprintf(g_ar_nfc_bilgi, sizeof(g_ar_nfc_bilgi), "Kapalı · Besleme kesik (PN553)");
+		g_ar_nfc_n = 2;
+		snprintf(g_ar_nfc_ad[0], sizeof(g_ar_nfc_ad[0]), "test-etiket");
+		snprintf(g_ar_nfc_ozet[0], sizeof(g_ar_nfc_ozet[0]), "T4T · Kara Kutu NFC Test");
+		snprintf(g_ar_nfc_ad[1], sizeof(g_ar_nfc_ad[1]), "kart-ornek");
+		snprintf(g_ar_nfc_ozet[1], sizeof(g_ar_nfc_ozet[1]), "T2T · Ornek NDEF Metin");
+		return;
+	}
+	if (nfc_komut_calistir("durum", raw, sizeof(raw)) >= 0)
+		nfc_durum_coz(raw, &g_ar_nfc_acik, g_ar_nfc_bilgi, sizeof(g_ar_nfc_bilgi));
+	if (nfc_komut_calistir("liste", raw, sizeof(raw)) >= 0)
+		g_ar_nfc_n = nfc_liste_coz(raw, g_ar_nfc_ad, g_ar_nfc_ozet, ARAC_HID_MAX);
+	else
+		g_ar_nfc_n = 0;
+	if (g_ar_nfc_sec >= g_ar_nfc_n) g_ar_nfc_sec = 0;
+}
+
+static void nfc_islem_durdur(void)
+{
+	if (g_nfc_pid > 0) {
+		kill(g_nfc_pid, SIGTERM);
+		for (int i = 0; i < 10; i++) {
+			int st = 0;
+			if (waitpid(g_nfc_pid, &st, WNOHANG) != 0) break;
+			usleep(30000);
+		}
+		kill(g_nfc_pid, SIGKILL);
+		waitpid(g_nfc_pid, NULL, 0);
+		g_nfc_pid = -1;
+	}
+	if (g_nfc_fd >= 0) { close(g_nfc_fd); g_nfc_fd = -1; }
+	if (g_nfc_t) { lv_timer_delete(g_nfc_t); g_nfc_t = NULL; }
+	g_nfc_kip = 0;
+}
+
+static void arac_boya(void);
+static void arac_metin_ayarla(const char *s);
+
+static void nfc_islem_tik_cb(lv_timer_t *tm)
+{
+	(void)tm;
+	if (g_nfc_fd >= 0) {
+		while (g_nfc_blen + 1 < sizeof(g_nfc_buf)) {
+			ssize_t r = read(g_nfc_fd, g_nfc_buf + g_nfc_blen, sizeof(g_nfc_buf) - 1 - g_nfc_blen);
+			if (r > 0) {
+				g_nfc_blen += (size_t)r;
+				g_nfc_buf[g_nfc_blen] = 0;
+			} else {
+				break;
+			}
+		}
+		if (g_nfc_blen > 0 && g_ar_sek == 6)
+			arac_metin_ayarla(g_nfc_buf);
+	}
+	if (g_nfc_pid > 0) {
+		int st = 0;
+		pid_t w = waitpid(g_nfc_pid, &st, WNOHANG);
+		if (w == g_nfc_pid) {
+			g_nfc_pid = -1;
+			if (g_nfc_fd >= 0) {
+				while (g_nfc_blen + 1 < sizeof(g_nfc_buf)) {
+					ssize_t r = read(g_nfc_fd, g_nfc_buf + g_nfc_blen, sizeof(g_nfc_buf) - 1 - g_nfc_blen);
+					if (r <= 0) break;
+					g_nfc_blen += (size_t)r;
+					g_nfc_buf[g_nfc_blen] = 0;
+				}
+				close(g_nfc_fd);
+				g_nfc_fd = -1;
+			}
+			if (g_nfc_t) { lv_timer_delete(g_nfc_t); g_nfc_t = NULL; }
+			g_nfc_kip = 0;
+			arac_nfc_yukle();
+			if (g_ar_sek == 6) {
+				arac_metin_ayarla(g_nfc_blen ? g_nfc_buf : "NFC işlemi tamamlandı.");
+				arac_boya();
+			}
+		}
+	}
+}
+
+static void nfc_islem_baslat(int kip, const char *const av[], const char *baslangic_msg)
+{
+	int pfd[2];
+	nfc_islem_durdur();
+	if (pipe(pfd) != 0) return;
+	pid_t pid = fork();
+	if (pid < 0) { close(pfd[0]); close(pfd[1]); return; }
+	if (pid == 0) {
+		dup2(pfd[1], 1);
+		int dn = open("/dev/null", O_RDWR);
+		if (dn >= 0) { dup2(dn, 0); dup2(dn, 2); if (dn > 2) close(dn); }
+		close(pfd[0]); close(pfd[1]);
+		execv(av[0], (char *const *)av);
+		_exit(127);
+	}
+	close(pfd[1]);
+	int fl = fcntl(pfd[0], F_GETFL, 0);
+	if (fl >= 0) fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+	g_nfc_pid = pid;
+	g_nfc_fd = pfd[0];
+	g_nfc_kip = kip;
+	g_nfc_blen = 0;
+	g_nfc_buf[0] = 0;
+	arac_metin_ayarla(baslangic_msg);
+	g_nfc_t = lv_timer_create(nfc_islem_tik_cb, 250, NULL);
+	arac_boya();
+}
+
 static int arac_komut_calistir(const char *arg, char *cikti, size_t n)
 {
 	char cmd[256];
@@ -5915,10 +6102,27 @@ static void arac_sekme_yenile(int aksiyon)
 			arac_metin_ayarla(out);
 		}
 	} else if (g_ar_sek == 6) {
-		arac_metin_ayarla("Donanım: NXP PN553 (I2C4 0x28) — cihazda MEVCUT (canli.dts:5609).\n"
-				  "Ana hat durumu: Sürücü yok; VEN (gpio6.3) + PMU clk_out0 yazması ayrı onay gerektirir.\n"
-				  "Sensorhub, HISEE/eSE ve efuse bölümlerine dokunulmaz.\n"
-				  "Onay sonrası yalnız salt okunur etiket (UID/NDEF) okuma açılacak.");
+		arac_nfc_yukle();
+		if (g_nfc_kip != 0) {
+			arac_metin_ayarla(g_nfc_blen ? g_nfc_buf : "NFC işlemi çalışıyor… Durdurmak için tekrar basın.");
+		} else if (!g_ar_nfc_acik) {
+			snprintf(out, sizeof(out),
+				 "NXP PN553 (I2C4 0x28) — KAPALI (yonga beslemesi kesik, VEN=0).\n"
+				 "Sabit sınırlar: DLOAD=0, HISEE/eSE kapalı.\n"
+				 "Kayıtlı kendi etiketlerin: %d adet.\n"
+				 "Kullanmak için üstteki NFC Güç anahtarını açın.", g_ar_nfc_n);
+			arac_metin_ayarla(out);
+		} else {
+			snprintf(out, sizeof(out),
+				 "%s\nKayıtlı kendi etiketlerin: %d adet%s%s\n"
+				 "• Etiket Oku: yaklaştırılan etiketi okur ve kaydeder.\n"
+				 "• Etiket Yaz: seçili kendi etiketini yazılabilir etikete yazar (geri okumalı).\n"
+				 "• Kart Taklidi: yalnız kayıtlı kendi etiketini Type 4 HCE olarak taklit eder.",
+				 g_ar_nfc_bilgi, g_ar_nfc_n,
+				 g_ar_nfc_n > 0 ? " · Seçili: " : "",
+				 g_ar_nfc_n > 0 ? g_ar_nfc_ad[g_ar_nfc_sec] : "");
+			arac_metin_ayarla(out);
+		}
 	}
 	arac_boya();
 }
@@ -5961,15 +6165,26 @@ static void arac_duzen_uygula(void)
 	lv_obj_set_width(g_ar_hid_sw_kap, rw);
 	lv_obj_align(g_ar_hid_sw, LV_ALIGN_RIGHT_MID, -20, 0);
 	lv_obj_set_width(g_ar_hid_hedef, rw - 420);
+	lv_obj_set_height(g_ar_hid_hedef, 36);
 
-	int bw3 = (rw - 28) / 3;
+	int eyl_say = 0;
+	for (i = 0; i < 3; i++)
+		if (!lv_obj_has_flag(g_ar_eylem[i], LV_OBJ_FLAG_HIDDEN)) eyl_say++;
+	if (eyl_say < 1) eyl_say = 3;
+	int bw3 = (rw - (eyl_say - 1) * 14) / eyl_say;
+	int sw_var = (g_ar_sek == 0 || g_ar_sek == 6);
+	int ex = 0;
 	for (i = 0; i < 3; i++) {
-		lv_obj_set_size(g_ar_eylem[i], bw3, 86);
-		lv_obj_set_pos(g_ar_eylem[i], i * (bw3 + 14), g_ar_sek == 0 ? 196 : 100);
+		if (!lv_obj_has_flag(g_ar_eylem[i], LV_OBJ_FLAG_HIDDEN)) {
+			lv_obj_set_size(g_ar_eylem[i], bw3, 86);
+			lv_obj_set_pos(g_ar_eylem[i], ex * (bw3 + 14), sw_var ? 196 : 100);
+			ex++;
+		}
 	}
-	int sy = (g_ar_sek == 0) ? 300 : 204;
-	if (g_ar_sek == 0) {
-		int hn = g_ar_hid_n < 4 ? g_ar_hid_n : 4;
+	int sy = sw_var ? 300 : 204;
+	if (g_ar_sek == 0 || g_ar_sek == 6) {
+		int lst_n = (g_ar_sek == 0) ? g_ar_hid_n : g_ar_nfc_n;
+		int hn = lst_n < 4 ? lst_n : 4;
 		for (i = 0; i < ARAC_HID_MAX; i++) {
 			if (i < hn) {
 				int col = g_yon ? (i % 2) : 0;
@@ -5984,7 +6199,7 @@ static void arac_duzen_uygula(void)
 			}
 		}
 		int rows = g_yon ? ((hn + 1) / 2) : hn;
-		sy += rows * 88 + 12;
+		sy += rows * 88 + (hn > 0 ? 12 : 0);
 	} else {
 		for (i = 0; i < ARAC_HID_MAX; i++)
 			lv_obj_add_flag(g_ar_hid_btn[i], LV_OBJ_FLAG_HIDDEN);
@@ -6005,7 +6220,7 @@ static void arac_boya(void)
 		"Ağ Araç Seti (Kendi Makineleriniz)",
 		"USB Host Araçları (RO Depolama / TTL Seri)",
 		"USB Aygıt Taklidi (Gadget Seçimi)",
-		"NFC Donanım Durumu"
+		"NFC — NXP PN553 (Oku / Yaz / Taklit)"
 	};
 	static const char *const alt[ARAC_SEK_N] = {
 		"Betikler: /etc/kk-hid/*.txt · Çalıştırmak için Gönderim anahtarı açık olmalıdır",
@@ -6014,7 +6229,7 @@ static void arac_boya(void)
 		"Port kontrolü yalnız /etc/kk-pc.conf yerel makineleri ve Kara Kutu · Paket yakalama yalnız wlan0/usb0",
 		"USB çubuk salt okunur (-o ro) bağlanır ve hemen ayrılır · TTL 115200 8N1",
 		"Mevcut kk-usb-kip güvenlik kapılarıyla (Ana Makine koruması korunur)",
-		"Donanım salt okuma tespiti — sensorhub / efuse / eSE dokunulmaz"
+		"Açılışta kapalı (VEN=0) · DLOAD=0 sabit · HISEE/eSE kapalı · Taklit yalnız kayıtlı etiketlerle"
 	};
 	static const char *const eyl[ARAC_SEK_N][3] = {
 		{ "Çalıştır", "Listeyi yenile", NULL },
@@ -6023,7 +6238,7 @@ static void arac_boya(void)
 		{ "Port Kontrolü", "Yakala (wlan0)", "Yakala (usb0)" },
 		{ "USB Çubuk (RO)", "USB-Seri (115200)", NULL },
 		{ "Ethernet (NCM)", "HID + Seri (ACM)", "Depolama (MSC)" },
-		{ "Durumu yenile", NULL, NULL }
+		{ "Etiket Oku", "Etiket Yaz", "Kart Taklidi" }
 	};
 	const struct tema *t = &TM;
 	int i;
@@ -6046,23 +6261,36 @@ static void arac_boya(void)
 	if (g_ar_sek == 0) {
 		char hb[96];
 		lv_obj_remove_flag(g_ar_hid_sw_kap, LV_OBJ_FLAG_HIDDEN);
-		snprintf(hb, sizeof(hb), "Hedef: %s · %s",
-			 arac_wink_aktif() ? "Win+K (UIBC)" : "USB HID (kablolu)",
-			 g_hid_gonderim ? "Gönderim AÇIK" : "Gönderim KAPALI");
+		yazi_if(g_ar_hid_sw_et, "Gönderim");
+		snprintf(hb, sizeof(hb), "%s · %s",
+			 arac_wink_aktif() ? "Win+K (UIBC)" : "USB HID",
+			 g_hid_gonderim ? "Açık" : "Kapalı");
 		yazi_if(g_ar_hid_hedef, hb);
 		yazi_renk(g_ar_hid_hedef, g_hid_gonderim ? t->vurgu : t->sayfa_alt);
 		lv_obj_set_style_bg_color(g_ar_hid_sw, lv_color_hex(g_hid_gonderim ? t->vurgu : t->seg_kapali), 0);
 		yazi_if(g_ar_hid_sw_btn_et, g_hid_gonderim ? "AÇIK" : "KAPALI");
 		yazi_renk(g_ar_hid_sw_btn_et, g_hid_gonderim ? t->seg_acik_tx : t->sayfa_metin);
+	} else if (g_ar_sek == 6) {
+		lv_obj_remove_flag(g_ar_hid_sw_kap, LV_OBJ_FLAG_HIDDEN);
+		yazi_if(g_ar_hid_sw_et, "NFC Güç");
+		yazi_if(g_ar_hid_hedef, g_ar_nfc_bilgi);
+		yazi_renk(g_ar_hid_hedef, g_ar_nfc_acik ? t->vurgu : t->sayfa_alt);
+		lv_obj_set_style_bg_color(g_ar_hid_sw, lv_color_hex(g_ar_nfc_acik ? t->vurgu : t->seg_kapali), 0);
+		yazi_if(g_ar_hid_sw_btn_et, g_ar_nfc_acik ? "AÇIK" : "KAPALI");
+		yazi_renk(g_ar_hid_sw_btn_et, g_ar_nfc_acik ? t->seg_acik_tx : t->sayfa_metin);
 	} else {
 		lv_obj_add_flag(g_ar_hid_sw_kap, LV_OBJ_FLAG_HIDDEN);
 	}
 
 	for (i = 0; i < 3; i++) {
 		if (eyl[g_ar_sek][i]) {
-			int kilitli = (g_ar_sek == 0 && i == 0 && !g_hid_gonderim);
+			int kilitli = (g_ar_sek == 0 && i == 0 && !g_hid_gonderim) ||
+				      (g_ar_sek == 6 && !g_ar_nfc_acik);
+			const char *met = eyl[g_ar_sek][i];
+			if (g_ar_sek == 6 && g_nfc_kip == i + 1)
+				met = "Durdur";
 			lv_obj_remove_flag(g_ar_eylem[i], LV_OBJ_FLAG_HIDDEN);
-			yazi_if(g_ar_eylem_et[i], eyl[g_ar_sek][i]);
+			yazi_if(g_ar_eylem_et[i], met);
 			lv_obj_set_style_bg_color(g_ar_eylem[i],
 						  lv_color_hex(kilitli ? t->seg_kapali : (i == 0 ? t->vurgu : t->panel)), 0);
 			lv_obj_set_style_border_width(g_ar_eylem[i], i == 0 ? 0 : 2, 0);
@@ -6072,15 +6300,28 @@ static void arac_boya(void)
 			lv_obj_add_flag(g_ar_eylem[i], LV_OBJ_FLAG_HIDDEN);
 		}
 	}
-	for (i = 0; i < g_ar_hid_n && i < ARAC_HID_MAX; i++) {
-		char s[128];
-		int sec = (i == g_ar_hid_sec);
-		snprintf(s, sizeof(s), "%.40s — %.72s", g_ar_hid_ad[i], g_ar_hid_acik[i]);
-		yazi_if(g_ar_hid_et[i], s);
-		lv_obj_set_style_bg_color(g_ar_hid_btn[i], lv_color_hex(sec ? t->vurgu : t->panel), 0);
-		lv_obj_set_style_border_width(g_ar_hid_btn[i], sec ? 0 : 2, 0);
-		lv_obj_set_style_border_color(g_ar_hid_btn[i], lv_color_hex(t->panel_kenar), 0);
-		yazi_renk(g_ar_hid_et[i], sec ? t->seg_acik_tx : t->sayfa_metin);
+	if (g_ar_sek == 0) {
+		for (i = 0; i < g_ar_hid_n && i < ARAC_HID_MAX; i++) {
+			char s[128];
+			int sec = (i == g_ar_hid_sec);
+			snprintf(s, sizeof(s), "%.40s — %.72s", g_ar_hid_ad[i], g_ar_hid_acik[i]);
+			yazi_if(g_ar_hid_et[i], s);
+			lv_obj_set_style_bg_color(g_ar_hid_btn[i], lv_color_hex(sec ? t->vurgu : t->panel), 0);
+			lv_obj_set_style_border_width(g_ar_hid_btn[i], sec ? 0 : 2, 0);
+			lv_obj_set_style_border_color(g_ar_hid_btn[i], lv_color_hex(t->panel_kenar), 0);
+			yazi_renk(g_ar_hid_et[i], sec ? t->seg_acik_tx : t->sayfa_metin);
+		}
+	} else if (g_ar_sek == 6) {
+		for (i = 0; i < g_ar_nfc_n && i < ARAC_HID_MAX; i++) {
+			char s[128];
+			int sec = (i == g_ar_nfc_sec);
+			snprintf(s, sizeof(s), "%.32s — %.76s", g_ar_nfc_ad[i], g_ar_nfc_ozet[i]);
+			yazi_if(g_ar_hid_et[i], s);
+			lv_obj_set_style_bg_color(g_ar_hid_btn[i], lv_color_hex(sec ? t->vurgu : t->panel), 0);
+			lv_obj_set_style_border_width(g_ar_hid_btn[i], sec ? 0 : 2, 0);
+			lv_obj_set_style_border_color(g_ar_hid_btn[i], lv_color_hex(t->panel_kenar), 0);
+			yazi_renk(g_ar_hid_et[i], sec ? t->seg_acik_tx : t->sayfa_metin);
+		}
 	}
 	lv_obj_set_style_bg_color(g_ar_sonuc_kart, lv_color_hex(t->panel), 0);
 	lv_obj_set_style_border_width(g_ar_sonuc_kart, 2, 0);
@@ -6101,7 +6342,14 @@ static void arac_sek_cb(lv_event_t *e)
 static void arac_hid_sec_cb(lv_event_t *e)
 {
 	int i = (int)(intptr_t)lv_event_get_user_data(e);
-	if (!tap_ok() || i < 0 || i >= g_ar_hid_n) return;
+	if (!tap_ok() || i < 0) return;
+	if (g_ar_sek == 6) {
+		if (i >= g_ar_nfc_n) return;
+		g_ar_nfc_sec = i;
+		arac_sekme_yenile(0);
+		return;
+	}
+	if (i >= g_ar_hid_n) return;
 	g_ar_hid_sec = i;
 	arac_sekme_yenile(0);
 }
@@ -6110,6 +6358,23 @@ static void arac_hid_sw_cb(lv_event_t *e)
 {
 	(void)e;
 	if (!tap_ok()) return;
+	if (g_ar_sek == 6) {
+		char raw[256];
+		nfc_islem_durdur();
+		if (!g_ar_nfc_acik) {
+			nfc_komut_calistir("ac", raw, sizeof(raw));
+			arac_nfc_yukle();
+			toast_goster(g_ar_nfc_acik ? "NFC açıldı (PN553)" : "NFC açılamadı");
+			arac_metin_ayarla(raw[0] ? raw : g_ar_nfc_bilgi);
+		} else {
+			nfc_komut_calistir("kapat", raw, sizeof(raw));
+			arac_nfc_yukle();
+			toast_goster("NFC kapatıldı (besleme kesik)");
+			arac_metin_ayarla(raw[0] ? raw : "NFC kapalı (VEN=0).");
+		}
+		arac_boya();
+		return;
+	}
 	if (!g_hid_gonderim) {
 		if (hid_anahtar_yaz(1) != 0) {
 			toast_goster("Gönderim anahtarı açılamadı");
@@ -6167,7 +6432,45 @@ static void arac_eylem_cb(lv_event_t *e)
 			sayfa_ac(3);
 		}
 	} else if (g_ar_sek == 6) {
-		arac_sekme_yenile(0);
+		const char *nbin = yol("KK_NFC_BIN", "/usr/local/sbin/kk-nfc");
+		if (!g_ar_nfc_acik) {
+			toast_goster("Önce NFC gücünü açın");
+			return;
+		}
+		if (g_nfc_kip == idx + 1) {
+			nfc_islem_durdur();
+			arac_metin_ayarla("NFC işlemi durduruldu.");
+			arac_boya();
+			return;
+		}
+		if (idx == 0) {
+			const char *av[] = { nbin, "oku", "10", "--kaydet", "son-okunan", NULL };
+			nfc_islem_baslat(1, av, "Etiket bekleniyor (10 sn)…\nEtiketi telefonun arkasına yaklaştırın.");
+		} else if (idx == 1) {
+			if (g_ar_nfc_n <= 0) {
+				nfc_komut_calistir("olustur test-etiket metin Kara-Kutu-NFC-Test", raw, sizeof(raw));
+				arac_nfc_yukle();
+			}
+			if (g_ar_nfc_n <= 0) {
+				toast_goster("Yazılacak etiket oluşturulamadı");
+				return;
+			}
+			const char *ad = g_ar_nfc_ad[g_ar_nfc_sec];
+			const char *av[] = { nbin, "yaz", "dosya", ad, "10", NULL };
+			char msg[160];
+			snprintf(msg, sizeof(msg), "Yazılacak etiket: %s\nBoş/yazılabilir etiketi yaklaştırın (10 sn)…", ad);
+			nfc_islem_baslat(2, av, msg);
+		} else if (idx == 2) {
+			if (g_ar_nfc_n <= 0) {
+				toast_goster("Önce bir kendi etiketinizi okuyup kaydedin");
+				return;
+			}
+			const char *ad = g_ar_nfc_ad[g_ar_nfc_sec];
+			const char *av[] = { nbin, "taklit", ad, "30", NULL };
+			char msg[160];
+			snprintf(msg, sizeof(msg), "Kart taklidi (T4T HCE): %s\nOkuyucu yaklaştırın (30 sn) · Durdurmak için tekrar basın.", ad);
+			nfc_islem_baslat(3, av, msg);
+		}
 	}
 }
 
@@ -11042,7 +11345,7 @@ static int dene(void)
 		sistem_metin(&si2, sm2, sizeof(sm2));
 		DENE(strstr(sm2, "Wi-Fi seviyesi: —") && strstr(sm2, "Wi-Fi ölçümü: ölçüm yok") && !strstr(sm2, "Wi-Fi hızı"),
 		     "sistem metni: hiz yoksa satir yok");
-		DENE(!strcmp(KABUK_SURUM, "G164-21"), "surum G164-21");
+		DENE(!strcmp(KABUK_SURUM, "G168-23"), "surum G168-23");
 	}
 
 	/* G144: Kablosuz ekran karti durum ayristirma + kural 22a maske 3 */
@@ -11261,6 +11564,19 @@ static int dene(void)
 		DENE(bd.cihaz_say == 2 && !strcmp(bd.cihaz[0], "Kulaklik") && !strcmp(bd.cihaz[1], "Hoparlor Pro"),
 		     "g160-bt: MAC suzuldu ve tekillestirildi");
 		DENE(bt_ad_temizle("AA-BB-CC-DD-EE-FF", temiz, sizeof(temiz)) == 0, "g160-bt: saf MAC reddedildi");
+	}
+
+	/* G168: NFC durum ve kayitli etiket listesi cozumleme */
+	{
+		int na = -1;
+		char nb[128], nad[4][40], nac[4][96];
+		nfc_durum_coz("NFC_DURUM|KAPALI|etiket=0|besleme=kesik|i2c4=bekliyor\n", &na, nb, sizeof(nb));
+		DENE(na == 0 && strstr(nb, "Kapalı") != NULL, "g168-nfc: kapali durum");
+		nfc_durum_coz("NFC_DURUM|ACIK|etiket=2|acik=1 nci=2.0|acik=1\n", &na, nb, sizeof(nb));
+		DENE(na == 1 && strstr(nb, "PN553") != NULL, "g168-nfc: acik durum");
+		int nn = nfc_liste_coz("ETIKET|test-1|T2T|04112233|metin|Merhaba\nETIKET|kart-2|T4T|08AABBCC|uri|https://example.org\n", nad, nac, 4);
+		DENE(nn == 2 && !strcmp(nad[0], "test-1") && strstr(nac[0], "Merhaba") && !strcmp(nad[1], "kart-2"),
+		     "g168-nfc: etiket listesi coz");
 	}
 
 	/* Turkce glifler (normal + kalin yazi tipi) */

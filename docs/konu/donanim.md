@@ -13,16 +13,17 @@ Son güncelleme: 2026-12-26 (G165–G167, Günlük 36 `daily-36`).
   5. `SH6`: `SUB_CMD_SET_PARAMET_REQ` (4.9 DT `g_sensor_platform_data` 92 B eksen haritası) + `OPEN_REQ` + `INTERVAL_REQ (250 ms)` → IOMCU ivme örneklerini `TAG_SHAREMEM (0x8E)` / `CMD_SHMEM_AP_RECV_REQ (0x3B)` (`msg_type=1 SHORT`, checksum doğrulamalı, 36 B = `24 B pkt_common_data_t + 12 B s32[3]`) üzerinden `0x13704C00 + offset`'e yazar; sürücü `xyz` sysfs'inde `x y z say ts` (µg, 1 g ≈ `1 000 000`) sunar.
 - **Kabul ve kararlılık:** Cihazda **10/10 aç/kapa döngüsü** hatasız (`hata=0`, açıkken her döngüde +2 örnek, kapatınca +0); masa üstünde `z ≈ +1 005 000 µg` (`+1,005 g`). **Günlük 36** (`4838b38a…`) 8,44 saat kesintisiz çalıştı (`HUKUM: SAGLIKLI`, `2–2,5. sa` yazma `33 176 sektör/sa`, 8,4 sa ort. `30 845 sektör/sa`, `TAINT/PSTORE/Oops=0`, `11+p8` birebir aynı).
 
-## 2. NFC Donanım Tespiti — NXP PN553 (Sürücü Henüz Yok)
-- **Kaynak:** 4.9 canlı DT (`canli.dts:5610-5629`) ve 4.9 sürücüsü (`pn547.c`), G165–G166 salt okuma incelemesi (`work/g165/nfc/NFC-DONANIM-RAPORU.md`).
-- **Donanım:** **NXP PN553**, I2C4 (`0xFDF0D000`, `kk-i2c4-kapi` ana hatta mevcut) adres **`0x28`**.
+## 2. NFC — NXP PN553 (`kk-pn553`, Günlük 37)
+- **Kaynak:** 4.9 canlı DT (`canli.dts:5610-5629`) ve 4.9 sürücüsü (`pn547.c`), G165–G168 doğrulaması.
+- **Donanım:** **NXP PN553** (NCI 1.0, `mfr=0x04`, `fw=1.25`), I2C4 (`0xFDF0D000`, `kk-i2c4-kapi` arkasında) adres **`0x28`**.
 - **Pinler ve saat:**
-  - `VEN` (`nfc_on_type = "gpio"`): `gpio6.3` (`0xE8A11000`, `gpio051`).
-  - `IRQ`: `gpio18.3` (`0xFFF28000`, `gpio147`, SPI 102 — `kk-tus` ile banka paylaşımına dikkat).
-  - `DLOAD`: `gpio28.4` (`0xFFF1D000`, `gpio228` — **sabit 0 kalır, indirme kipi ASLA açılmaz**).
-  - Saat: `clk_status = "pmu_hi6555v200"` (`pn547.c:2214` PMU/donanım kontrollü; CPU/PMU yazması gerekmez).
-  - `nfc_ese_type = "hisee"` (**HISEE / eSE kapalı kalır, okunmaz/yazılmaz**).
-- **Durum:** Donanım kesinleşti; ana hat sürücüsü ve NCI (etiket oku/yaz/kart taklidi) sonraki aşamada geliştirilecek.
+  - `VEN` (`nfc_on_type = "gpio"`): `gpio6.3` (`0xE8A11000`, `gpio051`, `pclk_gpio6` CRG `+0x10/+0x18` bit 6). Açılışta `VEN=0` (yonga beslemesi kesik); açılışta 0 donanım yazması.
+  - `IRQ`: `gpio18.3` (`0xFFF28000`, `gpio147`, SPI 102 — `kk-tus-k3` VolUp pin 0 ile `IRQF_SHARED | IRQF_ONESHOT` + ortak `kk_g18_pl_lock` spinlock'u üzerinden çakışmasız paylaşılır).
+  - `DLOAD`: `gpio28.4` (`0xFFF1D000`, `gpio228`) — **salt okunur**, açılış öncesi `0` olduğu doğrulanır; indirme kipi (`ioctl arg=2`) ve `gpio28` yazması çekirdekte `-EPERM` ile engellenir.
+  - Saat: `clk_status = "pmu_hi6555v200"` — PMU donanımdan otomatik saat verir (`clk_out0=0`, SCTRL yazması gerekmez; isteğe bağlı `clk_out0` yedek yolu mevcuttur).
+  - **HISEE / eSE:** çekirdek NCI TX güvenlik duvarı (`kk-pn553-karar.h`, 567/567 birim testi) `GID=0x02` (NFCEE), `ConnID!=0`, `DH (0x00)` dışı listen yönlendirmesi ve NXP eSE/SWP/DLOAD komutlarını `-EPERM` ile engeller.
+- **Kullanıcı alanı ve kabuk:** `/usr/local/sbin/kk-nfc` (`GLIBC ≤ 2.34`, 23/23 birim testi) üç kipi destekler: etiket oku (NFC-A/B/F/V, T2T/T4T NDEF), etiket yaz (T2T/T4T NDEF + geri okuma doğrulaması, kilitli/EMV red) ve kart taklidi (T4T ISO-DEP HCE, **yalnız** `/var/lib/kk-nfc/etiketler/` içindeki kayıtlı kendi etiketlerle, salt okunur CC). Kabuk `G168-23` Sayfa 12 > NFC sekmesinde aç/kapat (açılışta kapalı) ve üç kip düğmesi sunulur.
+- **Kabul:** Canlı cihazda `NXP PN553 NCI 1.0 (mfr=0x04 fw=1.25 clk_out0=0)`, 3 kip NCI akışı (Oku/Yaz/Kart Taklidi Listen Mode), çekirdek HISEE/DLOAD ret testleri (`red=9`), `10/10` aç/kapa (`tx=64 rx=64 irq_say=64 hata=0`), `kk-tus` (`g18 ie=01`) ve `kk-iomcu-accel` gerilemesiz doğrulandı.
 
 ## 3. HHEE / HKIP Çekirdek Modülü Bulgusu (G163–G166)
 - Kirin 710'da EL2 hipervizör (Huawei HHEE / HKIP) çekirdek modülü (`CONFIG_MODULES=y` + `insmod`) tarafından yeni kurulan sayfa-tablosu girdilerini `TABLE_PXN` ile işaretlemektedir; dinamik `.ko` yürütülmesi EL2 tarafından engellenir (stok 4.9 `CONFIG_MODULE_SIG_FORCE=y` + `CONFIG_HISI_HHEE_TOKEN=y` kullanır; açık kaynak 4.9 ağacında `hhee_lkm_update`/`hkip_register_ro_mod` boş stub'dır, bkz. `work/g165/hhee/HHEE-ARASTIRMA.md`).

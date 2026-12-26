@@ -900,7 +900,18 @@ int main(int argc, char **argv)
 	if (!strcmp(argv[1], "usb-kip-durum")) return usb_kip_durum();
 	if (!strcmp(argv[1], "usb-kip") && argc >= 3) return usb_kip_sec(argv[2]);
 	if (!strcmp(argv[1], "nfc-durum")) {
-		printf("NFC|VAR|NXP PN553 (I2C4 0x28)|Ana hatta surucu yok; VEN (gpio6.3) + clk_out0 yazmasi onay bekliyor\n");
+		FILE *nf = popen("/usr/local/sbin/kk-nfc durum 2>/dev/null", "r");
+		char nb[256] = "";
+		if (nf) {
+			if (fgets(nb, sizeof(nb), nf)) {
+				nb[strcspn(nb, "\r\n")] = 0;
+				printf("%s\n", nb);
+				pclose(nf);
+				return 0;
+			}
+			pclose(nf);
+		}
+		printf("NFC_DURUM|KAPALI|etiket=0|besleme=kesik|surucu_bekleniyor\n");
 		return 0;
 	}
 	return 2;
