@@ -12,7 +12,7 @@
 #   kk-kablosuz-ekran yenile                           -> kart acik kalp atisi
 #   kk-kablosuz-ekran olcek sigdir|doldur|uzat         -> olcek kipini kalici + canli (/run/kk-mice/olcek) ayarlar
 #   kk-kablosuz-ekran uibc dokun|fare|kapali           -> UIBC dokunma kipini kalici ayarlar (bosta dinliyorsa yeniler)
-#   kk-kablosuz-ekran mod hepsi|720p60|1080p30|720p30  -> video kipini kalici ayarlar (bosta dinliyorsa yeniler)
+#   kk-kablosuz-ekran mod hepsi|720p60|1080p30|1080p60|720p30 -> video kipini kalici ayarlar (bosta dinliyorsa yeniler)
 #   kk-kablosuz-ekran durum                            -> tek satir durum (kabuk Sayfa 10 okur; Kural 22a ekran icindir)
 #   kk-kablosuz-ekran calis                            -> hizmet ici ana dongu (her ~9,5 dk dinleme penceresini yeniler)
 set -u
@@ -58,7 +58,7 @@ olcek_oku() {
 mod_oku() {
 	v=$(cat "$MOD_KAL" 2>/dev/null || true)
 	case "$v" in
-		hepsi|720p60|1080p30|720p30) printf '%s' "$v" ;;
+		hepsi|720p60|1080p30|1080p60|720p30) printf '%s' "$v" ;;
 		*) printf 'hepsi' ;;
 	esac
 }
@@ -205,7 +205,7 @@ calis() {
 			echo schedutil > /sys/devices/system/cpu/cpufreq/policy4/scaling_governor 2>/dev/null || true
 			echo 1000 > /sys/module/hi1102_plat/parameters/kk_m3b_kesme_yedek_ms 2>/dev/null || true
 		fi
-		rm -f "$B3_F" "$EKRAN_F" "$DURUM_F" "$META_F" "$RUN_DIR/pid" 2>/dev/null || true
+		rm -f "$B3_F" "$EKRAN_F" "$DURUM_F" "$META_F" "$RUN_DIR/pid" "$RUN_DIR/arkaplan" "$RUN_DIR/komut" "$RUN_DIR/uibc-tus" 2>/dev/null || true
 	}
 	trap temizle EXIT
 	trap 'TERM_ISTEK=1; exit 0' INT TERM
@@ -247,7 +247,7 @@ calis() {
 		[ "$TERM_ISTEK" = 0 ] && kill -0 "$E3_PID" 2>/dev/null || break
 		now=$(simdi_sn)
 		akis=0
-		grep -qE '^durum=(akis|baglaniyor)$' "$DURUM_F" 2>/dev/null && akis=1
+		grep -qE '^durum=(akis|baglaniyor|arkaplan)$' "$DURUM_F" 2>/dev/null && akis=1
 
 		# G162-A1: Akis (PLAY) baslayinca P2P_LISTEN derhal dursun; ekran_birak'ta (bekliyor) yeniden baslasin.
 		if [ "$akis" = 1 ]; then
@@ -303,7 +303,7 @@ durdur_ic() {
 		systemctl stop "$UNIT" 2>/dev/null || true
 	fi
 	echo 0 > "$P_DINLE" 2>/dev/null || true
-	rm -f "$B3_F" "$EKRAN_F" "$DURUM_F" "$META_F" 2>/dev/null || true
+	rm -f "$B3_F" "$EKRAN_F" "$DURUM_F" "$META_F" "$RUN_DIR/arkaplan" "$RUN_DIR/komut" "$RUN_DIR/uibc-tus" 2>/dev/null || true
 }
 
 baslat_ic() {
@@ -328,7 +328,7 @@ baslat_ic() {
 }
 
 yeniden_baslat_bosta() {
-	if etkin_mi && ! grep -q '^durum=akis$' "$DURUM_F" 2>/dev/null; then
+	if etkin_mi && ! grep -qE '^durum=(akis|arkaplan)$' "$DURUM_F" 2>/dev/null; then
 		durdur_ic
 		baslat_ic >/dev/null
 	fi
@@ -415,14 +415,14 @@ case "${1:-}" in
 		;;
 	mod)
 		case "${2:-}" in
-			hepsi|720p60|1080p30|720p30)
+			hepsi|720p60|1080p30|1080p60|720p30)
 				mkdir -p "$CONF_DIR" 2>/dev/null || true
 				printf '%s\n' "$2" > "$MOD_KAL.tmp.$$" && mv -f "$MOD_KAL.tmp.$$" "$MOD_KAL"
 				yeniden_baslat_bosta
 				echo "TAMAM mod=$2"
 				;;
 			*)
-				echo "HATA: gecerli mod: hepsi | 720p60 | 1080p30 | 720p30" >&2
+				echo "HATA: gecerli mod: hepsi | 720p60 | 1080p30 | 1080p60 | 720p30" >&2
 				exit 64
 				;;
 		esac

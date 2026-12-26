@@ -192,11 +192,12 @@ struct kk_gpu_sunum {
 	unsigned prog_nv12;
 	unsigned prog_cur;
 	unsigned tex_y, tex_u, tex_v, tex_cur;
-	unsigned tex_yp_sol, tex_yp_sag;
+	unsigned tex_yp_sol, tex_yp_sag, tex_yp_kart;
 	int tex_w, tex_h;
 	enum kk_pix_fmt tex_fmt;
 	unsigned long cur_nesil;
 	unsigned long yp_nesil;
+	unsigned long kart_nesil;
 	uint32_t cur_w, cur_h;
 	int video_var;
 };
@@ -359,6 +360,7 @@ static inline void kk_gpu_kapat(struct kk_gpu_sunum *g)
 			if (g->tex_cur) g->glDeleteTextures(1, &g->tex_cur);
 			if (g->tex_yp_sol) g->glDeleteTextures(1, &g->tex_yp_sol);
 			if (g->tex_yp_sag) g->glDeleteTextures(1, &g->tex_yp_sag);
+			if (g->tex_yp_kart) g->glDeleteTextures(1, &g->tex_yp_kart);
 			if (g->prog_i420) g->glDeleteProgram(g->prog_i420);
 			if (g->prog_nv12) g->glDeleteProgram(g->prog_nv12);
 			if (g->prog_cur) g->glDeleteProgram(g->prog_cur);
@@ -616,11 +618,11 @@ static inline int kk_gpu_ac(struct kk_gpu_sunum *g, int yatay, enum kk_olcek_kip
 	g->glUseProgram(g->prog_cur);
 	g->glUniform1i(g->glGetUniformLocation(g->prog_cur, "uCur"), 0);
 
-	unsigned t[6] = { 0, 0, 0, 0, 0, 0 };
-	g->glGenTextures(6, t);
+	unsigned t[7] = { 0, 0, 0, 0, 0, 0, 0 };
+	g->glGenTextures(7, t);
 	g->tex_y = t[0]; g->tex_u = t[1]; g->tex_v = t[2]; g->tex_cur = t[3];
-	g->tex_yp_sol = t[4]; g->tex_yp_sag = t[5];
-	for (int i = 0; i < 6; i++) {
+	g->tex_yp_sol = t[4]; g->tex_yp_sag = t[5]; g->tex_yp_kart = t[6];
+	for (int i = 0; i < 7; i++) {
 		g->glBindTexture(KK_GL_TEXTURE_2D, t[i]);
 		g->glTexParameteri(KK_GL_TEXTURE_2D, KK_GL_TEXTURE_MIN_FILT, KK_GL_LINEAR);
 		g->glTexParameteri(KK_GL_TEXTURE_2D, KK_GL_TEXTURE_MAG_FILT, KK_GL_LINEAR);
@@ -882,14 +884,16 @@ static inline void kk_gpu_sahne_ciz_yp(struct kk_gpu_sunum *g, const struct kk_i
 		g->glDisable(KK_GL_BLEND);
 	}
 
-	/* G159-D: Sigdir kipinde yan paneller (1 Hz doku yukleme, 2 GPU cizim cagrisi) */
-	if (yp && yp->gorunur && g->olcek == KK_OLCEK_SIGDIR && g->yatay && g->oy >= 100u) {
+	/* G159-D / G164-F: Yan paneller (tam veya 5 sn gecici sag bant) + Pil/Wi-Fi kucuk karti */
+	if (yp && g->yatay && (yp->gorunur || yp->sag_gorunur)) {
 		if (yp->surum != g->yp_nesil) {
 			g->glActiveTexture(KK_GL_TEXTURE0);
 			g->glPixelStorei(KK_GL_UNPACK_ROW_LEN, 0);
-			g->glBindTexture(KK_GL_TEXTURE_2D, g->tex_yp_sol);
-			g->glTexImage2D(KK_GL_TEXTURE_2D, 0, KK_GL_RGBA, (int)KK_YP_W, (int)KK_YP_H, 0,
-					KK_GL_RGBA, KK_GL_UNSIGNED_BYTE, yp->sol_px);
+			if (yp->gorunur) {
+				g->glBindTexture(KK_GL_TEXTURE_2D, g->tex_yp_sol);
+				g->glTexImage2D(KK_GL_TEXTURE_2D, 0, KK_GL_RGBA, (int)KK_YP_W, (int)KK_YP_H, 0,
+						KK_GL_RGBA, KK_GL_UNSIGNED_BYTE, yp->sol_px);
+			}
 			g->glBindTexture(KK_GL_TEXTURE_2D, g->tex_yp_sag);
 			g->glTexImage2D(KK_GL_TEXTURE_2D, 0, KK_GL_RGBA, (int)KK_YP_W, (int)KK_YP_H, 0,
 					KK_GL_RGBA, KK_GL_UNSIGNED_BYTE, yp->sag_px);
@@ -901,11 +905,42 @@ static inline void kk_gpu_sahne_ciz_yp(struct kk_gpu_sunum *g, const struct kk_i
 		float ay0 = (float)KK_YP_ALT_Y0, ay1 = (float)(KK_YP_ALT_Y0 + KK_YP_W);
 		g->glDisable(KK_GL_BLEND);
 		if (g->yatay == 1) {
-			kk_gpu_yp_dortgen(g, g->tex_yp_sol, x0, uy0, x1, uy1, 1);
-			kk_gpu_yp_dortgen(g, g->tex_yp_sag, x0, ay0, x1, ay1, 1);
+			if (yp->gorunur && g->olcek == KK_OLCEK_SIGDIR && g->oy >= 100u)
+				kk_gpu_yp_dortgen(g, g->tex_yp_sol, x0, uy0, x1, uy1, 1);
+			if (yp->sag_gorunur)
+				kk_gpu_yp_dortgen(g, g->tex_yp_sag, x0, ay0, x1, ay1, 1);
 		} else {
-			kk_gpu_yp_dortgen(g, g->tex_yp_sol, x0, ay0, x1, ay1, 2);
-			kk_gpu_yp_dortgen(g, g->tex_yp_sag, x0, uy0, x1, uy1, 2);
+			if (yp->gorunur && g->olcek == KK_OLCEK_SIGDIR && g->oy >= 100u)
+				kk_gpu_yp_dortgen(g, g->tex_yp_sol, x0, ay0, x1, ay1, 2);
+			if (yp->sag_gorunur)
+				kk_gpu_yp_dortgen(g, g->tex_yp_sag, x0, uy0, x1, uy1, 2);
+		}
+		if (yp->kart_tip != KK_YP_KART_YOK && yp->gorunur) {
+			if (yp->kart_surum != g->kart_nesil) {
+				g->glActiveTexture(KK_GL_TEXTURE0);
+				g->glPixelStorei(KK_GL_UNPACK_ROW_LEN, 0);
+				g->glBindTexture(KK_GL_TEXTURE_2D, g->tex_yp_kart);
+				g->glTexImage2D(KK_GL_TEXTURE_2D, 0, KK_GL_RGBA,
+						(int)KK_YP_KART_W, (int)KK_YP_KART_H, 0,
+						KK_GL_RGBA, KK_GL_UNSIGNED_BYTE, yp->kart_px);
+				g->kart_nesil = yp->kart_surum;
+			}
+			g->glEnable(KK_GL_BLEND);
+			g->glBlendFunc(KK_GL_SRC_ALPHA, KK_GL_ONE_MINUS_SRCA);
+			if (g->yatay == 1) {
+				float kx0 = (float)(KK_YP_H - (KK_YP_KART_UY + KK_YP_KART_H));
+				float kx1 = (float)(KK_YP_H - KK_YP_KART_UY);
+				float ky0 = (float)KK_YP_KART_UX;
+				float ky1 = (float)(KK_YP_KART_UX + KK_YP_KART_W);
+				kk_gpu_yp_dortgen(g, g->tex_yp_kart, kx0, ky0, kx1, ky1, 1);
+			} else {
+				float kx0 = (float)KK_YP_KART_UY;
+				float kx1 = (float)(KK_YP_KART_UY + KK_YP_KART_H);
+				float ky0 = (float)(2312u - (KK_YP_KART_UX + KK_YP_KART_W));
+				float ky1 = (float)(2312u - KK_YP_KART_UX);
+				kk_gpu_yp_dortgen(g, g->tex_yp_kart, kx0, ky0, kx1, ky1, 2);
+			}
+			g->glDisable(KK_GL_BLEND);
 		}
 	}
 

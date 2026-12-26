@@ -1,0 +1,12 @@
+[Unit]
+Description=Kara Kutu IOMCU ivmeolcer hazirlama (SH0-SH5, sensor kapali)
+After=local-fs.target
+Before=kk-kabuk.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '[ -w /sys/devices/platform/soc/fff22000.iomcu-accel/komut ] && echo hazirla > /sys/devices/platform/soc/fff22000.iomcu-accel/komut || true'
+
+[Install]
+WantedBy=multi-user.target

@@ -126,7 +126,7 @@ static int m4_cea_fps(unsigned cea)
 	return 0;
 }
 
-static int m4_video_logla(const char *val)
+static int m4_video_logla(const char *val, int *sec_h_out)
 {
 	char tok[7][32];
 	int nt = 0;
@@ -169,6 +169,12 @@ static int m4_video_logla(const char *val)
 	else if (lvl == 0x10u) lvl_s = "L4.2";
 	wfd_cea_ad(cea, vesa, hh, secilen, sizeof(secilen));
 	int fps = m4_cea_fps(cea);
+	if (sec_h_out) {
+		if (cea & ((1u << 7) | (1u << 8) | (1u << 9) | (1u << 12) | (1u << 13) | (1u << 14) | (1u << 16)))
+			*sec_h_out = 1080;
+		else if (cea & ((1u << 5) | (1u << 6) | (1u << 10) | (1u << 11) | (1u << 15)))
+			*sec_h_out = 720;
+	}
 	printf("RTSP_RX M4_VIDEO native=0x%02x pref=0x%02x prof=0x%02x(%s) lvl=0x%02x(%s) cea=0x%08x vesa=0x%08x hh=0x%08x secilen=%s fps=%d\n",
 	       nat, pref, prof, prof_s, lvl, lvl_s, cea, vesa, hh, secilen, fps);
 	fflush(stdout);
@@ -298,6 +304,7 @@ struct yuv_yuva {
 	size_t y_kap, uv_kap;
 	int w, h, sy, su, sv;
 	enum kk_pix_fmt fmt;
+	long long t_rtp_us;	/* G163-D: bu karenin ilk RTP paketi varis zamani */
 };
 
 struct e3_durum {
@@ -408,6 +415,11 @@ struct e3_durum {
 	char idr_istek_neden[32];
 	int thread_tip_tercih;		/* 0=oto (dilim>1 slice, dilim==1 frame), 1=slice, 2=frame */
 	int dilim_bakildi;
+	int coz_yapilandir_h;		/* G163-D: cozucu hangi yukseklik+akicilik icin kuruldu */
+	int coz_yapilandir_ak;
+	long long au_rtp_us;		/* G163-D: mevcut AU ilk RTP varis zamani */
+	long long coz_ts_q[16];		/* G163-D: cozucu boru hatti zaman damgasi FIFO */
+	int coz_ts_bas, coz_ts_say;
 
 	/* E3 goruntu sayaclari */
 	unsigned long kare_coz;
@@ -438,8 +450,22 @@ struct e3_durum {
 	int yp_slot_aktif;
 	int yp_slot_x, yp_slot_y;
 	int yp_slot_yan;		/* 1 = mevcut parmak yan bantta basladi (Windows'a gitmez) */
-	int yp_slot_dugme;		/* -1 veya 0..5 */
+	int yp_slot_dugme;		/* -1 veya 0..6 */
+	int yp_slot_sol_kutu;		/* -1 veya 0..3 */
+	int yp_slot_kart;		/* 1 = mevcut parmak acik kart ustunde/kapatmada */
 	unsigned long yp_panel_tik;
+
+	/* G164-F: Arka plan (RTSP canli), 5 sn kaydirma sag bant, kucuk kartlar (8 sn), 10 sn sarj onayi */
+	int arkaplan;
+	long long yp_gecici_son_ms;
+	int yp_kaydir_aktif;
+	int yp_kaydir_bas_ux;
+	long long yp_kart_son_ms;
+	long long yp_sarj_onay_son_ms;
+	int ibat_hist[30];
+	int ibat_hist_n, ibat_hist_pos;
+	long long ibat_hist_son_ms;
+	long long komut_son_ms;
 
 	struct kk_olcum olcum;
 	struct kk_perf perf;
@@ -460,6 +486,7 @@ struct e3_durum {
 	long long fifo_ilk_us;
 	long long fifo_son_gelis_us;
 	int m4_fps;			/* G161-B4: M4 wfd_video_formats muzakere edilen fps (30/60) */
+	int m4_sec_h;			/* G163-D: M4 wfd_video_formats secilen yukseklik (720/1080) */
 	long long fps_pen_bas_us;	/* G161-B4: 500 ms pencere baslangici */
 	unsigned fps_pen_kare;
 	int son_500ms_fps;
@@ -887,21 +914,158 @@ static void yanpanel_dosya_denetle(struct e3_durum *st)
 	}
 }
 
+static const char *arkaplan_dosya_yol(void)
+{
+	const char *e = getenv("KK_MICE_ARKAPLAN_DOSYA");
+	return (e && e[0]) ? e : "/run/kk-mice/arkaplan";
+}
+
+static const char *komut_dosya_yol(void)
+{
+	const char *e = getenv("KK_MICE_KOMUT_DOSYA");
+	return (e && e[0]) ? e : "/run/kk-mice/komut";
+}
+
+static const char *uibc_tus_dosya_yol(void)
+{
+	const char *e = getenv("KK_MICE_UIBC_TUS_DOSYA");
+	return (e && e[0]) ? e : "/run/kk-mice/uibc-tus";
+}
+
+static void dosya_metin_yaz(const char *yol, const char *metin)
+{
+	char tmp[320];
+	snprintf(tmp, sizeof(tmp), "%s.tmp", yol);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0) return;
+	size_t l = strlen(metin);
+	if (l > 0) { ssize_t w = write(fd, metin, l); (void)w; }
+	close(fd);
+	if (rename(tmp, yol) != 0) unlink(tmp);
+}
+
+static void rtsp_idr_iste(struct e3_durum *st, const char *neden);
+
+static void arkaplan_gec(struct e3_durum *st, int wifi_ac)
+{
+	if (!st->rtsp_akis || st->arkaplan)
+		return;
+	st->arkaplan = 1;
+	if (st->yp_mtx_var) pthread_mutex_lock(&st->yp_mtx);
+	st->yp.kart_tip = KK_YP_KART_YOK;
+	st->yp.sarj_onay_kip = -1;
+	st->yp.basili_dugme = -1;
+	if (st->yp_mtx_var) pthread_mutex_unlock(&st->yp_mtx);
+	st->yp_gecici_son_ms = 0;
+	st->yp_kart_son_ms = 0;
+	st->yp_sarj_onay_son_ms = 0;
+
+	sunum_bosa_bekle(st);
+	if (st->gpu_aktif)
+		kk_gpu_orig_geri(&st->gpu);
+	if (st->fb_acik && st->fb.drm_aktif)
+		kk_drm_orig_geri(&st->fb);
+	unlink(ekran_dosya_yol());
+	st->ekran_alinmis = 0;
+	st->fb.siyah_temiz = 0;
+	uibc_evleri_kapat(st);
+	dosya_metin_yaz(arkaplan_dosya_yol(), wifi_ac ? "1:wifi\n" : "1\n");
+	durum_dosya_yaz(st, "arkaplan");
+	printf("E3_ARKAPLAN gecti wifi=%d\n", wifi_ac);
+	fflush(stdout);
+}
+
+static void arkaplan_don(struct e3_durum *st)
+{
+	if (!st->arkaplan)
+		return;
+	st->arkaplan = 0;
+	unlink(arkaplan_dosya_yol());
+	if (st->rtsp_akis && st->fb_acik) {
+		ekran_al(st);
+		st->son_rtp_ms = now_ms();
+		durum_dosya_yaz(st, "akis");
+		rtsp_idr_iste(st, "onplan");
+		yp_tazele(st, 1);
+		printf("E3_ARKAPLAN dondu idr_istendi=1\n");
+		fflush(stdout);
+	}
+}
+
+static int wifi_ssid_oku_ekran(const char *iface, char *out, size_t omax)
+{
+	/* Kural 22a: SSID yalniz cihaz ekraninda gosterilir, gunluge ASLA yazilmaz! */
+	char cmd[128], sat[128];
+	out[0] = '\0';
+	snprintf(cmd, sizeof(cmd), "iw dev %.15s link 2>/dev/null", (iface && iface[0]) ? iface : "wlan0");
+	FILE *fp = popen(cmd, "r");
+	if (!fp) return -1;
+	while (fgets(sat, sizeof(sat), fp)) {
+		char *p = strstr(sat, "SSID:");
+		if (p) {
+			p += 5;
+			while (*p == ' ' || *p == '\t') p++;
+			size_t l = strlen(p);
+			while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r')) p[--l] = '\0';
+			snprintf(out, omax, "%s", p);
+			break;
+		}
+	}
+	pclose(fp);
+	return out[0] ? 0 : -1;
+}
+
+static void sarj_kip_uygula(int mobil)
+{
+	const char *val = mobil ? "mobil\n" : "sunucu\n";
+	int fd = open("/sys/bus/i2c/devices/0-006b/sarj/kip", O_WRONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t w = write(fd, val, strlen(val));
+		(void)w;
+		close(fd);
+	}
+	dosya_metin_yaz("/var/lib/kk-kok/sarj-kip", val);
+	printf("YP_SARJ_KIP uygulandi=%s\n", mobil ? "mobil" : "sunucu");
+	fflush(stdout);
+}
+
 static void yp_tazele(struct e3_durum *st, int zorla)
 {
 	long long now = now_ms();
 	int gorunur = (st->olcek == KK_OLCEK_SIGDIR && st->yanpanel_acik && st->yatay != 0) ? 1 : 0;
+	int sag_gor = (gorunur || (st->yatay != 0 && st->yp_gecici_son_ms > 0 && now < st->yp_gecici_son_ms)) ? 1 : 0;
 	int uibc_h = (st->uibc.etkin && st->uibc.tcp_fd >= 0 && !st->uibc.baglaniyor) ? 1 : 0;
 
+	if (st->yp_gecici_son_ms > 0 && now >= st->yp_gecici_son_ms) {
+		st->yp_gecici_son_ms = 0;
+		zorla = 1;
+	}
+	if (st->yp.kart_tip != KK_YP_KART_YOK && st->yp_kart_son_ms > 0 && now >= st->yp_kart_son_ms) {
+		st->yp.kart_tip = KK_YP_KART_YOK;
+		st->yp.sarj_onay_kip = -1;
+		st->yp_kart_son_ms = 0;
+		st->yp_sarj_onay_son_ms = 0;
+		zorla = 1;
+	}
+	if (st->yp.sarj_onay_kip >= 0 && st->yp_sarj_onay_son_ms > 0 && now >= st->yp_sarj_onay_son_ms) {
+		st->yp.sarj_onay_kip = -1;
+		st->yp.sarj_onay_kalan = 0;
+		st->yp_sarj_onay_son_ms = 0;
+		zorla = 1;
+	}
+
 	if (!zorla && (now - st->yp_son_ms) < 1000 &&
-	    gorunur == st->yp.gorunur && uibc_h == st->yp.uibc_hazir && st->yatay == st->yp.yatay)
+	    gorunur == st->yp.gorunur && sag_gor == st->yp.sag_gorunur &&
+	    uibc_h == st->yp.uibc_hazir && st->yatay == st->yp.yatay)
 		return;
 	st->yp_son_ms = now;
 
 	int wifi_freq = st->yp.wifi_freq;
 	int wifi_rssi = st->yp.wifi_rssi;
-	if (gorunur && !st->sim_mod && (zorla || now - st->yp_wifi_son_ms >= 5000)) {
+	if ((gorunur || sag_gor) && !st->sim_mod && (zorla || now - st->yp_wifi_son_ms >= 5000)) {
 		kk_wifi_sinyal_oku(st->iface, &wifi_freq, &wifi_rssi);
+		if (st->yp.kart_tip == KK_YP_KART_WIFI)
+			wifi_ssid_oku_ekran(st->iface, st->yp.wifi_ssid, sizeof(st->yp.wifi_ssid));
 		st->yp_wifi_son_ms = now;
 	}
 
@@ -910,8 +1074,11 @@ static void yp_tazele(struct e3_durum *st, int zorla)
 	int pil_y = -1;
 	char pil_d = '?';
 	int soc_c = 0;
+	int pil_mv = st->yp.pil_mv, pil_ma = st->yp.pil_ma;
+	int pil_tx10 = st->yp.pil_temp_x10, pil_vbus = st->yp.pil_vbus;
+	int sarj_kip = st->yp.sarj_kip;
 
-	if (gorunur) {
+	if (gorunur || sag_gor) {
 		static const char *const aylar[12] = {
 			"Oca", "\xC5\x9Eub", "Mar", "Nis", "May", "Haz",
 			"Tem", "A\xC4\x9Fu", "Eyl", "Eki", "Kas", "Ara"
@@ -924,8 +1091,7 @@ static void yp_tazele(struct e3_durum *st, int zorla)
 			snprintf(tarih, sizeof(tarih), "%d %s", lt.tm_mday, aylar[mon]);
 		}
 		if (!st->sim_mod) {
-			char b[256];
-			/* G162-C: pil yuzdesi ve sarj durumu kk-saglik kaynagindan (0-006b/sarj/) */
+			char b[384];
 			if (kk_sys_oku("/sys/bus/i2c/devices/0-006b/sarj/yuzde", b, sizeof(b)) == 0)
 				pil_y = kk_parse_s32(b);
 			else if (kk_sys_oku("/sys/class/power_supply/Battery/capacity", b, sizeof(b)) == 0)
@@ -937,21 +1103,38 @@ static void yp_tazele(struct e3_durum *st, int zorla)
 					pil_d = '=';
 				else
 					pil_d = '-';
-			} else if (kk_sys_oku("/sys/class/power_supply/Battery/status", b, sizeof(b)) == 0) {
-				if (!strncasecmp(b, "Charg", 5)) pil_d = '+';
-				else if (!strncasecmp(b, "Full", 4)) pil_d = '=';
-				else pil_d = '-';
+				char *p;
+				if ((p = strstr(b, "vbus=")) != NULL) pil_vbus = kk_parse_s32(p + 5);
+				if ((p = strstr(b, "vbat=")) != NULL) pil_mv = kk_parse_s32(p + 5);
+				if ((p = strstr(b, "ibat=")) != NULL) pil_ma = kk_parse_s32(p + 5);
+				if ((p = strstr(b, "pil=")) != NULL) pil_tx10 = kk_parse_s32(p + 4) / 100;
+			}
+			if (kk_sys_oku("/sys/bus/i2c/devices/0-006b/sarj/kip", b, sizeof(b)) == 0)
+				sarj_kip = strstr(b, "mobil") ? 1 : 0;
+			if (now - st->ibat_hist_son_ms >= 5000 || st->ibat_hist_n == 0) {
+				st->ibat_hist[st->ibat_hist_pos] = pil_ma;
+				st->ibat_hist_pos = (st->ibat_hist_pos + 1) % 30;
+				if (st->ibat_hist_n < 30) st->ibat_hist_n++;
+				st->ibat_hist_son_ms = now;
 			}
 			int tmc = soc_sicaklik_mc();
 			if (tmc > 0) soc_c = tmc / 1000;
 		}
 	}
 
+	int ort_ma = pil_ma;
+	if (st->ibat_hist_n > 0) {
+		long sum = 0;
+		for (int i = 0; i < st->ibat_hist_n; i++) sum += st->ibat_hist[i];
+		ort_ma = (int)(sum / st->ibat_hist_n);
+	}
+
 	if (st->yp_mtx_var) pthread_mutex_lock(&st->yp_mtx);
 	st->yp.gorunur = gorunur;
+	st->yp.sag_gorunur = sag_gor;
 	st->yp.yatay = st->yatay;
 	st->yp.uibc_hazir = uibc_h;
-	if (gorunur) {
+	if (gorunur || sag_gor) {
 		snprintf(st->yp.saat, sizeof(st->yp.saat), "%s", saat);
 		snprintf(st->yp.tarih, sizeof(st->yp.tarih), "%s", tarih);
 		st->yp.pil_yuzde = pil_y;
@@ -959,6 +1142,16 @@ static void yp_tazele(struct e3_durum *st, int zorla)
 		st->yp.wifi_freq = wifi_freq;
 		st->yp.wifi_rssi = wifi_rssi;
 		st->yp.soc_c = soc_c;
+		st->yp.pil_mv = pil_mv;
+		st->yp.pil_ma = pil_ma;
+		st->yp.pil_ort_ma = ort_ma;
+		st->yp.pil_temp_x10 = pil_tx10;
+		st->yp.pil_vbus = pil_vbus;
+		st->yp.sarj_kip = sarj_kip;
+		if (st->yp.sarj_onay_kip >= 0 && st->yp_sarj_onay_son_ms > now)
+			st->yp.sarj_onay_kalan = (int)((st->yp_sarj_onay_son_ms - now + 999) / 1000);
+		else
+			st->yp.sarj_onay_kalan = 0;
 		kk_yp_ciz(&st->yp);
 	} else {
 		st->yp.surum++;
@@ -1177,6 +1370,8 @@ static void *sunum_dongu(void *arg)
 			st->fifo_basladi = 1;
 			st->son_sunum_us = t1;
 			kk_olcum_ciz_ekle(&st->olcum, olc_ts, (uint32_t)ciz_du, (uint32_t)vbl_du);
+			if (yv->t_rtp_us > 0 && t1 > yv->t_rtp_us)
+				kk_olcum_e2e_ekle(&st->olcum, (uint32_t)(t1 - yv->t_rtp_us));
 			unsigned long kc = st->kare_ciz;
 			if (imlec_var && im_t0 > 0 && t1 >= im_t0) {
 				st->imlec_ciz_say++;
@@ -1316,6 +1511,8 @@ static void kare_yakala(const struct kk_yuv_kare *k, void *ctx)
 	st->kare_coz++;
 	st->son_w = k->w;
 	st->son_h = k->h;
+	if (st->arkaplan)
+		return; /* G164-F3: arka planda goruntu cizilmez, RTSP canli kalir */
 	if (!st->akis_bas_ms)
 		st->akis_bas_ms = now_ms();
 	st->akis_son_ms = now_ms();
@@ -1372,6 +1569,13 @@ static void kare_yakala(const struct kk_yuv_kare *k, void *ctx)
 		yv->sy = k->w; yv->su = k->w; yv->sv = 0;
 	}
 	yv->w = k->w; yv->h = k->h; yv->fmt = k->fmt;
+	if (st->coz_ts_say > 0) {
+		yv->t_rtp_us = st->coz_ts_q[st->coz_ts_bas];
+		st->coz_ts_bas = (st->coz_ts_bas + 1) % 16;
+		st->coz_ts_say--;
+	} else {
+		yv->t_rtp_us = 0;
+	}
 
 	long long now_u = mono_us();
 	pthread_mutex_lock(&st->sunum_mtx);
@@ -1440,26 +1644,62 @@ static void au_geldi(const uint8_t *au, size_t len, void *ctx)
 	struct e3_durum *st = (struct e3_durum *)ctx;
 	unsigned long eh = st->dec.coz_hata;
 
-	/* G162-A2: Ilk VCL AU'da dilim sayisina gore slice/frame is parcacigi sec */
-	if (!st->dilim_bakildi && st->dec.tip == 1 && st->threads > 1) {
-		int dilim = kk_h264_au_dilim_say(au, len);
-		if (dilim > 0) {
-			st->dilim_bakildi = 1;
-			int hedef_frame = (st->thread_tip_tercih == 2) ? 1 :
-					  (st->thread_tip_tercih == 1) ? 0 :
-					  (dilim == 1 ? 1 : 0);
-			if (hedef_frame != st->dec.thread_tip) {
-				if (kk_h264_yeniden_kur_kip(&st->dec, hedef_frame, st->threads) == 0) {
-					printf("E3_COZ_TIP dilim=%d tip=%s threads=%d\n",
-					       dilim, hedef_frame ? "frame" : "slice", st->threads);
+	/* G162-A2 + G163-D: Hizli kipinde 720p->1 thread (0 kare gecikme), 1080p->en cok 2 thread (<=1 kare);
+	 * Akici kipinde st->threads (4) korunur. Cozunurluk/akicilik degisirse yeniden kurulur. */
+	if (st->dec.tip == 1) {
+		int ak = __atomic_load_n(&st->akicilik, __ATOMIC_RELAXED);
+		int bil_h = (st->son_h > 0) ? st->son_h : (st->m4_sec_h > 0 ? st->m4_sec_h : 0);
+		if (!st->dilim_bakildi || (bil_h > 0 && (bil_h > 720) != (st->coz_yapilandir_h > 720)) ||
+		    ak != st->coz_yapilandir_ak) {
+			int dilim = kk_h264_au_dilim_say(au, len);
+			if (dilim > 0) {
+				int hedef_th = st->threads;
+				int hedef_frame = (st->thread_tip_tercih == 2) ? 1 :
+						  (st->thread_tip_tercih == 1) ? 0 :
+						  (dilim == 1 ? 1 : 0);
+				if (!ak) {
+					/* Hizli kip: 720p -> 1 thread (0 kare gecikme), 1080p -> <=2 thread */
+					if (bil_h > 720) {
+						if (hedef_th > 2) hedef_th = 2;
+					} else {
+						hedef_th = 1;
+						hedef_frame = 0;
+					}
+				}
+				if (hedef_th <= 1)
+					hedef_frame = 0;
+				st->dilim_bakildi = 1;
+				st->coz_yapilandir_h = bil_h;
+				st->coz_yapilandir_ak = ak;
+				if (hedef_frame != st->dec.thread_tip || hedef_th != st->dec.threads) {
+					if (kk_h264_yeniden_kur_kip(&st->dec, hedef_frame, hedef_th) == 0) {
+						st->coz_ts_bas = 0;
+						st->coz_ts_say = 0;
+						printf("E3_COZ_TIP dilim=%d tip=%s threads=%d akicilik=%s h=%d\n",
+						       dilim, hedef_frame ? "frame" : "slice", hedef_th,
+						       ak ? "akici" : "hizli", bil_h);
+						fflush(stdout);
+					}
+				} else {
+					printf("E3_COZ_TIP dilim=%d tip=%s threads=%d akicilik=%s h=%d\n",
+					       dilim, hedef_frame ? "frame" : "slice", hedef_th,
+					       ak ? "akici" : "hizli", bil_h);
 					fflush(stdout);
 				}
-			} else {
-				printf("E3_COZ_TIP dilim=%d tip=%s threads=%d\n",
-				       dilim, hedef_frame ? "frame" : "slice", st->threads);
-				fflush(stdout);
 			}
 		}
+	}
+
+	/* G163-D: Bu AU'nun ilk RTP varis zamanini boru hatti FIFO'suna it */
+	{
+		long long tr = st->au_rtp_us ? st->au_rtp_us : mono_us();
+		st->au_rtp_us = 0;
+		if (st->coz_ts_say >= 16) {
+			st->coz_ts_bas = (st->coz_ts_bas + 1) % 16;
+			st->coz_ts_say--;
+		}
+		st->coz_ts_q[(st->coz_ts_bas + st->coz_ts_say) % 16] = tr;
+		st->coz_ts_say++;
 	}
 
 	long long t0 = mono_us();
@@ -1755,6 +1995,12 @@ static void yp_dugme_calistir(struct e3_durum *st, int dugme)
 	if (dugme < 0 || dugme >= KK_YP_DUGME_N)
 		return;
 	st->yp_panel_tik++;
+	if (dugme == KK_YP_ANAEKRAN) {
+		printf("YP_DUGME anaekran\n");
+		fflush(stdout);
+		arkaplan_gec(st, 0);
+		return;
+	}
 	if (dugme == KK_YP_KES) {
 		printf("YP_DUGME kes\n");
 		fflush(stdout);
@@ -1780,6 +2026,67 @@ static void yp_dugme_calistir(struct e3_durum *st, int dugme)
 		rc = kk_uibc_klavye_tus(&st->uibc, 0x09u, 0x12u, 0x006fu, 0x0000u, uibc_tx_gonder, st);
 	printf("YP_DUGME id=%d rc=%d tx_key=%lu\n", dugme, rc, st->uibc.tx_key);
 	fflush(stdout);
+}
+
+static void komut_dosya_denetle(struct e3_durum *st)
+{
+	char buf[256];
+	int fd;
+	ssize_t n;
+
+	/* 1) /run/kk-mice/komut: "onplan" veya "kes" */
+	fd = open(komut_dosya_yol(), O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		unlink(komut_dosya_yol());
+		if (n > 0) {
+			buf[n] = '\0';
+			while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' '))
+				buf[--n] = '\0';
+			if (!strcmp(buf, "onplan")) {
+				arkaplan_don(st);
+			} else if (!strcmp(buf, "kes")) {
+				printf("E3_KOMUT kes\n");
+				fflush(stdout);
+				if (st->rtsp_fd >= 0 && st->rtsp_akis)
+					rtsp_teardown_gonder(st);
+				else
+					rtsp_kapat(st);
+				mice_istemci_kapat(st);
+				return;
+			}
+		}
+	}
+
+	/* 2) /run/kk-mice/uibc-tus: arka/on planda Makro tuslarini canli UIBC'den gonder ("mod hid") */
+	fd = open(uibc_tus_dosya_yol(), O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		unlink(uibc_tus_dosya_yol());
+		if (n > 0 && st->uibc.etkin && st->uibc.tcp_fd >= 0 && !st->uibc.baglaniyor) {
+			buf[n] = '\0';
+			char *p = buf;
+			while (*p) {
+				while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+				if (!*p) break;
+				char *e1 = NULL, *e2 = NULL;
+				unsigned long mod = strtoul(p, &e1, 0);
+				if (e1 == p) break;
+				unsigned long hid = strtoul(e1, &e2, 0);
+				if (e2 == e1) break;
+				int rc = kk_uibc_klavye_tus(&st->uibc, (uint8_t)(mod & 0xffu),
+							    (uint8_t)(hid & 0xffu), 0u, 0u,
+							    uibc_tx_gonder, st);
+				printf("UIBC_MAKRO mod=0x%02lx hid=0x%02lx rc=%d\n",
+				       mod & 0xfful, hid & 0xfful, rc);
+				fflush(stdout);
+				p = e2;
+				while (*p && *p != '\n') p++;
+			}
+		}
+	}
 }
 
 static void uibc_ev_oku_idx(struct e3_durum *st, int idx)
@@ -1818,45 +2125,136 @@ static void uibc_ev_oku_idx(struct e3_durum *st, int idx)
 			size_t n = (size_t)r / sizeof(struct input_event);
 			for (size_t i = 0; i < n; i++) {
 				const struct input_event *e = &evs[i];
-				/* G159-D: Yan panel dokunma takibi (slot 0); yan bantta baslayan parmak Windows'a ASLA gitmez */
-				if (yp_var) {
+				long long now = now_ms();
+				int sag_gecici = (!yp_var && st->yatay != 0 && st->yp_gecici_son_ms > now) ? 1 : 0;
+				int kart_acik = (st->yp.kart_tip != KK_YP_KART_YOK) ? 1 : 0;
+
+				/* G159-D + G164-F: Yan panel, Pil/Wi-Fi kucuk karti ve 5 sn sag kaydirma takibi */
+				if (st->yatay != 0) {
 					if (e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID && st->uibc.aktif_slot == 0) {
 						int yeni_ak = (e->value >= 0) ? 1 : 0;
-						if (st->yp_slot_aktif && !yeni_ak && st->yp_slot_yan) {
-							int dugme = st->yp_slot_dugme;
-							st->yp_slot_aktif = 0;
-							st->yp_slot_yan = 0;
-							st->yp_slot_dugme = -1;
-							if (st->yp.basili_dugme >= 0) {
-								st->yp.basili_dugme = -1;
-								yp_tazele(st, 1);
-							}
-							if (dugme >= 0) {
-								yp_dugme_calistir(st, dugme);
-								if (dugme == KK_YP_KES)
+						if (st->yp_slot_aktif && !yeni_ak) {
+							if (st->yp_slot_kart) {
+								int ke = kk_yp_kart_dokun_test(st->yp_slot_x, st->yp_slot_y, st->yatay, st->yp.kart_tip);
+								st->yp_slot_aktif = 0;
+								st->yp_slot_kart = 0;
+								st->yp_slot_yan = 0;
+								if (ke == KK_YP_KE_DIS) {
+									st->yp.kart_tip = KK_YP_KART_YOK;
+									st->yp.sarj_onay_kip = -1;
+									st->yp_kart_son_ms = 0;
+									st->yp_sarj_onay_son_ms = 0;
+									yp_tazele(st, 1);
+								} else if (ke == KK_YP_KE_SUNUCU || ke == KK_YP_KE_MOBIL) {
+									int hedef = (ke == KK_YP_KE_MOBIL) ? 1 : 0;
+									if (st->yp.sarj_kip == hedef) {
+										st->yp.sarj_onay_kip = -1;
+										st->yp_sarj_onay_son_ms = 0;
+										st->yp_kart_son_ms = now + 8000;
+									} else if (st->yp.sarj_onay_kip == hedef && now < st->yp_sarj_onay_son_ms) {
+										sarj_kip_uygula(hedef);
+										st->yp.sarj_kip = hedef;
+										st->yp.sarj_onay_kip = -1;
+										st->yp_sarj_onay_son_ms = 0;
+										st->yp_kart_son_ms = now + 8000;
+									} else {
+										st->yp.sarj_onay_kip = hedef;
+										st->yp_sarj_onay_son_ms = now + 10000;
+										st->yp_kart_son_ms = now + 12000;
+									}
+									yp_tazele(st, 1);
+								} else if (ke == KK_YP_KE_WIFI_DEG) {
+									arkaplan_gec(st, 1);
 									return;
+								} else {
+									st->yp_kart_son_ms = now + 8000;
+								}
+								continue;
 							}
-							continue;
+							if (st->yp_slot_yan) {
+								int dugme = st->yp_slot_dugme;
+								int sk = st->yp_slot_sol_kutu;
+								st->yp_slot_aktif = 0;
+								st->yp_slot_yan = 0;
+								st->yp_slot_dugme = -1;
+								st->yp_slot_sol_kutu = -1;
+								st->yp_kaydir_aktif = 0;
+								if (st->yp.basili_dugme >= 0) {
+									st->yp.basili_dugme = -1;
+									yp_tazele(st, 1);
+								}
+								if (dugme >= 0) {
+									if (sag_gecici) st->yp_gecici_son_ms = now + 5000;
+									yp_dugme_calistir(st, dugme);
+									if (dugme == KK_YP_KES || dugme == KK_YP_ANAEKRAN)
+										return;
+								} else if (sk == 1 || sk == 2) {
+									int yeni_k = (sk == 1) ? KK_YP_KART_PIL : KK_YP_KART_WIFI;
+									if (st->yp.kart_tip == yeni_k) {
+										st->yp.kart_tip = KK_YP_KART_YOK;
+										st->yp_kart_son_ms = 0;
+									} else {
+										st->yp.kart_tip = yeni_k;
+										st->yp.sarj_onay_kip = -1;
+										st->yp_sarj_onay_son_ms = 0;
+										st->yp_kart_son_ms = now + 8000;
+										if (yeni_k == KK_YP_KART_WIFI && !st->sim_mod)
+											wifi_ssid_oku_ekran(st->iface, st->yp.wifi_ssid, sizeof(st->yp.wifi_ssid));
+									}
+									yp_tazele(st, 1);
+								}
+								continue;
+							}
 						}
 						st->yp_slot_aktif = yeni_ak;
-						if (!yeni_ak) { st->yp_slot_yan = 0; st->yp_slot_dugme = -1; }
+						if (!yeni_ak) {
+							st->yp_slot_yan = 0;
+							st->yp_slot_kart = 0;
+							st->yp_slot_dugme = -1;
+							st->yp_slot_sol_kutu = -1;
+							st->yp_kaydir_aktif = 0;
+						}
 					} else if (e->type == EV_ABS && e->code == ABS_MT_POSITION_X && st->uibc.aktif_slot == 0) {
 						st->yp_slot_x = e->value;
 					} else if (e->type == EV_ABS && e->code == ABS_MT_POSITION_Y && st->uibc.aktif_slot == 0) {
 						st->yp_slot_y = e->value;
 					} else if (e->type == EV_SYN && e->code == SYN_REPORT && st->yp_slot_aktif) {
-						int dg = -1;
-						if (kk_yp_dokun_test(st->yp_slot_x, st->yp_slot_y, st->yatay, oy, oh, &dg)) {
+						if (kart_acik) {
+							st->yp_slot_kart = 1;
 							st->yp_slot_yan = 1;
-							st->yp_slot_dugme = dg;
-							if (dg != st->yp.basili_dugme) {
-								st->yp.basili_dugme = dg;
-								yp_tazele(st, 1);
-							}
 							continue;
 						}
+						if (yp_var || sag_gecici) {
+							int dg = -1, sk = -1;
+							if (kk_yp_dokun_test_ex(st->yp_slot_x, st->yp_slot_y, st->yatay, oy, oh,
+										sag_gecici ? 1 : 0, &dg, &sk)) {
+								st->yp_slot_yan = 1;
+								st->yp_slot_dugme = dg;
+								st->yp_slot_sol_kutu = sk;
+								if (dg != st->yp.basili_dugme) {
+									st->yp.basili_dugme = dg;
+									yp_tazele(st, 1);
+								}
+								continue;
+							}
+						} else if (!yp_var) {
+							/* G164-F2: Yan paneller kapaliyken sag kenardan ice kaydirma -> 5 sn sag bant */
+							int ux = 0, uy = 0;
+							kk_yp_fiz_to_kullanici(st->yp_slot_x, st->yp_slot_y, st->yatay, &ux, &uy);
+							if (!st->yp_kaydir_aktif && ux >= 2240) {
+								st->yp_kaydir_aktif = 1;
+								st->yp_kaydir_bas_ux = ux;
+							} else if (st->yp_kaydir_aktif && (st->yp_kaydir_bas_ux - ux) >= 80) {
+								st->yp_kaydir_aktif = 0;
+								st->yp_slot_yan = 1;
+								st->yp_slot_dugme = -1;
+								st->yp_gecici_son_ms = now + 5000;
+								yp_tazele(st, 1);
+								continue;
+							}
+						}
 					}
-					if (st->yp_slot_yan)
+					if (st->yp_slot_yan || st->yp_slot_kart)
 						continue;
 				}
 				if (uibc_canli)
@@ -1953,6 +2351,15 @@ static void rtsp_kapat(struct e3_durum *st)
 	__atomic_store_n(&st->son_rtp_ms, 0LL, __ATOMIC_RELAXED);
 	st->son_w = 0;
 	st->son_h = 0;
+	st->arkaplan = 0;
+	st->yp.kart_tip = KK_YP_KART_YOK;
+	st->yp.sarj_onay_kip = -1;
+	st->yp_gecici_son_ms = 0;
+	st->yp_kart_son_ms = 0;
+	st->yp_sarj_onay_son_ms = 0;
+	unlink(arkaplan_dosya_yol());
+	unlink(komut_dosya_yol());
+	unlink(uibc_tus_dosya_yol());
 	ekran_birak(st);
 	durum_dosya_yaz(st, "bekliyor");
 }
@@ -2376,9 +2783,12 @@ static void rtsp_mesaj_isle(struct e3_durum *st, const char *hdr, const char *bo
 				if (vl >= sizeof(vbuf)) vl = sizeof(vbuf) - 1;
 				memcpy(vbuf, v, vl);
 				vbuf[vl] = '\0';
-				int mfps = m4_video_logla(vbuf);
+				int mh = 0;
+				int mfps = m4_video_logla(vbuf, &mh);
 				if (mfps > 0)
 					st->m4_fps = mfps;
+				if (mh > 0)
+					st->m4_sec_h = mh;
 				video_degisti = 1;
 			} else if (ll > 27 && strncmp(p, "wfd_preferred_display_mode:", 27) == 0) {
 				char vbuf[256];
@@ -2752,6 +3162,8 @@ static void *coz_dongu(void *arg)
 		if (st->sunum_acik) pthread_mutex_lock(&st->sunum_mtx);
 		kk_olcum_rtp_ekle(&st->olcum, pkt.rx_us);
 		if (st->sunum_acik) pthread_mutex_unlock(&st->sunum_mtx);
+		if (st->au_rtp_us == 0)
+			st->au_rtp_us = pkt.rx_us;
 		kk_ts_rtp_besle(&st->ts, pkt.veri, (size_t)pkt.len);
 		int k_art = (st->ts.rtp_kayip > eski_kayip);
 		int t_art = (st->ts.ts_hata > eski_tsh);
@@ -2926,7 +3338,9 @@ int main(int argc, char **argv)
 	st.yanpanel_acik = 1;
 	st.yanpanel_dosya = getenv("KK_MICE_YANPANEL_DOSYA");
 	st.yp.basili_dugme = -1;
+	st.yp.sarj_onay_kip = -1;
 	st.yp_slot_dugme = -1;
+	st.yp_slot_sol_kutu = -1;
 	kk_perf_baslat_yap(&st.perf);
 	st.olcum_run_yol = getenv("KK_MICE_OLCUM_DOSYA");
 	if (!st.olcum_run_yol || !st.olcum_run_yol[0]) st.olcum_run_yol = "/run/kk-mice/olcum-son.txt";
@@ -3186,13 +3600,17 @@ int main(int argc, char **argv)
 			fflush(stdout);
 			st.anlik_fps_coz = dc;
 			st.anlik_fps_ciz = dz;
-			durum_dosya_yaz(&st, "akis");
+			durum_dosya_yaz(&st, st.arkaplan ? "arkaplan" : "akis");
 			st.son_rapor_ms = now;
 			st.son_rapor_coz = st.kare_coz;
 			st.son_rapor_ciz = st.kare_ciz;
 			st.son_rapor_bayt = st.ts.rtp_bayt;
 		}
 
+		if (now - st.komut_son_ms >= 50) {
+			komut_dosya_denetle(&st);
+			st.komut_son_ms = now;
+		}
 		if (now - st.son_ayar_ms >= 500) {
 			olcek_dosya_denetle(&st);
 			yon_dosya_denetle(&st);
