@@ -1,6 +1,6 @@
 # Donanım Alt Sistemleri — IOMCU İvmeölçer, NFC PN553 ve HHEE Bulgusu
 
-Son güncelleme: 2026-12-26 (G165–G167, Günlük 36 `daily-36`).
+Son güncelleme: 2026-12-26 (G165–G168, Günlük 37 `daily-37`).
 
 ## 1. IOMCU (Sensorhub) İvmeölçer — Bosch BMI160 (`kk-iomcu-accel`, Günlük 36)
 - **Mimari:** Kirin 710 IOMCU (Cortex-M4/M7) ile AO-IPC (`0xFFF22000`, `ao-mailbox-0` TX / `ao-mailbox-1` RX, SPI 23) ve paylaşılan DDR (`CONFIG_ON_DDR 0x137BF000`, `DDR_LOG_BUFF 0x13740000`, `DDR_SHMEM_CH_SEND 0x13704C00`) üzerinden haberleşen gömülü (`CONFIG_KK_IOMCU_ACCEL=y`) sürücü (`drivers/misc/kk-iomcu-accel.c`).
@@ -25,9 +25,9 @@ Son güncelleme: 2026-12-26 (G165–G167, Günlük 36 `daily-36`).
 - **Kullanıcı alanı ve kabuk:** `/usr/local/sbin/kk-nfc` (`GLIBC ≤ 2.34`, 23/23 birim testi) üç kipi destekler: etiket oku (NFC-A/B/F/V, T2T/T4T NDEF), etiket yaz (T2T/T4T NDEF + geri okuma doğrulaması, kilitli/EMV red) ve kart taklidi (T4T ISO-DEP HCE, **yalnız** `/var/lib/kk-nfc/etiketler/` içindeki kayıtlı kendi etiketlerle, salt okunur CC). Kabuk `G168-23` Sayfa 12 > NFC sekmesinde aç/kapat (açılışta kapalı) ve üç kip düğmesi sunulur.
 - **Kabul:** Canlı cihazda `NXP PN553 NCI 1.0 (mfr=0x04 fw=1.25 clk_out0=0)`, 3 kip NCI akışı (Oku/Yaz/Kart Taklidi Listen Mode), çekirdek HISEE/DLOAD ret testleri (`red=9`), `10/10` aç/kapa (`tx=64 rx=64 irq_say=64 hata=0`), `kk-tus` (`g18 ie=01`) ve `kk-iomcu-accel` gerilemesiz doğrulandı.
 
-## 3. HHEE / HKIP Çekirdek Modülü Bulgusu (G163–G166)
-- Kirin 710'da EL2 hipervizör (Huawei HHEE / HKIP) çekirdek modülü (`CONFIG_MODULES=y` + `insmod`) tarafından yeni kurulan sayfa-tablosu girdilerini `TABLE_PXN` ile işaretlemektedir; dinamik `.ko` yürütülmesi EL2 tarafından engellenir (stok 4.9 `CONFIG_MODULE_SIG_FORCE=y` + `CONFIG_HISI_HHEE_TOKEN=y` kullanır; açık kaynak 4.9 ağacında `hhee_lkm_update`/`hkip_register_ro_mod` boş stub'dır, bkz. `work/g165/hhee/HHEE-ARASTIRMA.md`).
-- EL2 güvenlik denetimi baypas edilmez; yeni sürücüler çekirdeğe **gömülü (`=y`)** olarak derlenir (`ccache` ile artımlı derleme ~33 sn).
+## 3. HHEE / HKIP Çekirdek Modülü Bulgusu (G163–G168)
+- Kirin 710'da EL2 hipervizör (Huawei HHEE / HKIP) çekirdek modülü (`CONFIG_MODULES=y` + `insmod`) tarafından yeni kurulan sayfa-tablosu girdilerini `TABLE_PXN` ile işaretlemektedir; G168'de modül VA bölgesinde önceden kurulu PMD/PUD denemesi (Yol 1) de cihazda çürütüldü — EL2, modül VA aralığının tüm tablo tanımlayıcılarına `TABLE_PXN` politikasını uygular (stok 4.9 `CONFIG_MODULE_SIG_FORCE=y` + `CONFIG_HISI_HHEE_TOKEN=y` kullanır; açık kaynak 4.9 ağacında `hhee_lkm_update`/`hkip_register_ro_mod` boş stub'dır, bkz. `work/g165/hhee/HHEE-ARASTIRMA.md`).
+- EL2 güvenlik denetimi baypas edilmez; yeni sürücüler çekirdeğe **gömülü (`=y`)** olarak derlenir (`ccache` ile artımlı derleme ~10–45 sn).
 
-## 4. Flipper Araç Seti Donanım Etkileşimi (G165)
-- `/usr/local/sbin/kk-arac` (`7bcda408…`) ve kabuk Sayfa 12 (`"Araçlar"`): tüm 7 sekme mevcut onaylı çekirdek/kullanıcı alanı yollarını kullanır (USB HID/UIBC betik çalıştırıcı `g_hid_gonderim` kilidi arkasında + SysRq yasak; pasif Wi-Fi keşif; BLE ad+RSSI; beyaz listeli ağ kontrolleri; salt okunur USB Host + TTL seri; `kk-usb-kip` gadget seçici; NFC donanım durumu). Yeni donanım yazması eklemez.
+## 4. Flipper Araç Seti Donanım Etkileşimi (G165–G168)
+- `/usr/local/sbin/kk-arac` (`526443d6…`, arındırılmış kaynak `if-kurt/kara-kutu` `79fdafc`) ve kabuk Sayfa 12 (`"Araçlar"`): tüm 7 sekme canlı cihazda **7/7 doğrulandı** (0 MAC/SSID sızıntısı) ve mevcut onaylı çekirdek/kullanıcı alanı yollarını kullanır (USB HID/UIBC betik çalıştırıcı `g_hid_gonderim` kilidi arkasında + SysRq yasak; pasif Wi-Fi keşif; BLE ad+RSSI; beyaz listeli ağ kontrolleri; salt okunur USB Host + TTL seri; `kk-usb-kip` gadget seçici; NFC tam sekmesi). Yeni donanım yazması eklemez.
