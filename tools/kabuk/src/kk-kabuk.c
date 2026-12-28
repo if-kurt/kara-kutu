@@ -3486,7 +3486,150 @@ static lv_obj_t *g_pg_yuzde, *g_pg_durum, *g_pg_kart[2];
 static lv_obj_t *g_pg_sl[2][3], *g_pg_sv[2][3];
 static lv_obj_t *g_kip_blok, *g_kseg[2], *g_kseg_ad[2], *g_kseg_alt[2], *g_kip_onay, *g_kip_onay_et, *g_kip_onay_alt;
 static lv_obj_t *g_kip_ok, *g_kip_ok_et, *g_kip_vaz, *g_kip_vaz_et, *g_kip_not;
+static lv_obj_t *g_fcp_kart, *g_fcp_bas, *g_fcp_sw, *g_fcp_sw_et, *g_fcp_durum, *g_fcp_canli;
 static int g_kip_bek;		/* onay bekleyen kip (1/2), 0 yok */
+
+/* G182-A: Huawei FCP 9 V hizli sarj durumu (/sys/kernel/kk_fcp/) */
+struct fcp_d {
+	int var;
+	int durum;		/* 0=kapali 5V, 1=hazirla, 2=9V aktif, 3=kilitli 5V */
+	int istek;		/* 0/1 */
+	int kilit;		/* 0/1 */
+	int dcp, fcp, vbus_var;
+	int vbus_mv, iin_ma, ichg_ma, ibat_ma, vbat_mv;
+	int pil_mc, chip_mc, soc_mc;
+	char etiket[24];	/* ADAPTOR_YOK | 5V | FCP_9V_HAZIR | 9V */
+	char neden[32];
+};
+static struct fcp_d g_fcp;
+static int g_fcp_sw_iceriden;
+
+static int fcp_kv_int(const char *s, const char *k, int *out)
+{
+	size_t kl = strlen(k);
+	const char *p = s;
+
+	while ((p = strstr(p, k)) != NULL) {
+		if ((p == s || p[-1] == ' ' || p[-1] == '\t' || p[-1] == '\n') && p[kl] == '=') {
+			char *end = NULL;
+			long v = strtol(p + kl + 1, &end, 10);
+			if (end && end != p + kl + 1) {
+				*out = (int)v;
+				return 1;
+			}
+		}
+		p += kl;
+	}
+	return 0;
+}
+
+static int fcp_kv_str(const char *s, const char *k, char *out, size_t osz)
+{
+	size_t kl = strlen(k);
+	const char *p = s;
+
+	while ((p = strstr(p, k)) != NULL) {
+		if ((p == s || p[-1] == ' ' || p[-1] == '\t' || p[-1] == '\n') && p[kl] == '=') {
+			const char *q = p + kl + 1;
+			size_t n = 0;
+			while (q[n] && q[n] != ' ' && q[n] != '\t' && q[n] != '\n' && q[n] != '\r' && n + 1 < osz)
+				n++;
+			memcpy(out, q, n);
+			out[n] = '\0';
+			return 1;
+		}
+		p += kl;
+	}
+	return 0;
+}
+
+static int fcp_durum_coz(const char *s, struct fcp_d *d)
+{
+	memset(d, 0, sizeof(*d));
+	d->vbus_mv = -1;
+	d->pil_mc = -999000;
+	d->chip_mc = -999000;
+	d->soc_mc = -999000;
+	if (!s || !s[0])
+		return 0;
+	if (!fcp_kv_str(s, "etiket", d->etiket, sizeof(d->etiket)))
+		return 0;
+	d->var = 1;
+	fcp_kv_int(s, "durum", &d->durum);
+	fcp_kv_int(s, "istek", &d->istek);
+	fcp_kv_int(s, "kilit", &d->kilit);
+	fcp_kv_int(s, "dcp", &d->dcp);
+	fcp_kv_int(s, "fcp", &d->fcp);
+	fcp_kv_int(s, "vbus_var", &d->vbus_var);
+	fcp_kv_int(s, "vbus_mv", &d->vbus_mv);
+	fcp_kv_int(s, "iin_ma", &d->iin_ma);
+	fcp_kv_int(s, "ichg_ma", &d->ichg_ma);
+	fcp_kv_int(s, "ibat_ma", &d->ibat_ma);
+	fcp_kv_int(s, "vbat_mv", &d->vbat_mv);
+	fcp_kv_int(s, "pil_mc", &d->pil_mc);
+	fcp_kv_int(s, "chip_mc", &d->chip_mc);
+	fcp_kv_int(s, "soc_mc", &d->soc_mc);
+	fcp_kv_str(s, "neden", d->neden, sizeof(d->neden));
+	return 1;
+}
+
+static void fcp_etiket_tr(const struct fcp_d *d, char *o, size_t osz)
+{
+	const char *ana = "Adaptör algılanmadı";
+
+	if (!d->var) {
+		snprintf(o, osz, "Hızlı şarj sürücüsü hazır değil");
+		return;
+	}
+	if (!strcmp(d->etiket, "9V"))
+		ana = "9 V'ta";
+	else if (!strcmp(d->etiket, "FCP_9V_HAZIR"))
+		ana = "FCP 9 V hazır";
+	else if (!strcmp(d->etiket, "5V"))
+		ana = "5 V";
+	else
+		ana = "Adaptör algılanmadı";
+
+	if (d->kilit && d->neden[0] && strcmp(d->neden, "-"))
+		snprintf(o, osz, "%s · kilitli (%s)", ana, d->neden);
+	else if (d->istek && strcmp(d->etiket, "9V") && d->neden[0] &&
+		 strcmp(d->neden, "-") && strcmp(d->neden, "5v-bekle") && strcmp(d->neden, "kapali-5v"))
+		snprintf(o, osz, "%s · %s", ana, d->neden);
+	else
+		snprintf(o, osz, "%s", ana);
+}
+
+static int fcp_sysfs_yaz_yol(const char *y, const char *val)
+{
+	int fd = open(y, O_WRONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return -1;
+	n = write(fd, val, strlen(val));
+	close(fd);
+	return n == (ssize_t)strlen(val) ? 0 : -1;
+}
+
+static void fcp_oku_tazele(void)
+{
+	char b[512];
+	const char *y = yol("KK_FCP_DURUM", "/sys/kernel/kk_fcp/durum");
+
+	if (g_goruntu_modu)
+		return;
+	if (oku(y, b, sizeof(b)) > 0)
+		fcp_durum_coz(b, &g_fcp);
+	else
+		memset(&g_fcp, 0, sizeof(g_fcp));
+}
+
+static void fcp_nabiz_besle(void)
+{
+	if (g_goruntu_modu || !g_fcp.var || !g_fcp.istek)
+		return;
+	(void)fcp_sysfs_yaz_yol(yol("KK_FCP_NABIZ", "/sys/kernel/kk_fcp/nabiz"), "1\n");
+}
 static uint32_t g_kip_bek_ms;
 static char g_surum_uname[65];
 
@@ -4051,6 +4194,47 @@ static void kip_onayla(void)
 		toast_goster(k == 2 ? "Şarj kipi: Mobil" : "Şarj kipi: Sunucu");
 	} else {
 		toast_goster("Şarj kipi yazılamadı");
+	}
+	sayfa_yenile();
+}
+
+static void fcp_sw_boya(void)
+{
+	if (!g_fcp_sw || !g_fcp_sw_et)
+		return;
+	if (g_fcp.var && g_fcp.istek) {
+		lv_obj_set_style_bg_color(g_fcp_sw, lv_color_hex(0x22C55E), 0);
+		lv_obj_set_style_text_color(g_fcp_sw_et, lv_color_hex(0x04130A), 0);
+		yazi_if(g_fcp_sw_et, "Açık");
+	} else {
+		lv_obj_set_style_bg_color(g_fcp_sw, lv_color_hex(0x2A3647), 0);
+		lv_obj_set_style_text_color(g_fcp_sw_et, lv_color_hex(0xE2E8F0), 0);
+		yazi_if(g_fcp_sw_et, "Kapalı");
+	}
+}
+
+static void fcp_sw_cb(lv_event_t *e)
+{
+	int ac;
+	const char *y;
+	char rb[16];
+
+	(void)e;
+	if (g_fcp_sw_iceriden)
+		return;
+	titresim_etkilesim(0);
+	ac = (g_fcp.var && g_fcp.istek) ? 0 : 1;
+	y = yol("KK_FCP_ISTEK", "/sys/kernel/kk_fcp/hizli_sarj");
+	if (ac)
+		(void)fcp_sysfs_yaz_yol(yol("KK_FCP_NABIZ", "/sys/kernel/kk_fcp/nabiz"), "1\n");
+	if (fcp_sysfs_yaz_yol(y, ac ? "1\n" : "0\n") == 0 &&
+	    oku(y, rb, sizeof(rb)) > 0 && (rb[0] == (ac ? '1' : '0'))) {
+		g_fcp.istek = ac;
+		fcp_sw_boya();
+		toast_goster(ac ? "Hızlı şarj (9 V) açıldı" : "Hızlı şarj kapatıldı (5 V)");
+	} else {
+		titresim_hata();
+		toast_goster("Hızlı şarj ayarı yazılamadı");
 	}
 	sayfa_yenile();
 }
@@ -11386,6 +11570,23 @@ static void pil_sayfa_kur(int W)
 	lv_obj_set_width(g_kip_not, KART_W);
 	lv_obj_set_pos(g_kip_not, 0, 260);
 	lv_obj_add_flag(g_kip_blok, LV_OBJ_FLAG_HIDDEN);
+
+	/* G182-A: Hizli sarj (9 V FCP) karti — varsayilan kapali + canli deneme degerleri */
+	g_fcp_kart = mk_kart(g_pg_pil, KENAR, 1520, KART_W, 330);
+	g_fcp_bas = mk_et(g_fcp_kart, f_k40, 0, "Hızlı şarj (9 V)");
+	lv_obj_set_pos(g_fcp_bas, 32, 26);
+	g_fcp_sw = mk_dugme(g_fcp_kart, 0, 20, 176, 66, fcp_sw_cb, 0);
+	lv_obj_align(g_fcp_sw, LV_ALIGN_TOP_RIGHT, -32, 20);
+	g_fcp_sw_et = etiket(g_fcp_sw, f_k30, 0, "Kapalı");
+	lv_obj_center(g_fcp_sw_et);
+	fcp_sw_boya();
+	g_fcp_durum = mk_et(g_fcp_kart, f_32, 0, "Adaptör algılanmadı");
+	lv_obj_set_pos(g_fcp_durum, 32, 102);
+	lv_obj_set_width(g_fcp_durum, KART_W - 64);
+	g_fcp_canli = mk_et(g_fcp_kart, f_26, 1, "VBUS: — · Giriş: — · ibat: —\nPil: — · Şarj yongası: —");
+	lv_label_set_long_mode(g_fcp_canli, LV_LABEL_LONG_WRAP);
+	lv_obj_set_pos(g_fcp_canli, 32, 162);
+	lv_obj_set_width(g_fcp_canli, KART_W - 64);
 }
 
 /* ---------------------------------------------------------------- Ana Makine sayfasi + Acil SysRq (G139) */
@@ -11758,6 +11959,36 @@ static void pil_sayfa_yenile(void)
 	yazi_if(g_kip_not, g_p.kip == 2 ? "Mobil kip pili %90–95'e kadar doldurur. Uzun süre prizdeyse Sunucu kipi pil ömrü için daha iyidir."
 					: "Sunucu kipi şarjı durdurur, pili boşaltmaz; pil pilde çalışınca iner.");
 	kseg_boya();
+
+	/* G182-A: Hizli sarj (9 V FCP) durumu + canli deneme telemetrisi */
+	fcp_oku_tazele();
+	fcp_nabiz_besle();
+	if (g_fcp_kart) {
+		char fd_y[128], fc_y[256], vb_s[24], pil_s[24], cip_s[24];
+		fcp_etiket_tr(&g_fcp, fd_y, sizeof(fd_y));
+		yazi_if(g_fcp_durum, fd_y);
+		if (g_fcp.var) {
+			fcp_sw_boya();
+			if (g_fcp.vbus_mv > 0)
+				snprintf(vb_s, sizeof(vb_s), "%d,%02d V", g_fcp.vbus_mv / 1000, (g_fcp.vbus_mv % 1000) / 10);
+			else
+				snprintf(vb_s, sizeof(vb_s), g_fcp.vbus_var ? "~5,0 V" : "0 V");
+			if (g_fcp.pil_mc > -900000)
+				snprintf(pil_s, sizeof(pil_s), "%d,%d °C", g_fcp.pil_mc / 1000, abs(g_fcp.pil_mc % 1000) / 100);
+			else
+				snprintf(pil_s, sizeof(pil_s), "—");
+			if (g_fcp.chip_mc > -900000)
+				snprintf(cip_s, sizeof(cip_s), "%d,%d °C", g_fcp.chip_mc / 1000, abs(g_fcp.chip_mc % 1000) / 100);
+			else
+				snprintf(cip_s, sizeof(cip_s), "—");
+			snprintf(fc_y, sizeof(fc_y),
+				 "VBUS: %s · Giriş: %d mA · ibat: %d mA\nPil: %s · Şarj yongası: %s",
+				 vb_s, g_fcp.iin_ma, g_fcp.ibat_ma, pil_s, cip_s);
+			yazi_if(g_fcp_canli, fc_y);
+		} else {
+			yazi_if(g_fcp_canli, "VBUS: — · Giriş: — · ibat: —\nPil: — · Şarj yongası: —");
+		}
+	}
 }
 
 static void ayar_sayfa_yenile(void)
@@ -12630,6 +12861,12 @@ static void alt_sayfa_yerlestir(lv_obj_t *pg, int sag_bolme)
 			for (i = 0; i < 2; i++) { lv_obj_set_size(g_kseg[i], 468, 170); lv_obj_set_pos(g_kseg[i], i * 500, 70); }
 			lv_obj_set_width(g_kip_onay, KART_W);
 			lv_obj_set_width(g_kip_not, KART_W);
+			if (g_fcp_kart) {
+				lv_obj_set_pos(g_fcp_kart, KENAR, 1520);
+				lv_obj_set_size(g_fcp_kart, KART_W, 330);
+				lv_obj_set_width(g_fcp_durum, KART_W - 64);
+				lv_obj_set_width(g_fcp_canli, KART_W - 64);
+			}
 		} else {
 			int gap = 28, colw = (cw - gap) / 2;
 			int x0 = lx, x1 = lx + colw + gap;
@@ -12658,6 +12895,12 @@ static void alt_sayfa_yerlestir(lv_obj_t *pg, int sag_bolme)
 				lv_obj_set_size(g_kip_ok, bw, 78); lv_obj_set_pos(g_kip_ok, 28, 152);
 				lv_obj_set_size(g_kip_vaz, bw, 78); lv_obj_set_pos(g_kip_vaz, 56 + bw, 152);
 				lv_obj_set_width(g_kip_not, colw);
+				if (g_fcp_kart) {
+					lv_obj_set_pos(g_fcp_kart, x1, top_y + 390);
+					lv_obj_set_size(g_fcp_kart, colw, 330);
+					lv_obj_set_width(g_fcp_durum, colw - 64);
+					lv_obj_set_width(g_fcp_canli, colw - 64);
+				}
 			}
 		}
 		return;
@@ -14847,6 +15090,26 @@ static int dene(void)
 		DENE(strstr(sg, "henüz"), "g181-pc: hic gorulmedi metni");
 	}
 	/* Turkce glifler (normal + kalin yazi tipi) */
+	/* G182-A: Hizli sarj (9 V FCP) durum cozumu + etiket + dogrudan sysfs yazma */
+	{
+		struct fcp_d fd;
+		char et[96];
+		DENE(fcp_durum_coz("durum=2 etiket=9V istek=1 kilit=0 dcp=1 fcp=1 vbus_var=1 vbus_mv=9020 iin_ma=1800 ichg_ma=1400 ibat_ma=-1320 vbat_mv=3910 pil_mc=28400 chip_mc=41200 soc_mc=40500 therm=0 dpm=0 neden=9v-aktif", &fd) == 1,
+		     "g182-fcp: 9V satir cozumu");
+		DENE(fd.vbus_mv == 9020 && fd.iin_ma == 1800 && fd.ibat_ma == -1320 && fd.pil_mc == 28400 && fd.chip_mc == 41200,
+		     "g182-fcp: canli telemetri alanlari");
+		fcp_etiket_tr(&fd, et, sizeof(et));
+		DENE(strcmp(et, "9 V'ta") == 0, "g182-fcp: 9V Turkce etiket");
+		fcp_durum_coz("durum=0 etiket=FCP_9V_HAZIR istek=0 kilit=0 dcp=1 fcp=1 vbus_var=1 vbus_mv=5010 iin_ma=470 ichg_ma=500 ibat_ma=-300 pil_mc=25000 chip_mc=33000 neden=kapali-5v", &fd);
+		fcp_etiket_tr(&fd, et, sizeof(et));
+		DENE(strcmp(et, "FCP 9 V hazır") == 0, "g182-fcp: FCP 9 V hazir etiketi");
+		fcp_durum_coz("durum=0 etiket=ADAPTOR_YOK istek=0 kilit=0 vbus_var=0 neden=kablo-cikti", &fd);
+		fcp_etiket_tr(&fd, et, sizeof(et));
+		DENE(strcmp(et, "Adaptör algılanmadı") == 0, "g182-fcp: Adaptor algilanmadi etiketi");
+		fcp_durum_coz("durum=3 etiket=5V istek=1 kilit=1 vbus_var=1 neden=sarj-cipi-sicak", &fd);
+		fcp_etiket_tr(&fd, et, sizeof(et));
+		DENE(strstr(et, "5 V") != NULL && strstr(et, "sarj-cipi-sicak") != NULL, "g182-fcp: 5 V kilit/neden gosterimi");
+	}
 	for (v = 0; v < 2; v++)
 		for (i = 0; i < (int)(sizeof(k_tr) / sizeof(k_tr[0])); i++)
 			DENE(lv_font_get_glyph_dsc(fl[v], &g, k_tr[i], 0), "glif");
@@ -15173,6 +15436,11 @@ static void goruntu_cek(const char *dizin)
 		g_pc_det_idx = 0; pc_boya(); lv_refr_now(g_disp);
 		snprintf(yol_p, sizeof(yol_p), "%s/19_bilgisayarlar_detay_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
 		g_pc_det_idx = -1;
+
+		/* G182-A: Ayarlar > Pil + Hizli sarj (9 V) maskeli ornek goruntusu */
+		fcp_durum_coz("durum=0 etiket=FCP_9V_HAZIR istek=0 kilit=0 dcp=1 fcp=1 vbus_var=1 vbus_mv=5040 iin_ma=1500 ichg_ma=500 ibat_ma=-480 vbat_mv=3890 pil_mc=26800 chip_mc=35400 soc_mc=39200 neden=kapali-5v", &g_fcp);
+		sayfa_ac(2); sayfa_yenile(); lv_refr_now(g_disp);
+		snprintf(yol_p, sizeof(yol_p), "%s/20_pil_hizli_sarj_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
 	}
 	printf("GORUNTU_TAMAM dizin=%s\n", dizin);
 }

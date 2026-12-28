@@ -1,0 +1,84 @@
+#!/bin/bash
+# Kara Kutu G182-C: Kabul provasi yerel olcum kaydedici (cihazda calisir; ag/USB kopsa da kaydeder).
+# Kural 22: kimlik, donanim adresi, ag adi, parola ve genel IP HICBIR ZAMAN kaydedilmez.
+#
+# Kullanim (cihazda):
+#   sudo /usr/local/sbin/kk-kabul-kayit baslat <etiket> [aralik_sn]  # arka planda kayda baslar
+#   sudo /usr/local/sbin/kk-kabul-kayit durdur                       # kaydi temizce durdurur
+#   /usr/local/sbin/kk-kabul-kayit ozet [etiket]                     # son kaydin ozetini basar
+set -u
+
+LOG_DIR="/var/log/kk-kabul"
+PID_FILE="/run/kk-kabul-kayit.pid"
+CUR_FILE="/run/kk-kabul-kayit.yol"
+
+ornek_al() {
+	local ts up fcp_d sarj_d mod_d taint usb_up wl_up
+	ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+	up=$(awk '{print $1}' /proc/uptime 2>/dev/null || echo "-")
+	taint=$(cat /proc/sys/kernel/tainted 2>/dev/null || echo "-")
+	usb_up=$(cat /sys/class/net/usb0/operstate 2>/dev/null || echo "yok")
+	wl_up=$(cat /sys/class/net/wlan0/operstate 2>/dev/null || echo "yok")
+	fcp_d=$(cat /sys/kernel/kk_fcp/durum 2>/dev/null | tr '\n' ' ' || echo "fcp_yok")
+	sarj_d=$(cat /sys/bus/i2c/devices/0-006b/sarj/durum 2>/dev/null | awk '{for(i=1;i<=12;i++) printf "%s ", $i}' || echo "sarj_yok")
+	mod_d=$(cat /run/kk-modem/durum 2>/dev/null | tr '\n' ' ' || echo "modem_kapali")
+	echo "ts=$ts up=$up taint=$taint usb0=$usb_up wlan0=$wl_up | FCP: $fcp_d| SARJ: $sarj_d| MODEM: $mod_d"
+}
+
+case "${1:-ozet}" in
+	baslat)
+		ET="${2:-kabul}"
+		AR="${3:-2}"
+		mkdir -p "$LOG_DIR"
+		if [ -f "$PID_FILE" ]; then
+			OP=$(cat "$PID_FILE" 2>/dev/null || true)
+			if [ -n "$OP" ] && kill -0 "$OP" 2>/dev/null; then
+				kill "$OP" 2>/dev/null || true
+				sleep 1
+			fi
+		fi
+		OUT="$LOG_DIR/${ET}-$(date -u +%Y%m%d-%H%M%S).log"
+		echo "$OUT" > "$CUR_FILE"
+		(
+			trap 'exit 0' TERM INT
+			n=0
+			while [ $n -lt 3600 ]; do
+				ornek_al >> "$OUT"
+				n=$((n + 1))
+				sleep "$AR"
+			done
+		) </dev/null >/dev/null 2>&1 &
+		echo $! > "$PID_FILE"
+		echo "KAYIT_BASLADI pid=$! aralik=${AR}s dosya=$OUT"
+		;;
+	durdur)
+		if [ -f "$PID_FILE" ]; then
+			OP=$(cat "$PID_FILE" 2>/dev/null || true)
+			[ -n "$OP" ] && kill "$OP" 2>/dev/null || true
+			rm -f "$PID_FILE"
+		fi
+		echo "KAYIT_DURDU dosya=$(cat "$CUR_FILE" 2>/dev/null || echo '-')"
+		;;
+	tek)
+		ornek_al
+		;;
+	ozet)
+		F=$(cat "$CUR_FILE" 2>/dev/null || true)
+		if [ -z "$F" ] || [ ! -f "$F" ]; then
+			F=$(ls -1t "$LOG_DIR"/*.log 2>/dev/null | head -n 1 || true)
+		fi
+		if [ -z "$F" ] || [ ! -f "$F" ]; then
+			echo "KAYIT_YOK"
+			exit 0
+		fi
+		echo "DOSYA=$F SATIR=$(wc -l < "$F")"
+		echo "--- ILK 3 ---"
+		head -n 3 "$F"
+		echo "--- SON 5 ---"
+		tail -n 5 "$F"
+		;;
+	*)
+		echo "kullanim: $0 {baslat <etiket> [aralik_sn]|durdur|tek|ozet}"
+		exit 2
+		;;
+esac
