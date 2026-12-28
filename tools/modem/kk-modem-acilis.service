@@ -1,0 +1,11 @@
+[Unit]
+Description=Kara Kutu Modem Modu Acilis Devam Servisi (yalniz modem-acik=1 ise calisir)
+After=network.target local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/kk-modem-modu acilis-kontrol
+
+[Install]
+WantedBy=multi-user.target

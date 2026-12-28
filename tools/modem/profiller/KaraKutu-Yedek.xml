@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
+	<name>KaraKutu-Yedek</name>
+	<SSIDConfig>
+		<SSID>
+			<name>KaraKutu-Yedek</name>
+		</SSID>
+	</SSIDConfig>
+	<connectionType>ESS</connectionType>
+	<connectionMode>auto</connectionMode>
+	<MSM>
+		<security>
+			<authEncryption>
+				<authentication>WPA2PSK</authentication>
+				<encryption>AES</encryption>
+				<useOneX>false</useOneX>
+			</authEncryption>
+			<sharedKey>
+				<keyType>passPhrase</keyType>
+				<protected>false</protected>
+				<keyMaterial>BURAYA_CIHAZDAN_PAROLAYI_YAZ</keyMaterial>
+			</sharedKey>
+		</security>
+	</MSM>
+</WLANProfile>

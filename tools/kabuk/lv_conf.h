@@ -111,11 +111,11 @@
 #define LV_USE_BUTTON 1
 #define LV_USE_BUTTONMATRIX 0
 #define LV_USE_CALENDAR 0
-#define LV_USE_CANVAS 0
+#define LV_USE_CANVAS 1
 #define LV_USE_CHART 0
 #define LV_USE_CHECKBOX 0
 #define LV_USE_DROPDOWN 0
-#define LV_USE_IMAGE 0
+#define LV_USE_IMAGE 1
 #define LV_USE_IMAGEBUTTON 0
 #define LV_USE_KEYBOARD 0
 #define LV_USE_LABEL 1
@@ -167,7 +167,7 @@
 #define LV_USE_LIBJPEG_TURBO 0
 #define LV_USE_GIF 0
 #define LV_USE_RLE 0
-#define LV_USE_QRCODE 0
+#define LV_USE_QRCODE 1
 #define LV_USE_BARCODE 0
 #define LV_USE_FREETYPE 0
 #define LV_USE_TINY_TTF 1

@@ -18,7 +18,7 @@ LDFLAGS := -Wl,--as-needed -Wl,-z,max-page-size=4096 -Wl,--gc-sections -Wl,-z,re
 LIBS    := -lm
 
 # Cizim/surucu dizinlerinden yalniz yazilim yolu; asm (.S) ve donanim cizicileri derlenmez.
-LVDIRS  := core display draw font indev layouts misc osal stdlib themes tick widgets libs/tiny_ttf libs/bin_decoder
+LVDIRS  := core display draw font indev layouts misc osal stdlib themes tick widgets libs/tiny_ttf libs/bin_decoder libs/qrcode
 EXCL    := -not -path '*/nxp/*' -not -path '*/renesas/*' -not -path '*/sdl/*' -not -path '*/vg_lite/*' \
            -not -path '*/arm2d/*' -not -path '*/espressif/*' -not -path '*/opengles/*' -not -path '*/stdlib/rtthread/*' \
            -not -path '*/stdlib/micropython/*' -not -path '*/osal/*' -not -path '*/stdlib/builtin/*'
