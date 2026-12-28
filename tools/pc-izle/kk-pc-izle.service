@@ -1,0 +1,13 @@
+[Unit]
+Description=Kara Kutu Bilgisayarlar paneli LAN metrik toplayici (yalniz ekran acikken aktif)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/kk-pc-izle --izle 4 --conf /etc/kk-pc.conf --onbellek /run/kk-pc-izle.json --aktif-dosya /run/kk-pc-aktif --timeout 1.5
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

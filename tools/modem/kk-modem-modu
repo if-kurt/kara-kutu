@@ -1,7 +1,7 @@
 #!/bin/bash
 # Kara Kutu G179: Modem Modu + Yedek Router (M-5b + M-6) yonetici betigi.
 # Kural 20: 0 gercek modem bolum yazmasi (RAM loop NV + tmpfs RFILE).
-# Kural 22: kimlik verisi/PLMN/IP/DNS/parola/MAC ASLA gunluge basilmaz.
+# Kural 22: kimlik/IP/DNS/parola/donanim adresi ASLA gunluge basilmaz.
 set -u
 
 ICC=/sys/kernel/kk_tz/icc
@@ -16,11 +16,14 @@ AP_KAPI=/sys/module/hi1102_plat/parameters/kk_m3c_ap_ac
 COZ=/usr/local/sbin/m5b-coz
 RFILE_BIN=/usr/local/sbin/kk-rfile-ram
 
-RUN_DIR=/run/kk-modem
-STATE_DIR=/var/lib/kk-kok
-ETC_DIR=/etc/kk-modem
+RUN_DIR="${KK_MODEM_RUN_DIR:-/run/kk-modem}"
+STATE_DIR="${KK_MODEM_STATE_DIR:-/var/lib/kk-kok}"
+ETC_DIR="${KK_MODEM_ETC_DIR:-/etc/kk-modem}"
+PSTORE_DIR="${KK_MODEM_PSTORE_DIR:-/sys/fs/pstore}"
+BOOT_ID_FILE="${KK_MODEM_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
 PAROLA_FILE="${ETC_DIR}/ap-parola"
 DURUM_FILE="${RUN_DIR}/durum"
+COKME_NEDEN_FILE="${RUN_DIR}/cokme-neden"
 ENV_NET="${RUN_DIR}/net.env"
 BEKCI_PID_FILE="${RUN_DIR}/bekci.pid"
 RFILE_PID_FILE="${RUN_DIR}/rfile.pid"
@@ -32,6 +35,10 @@ VERI_TOPLAM_FILE="${STATE_DIR}/modem-veri-toplam"
 VERI_ESIK_FILE="${STATE_DIR}/modem-veri-esik"
 ACIK_BAYRAK="${STATE_DIR}/modem-acik"
 ROUTER_BAYRAK="${STATE_DIR}/modem-router-acik"
+OTURUM_AKTIF_FILE="${STATE_DIR}/modem-oturum-aktif"
+COKME_SAY_FILE="${STATE_DIR}/modem-cokme-say"
+ANA_DON_SAY_FILE="${STATE_DIR}/ana-don.say"
+KIRLI_FILE="${STATE_DIR}/kirli"
 SSID_AD="KaraKutu-Yedek"
 
 mkdir -p "$RUN_DIR" "$STATE_DIR" "$ETC_DIR"
@@ -168,7 +175,82 @@ en_bos_2g_kanal_sec() {
 	echo "2G ${best_ch}"
 }
 
+pstore_dmesg_imza() {
+	local f imza=""
+	for f in "${PSTORE_DIR}"/dmesg-ramoops-*; do
+		[ -f "$f" ] || continue
+		imza="${imza}$(basename "$f"):$(stat -c '%s:%Y' "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null);"
+	done
+	echo "$imza"
+}
+
+boot_id_oku() {
+	cat "$BOOT_ID_FILE" 2>/dev/null | tr -d ' \t\r\n'
+}
+
+oturum_isaretle() {
+	local bid psim
+	bid=$(boot_id_oku)
+	psim=$(pstore_dmesg_imza)
+	printf 'boot=%s\npstore=%s\n' "$bid" "$psim" > "${OTURUM_AKTIF_FILE}.tmp"
+	mv -f "${OTURUM_AKTIF_FILE}.tmp" "$OTURUM_AKTIF_FILE"
+	sync "$OTURUM_AKTIF_FILE" 2>/dev/null || true
+}
+
+oturum_temizle() {
+	rm -f "$OTURUM_AKTIF_FILE"
+}
+
+cokme_kontrol_et() {
+	# G180 B.3: Son acilis modem acikken coktuyse (pstore / BFR / watchdog / kirli) otomatik devam etme.
+	local nedenler="" psim_simdiki psim_onceki="" bid_onceki="" bid_simdiki anadon kirli rst_satir
+	bid_simdiki=$(boot_id_oku)
+	if [ -f "$OTURUM_AKTIF_FILE" ]; then
+		bid_onceki=$(sed -n 's/^boot=//p' "$OTURUM_AKTIF_FILE" | head -n 1)
+		psim_onceki=$(sed -n 's/^pstore=//p' "$OTURUM_AKTIF_FILE" | head -n 1)
+	fi
+
+	# 1) Yeni pstore dmesg-ramoops (panic/oops) varligi
+	psim_simdiki=$(pstore_dmesg_imza)
+	if [ -n "$psim_simdiki" ] && [ "$psim_simdiki" != "$psim_onceki" ]; then
+		nedenler="${nedenler}pstore "
+	fi
+
+	# 2) BFR / eRecovery kurtarma sayaci (ana-don.say > 0)
+	anadon=$(cat "$ANA_DON_SAY_FILE" 2>/dev/null | tr -dc '0-9')
+	: "${anadon:=0}"
+	if [ "$anadon" -gt 0 ] 2>/dev/null; then
+		nedenler="${nedenler}BFR(ana-don=${anadon}) "
+	fi
+
+	# 3) Donanim watchdog / modem watchdog reset nedeni (kk-reset-nedeni)
+	if [ -n "${KK_MODEM_DMESG_FILE:-}" ] && [ -r "${KK_MODEM_DMESG_FILE}" ]; then
+		rst_satir=$(grep -E "kk: reset-nedeni:.*wd0=" "$KK_MODEM_DMESG_FILE" 2>/dev/null | head -n 1 || true)
+	else
+		rst_satir=$(dmesg 2>/dev/null | grep -E "kk: reset-nedeni:.*wd0=" | head -n 1 || true)
+	fi
+	if echo "$rst_satir" | grep -qE "(wd0|wd1|lpmcu|modem_wd)=[1-9]"; then
+		nedenler="${nedenler}watchdog "
+	fi
+
+	# 4) Onceki acilista modem temiz kapanmamis + kok FS kirli bayragi
+	kirli=$(cat "$KIRLI_FILE" 2>/dev/null | tr -dc '0-9')
+	: "${kirli:=0}"
+	if [ "$kirli" = "1" ] && [ -n "$bid_onceki" ] && [ "$bid_onceki" != "$bid_simdiki" ]; then
+		nedenler="${nedenler}kirli-kapanis "
+	fi
+
+	nedenler=$(echo "$nedenler" | sed 's/[[:space:]]*$//')
+	if [ -n "$nedenler" ]; then
+		echo "$nedenler"
+		return 0
+	fi
+	return 1
+}
+
 router_kapat_ic() {
+	local onceki_st=""
+	[ -f "$DURUM_FILE" ] && onceki_st=$(sed -n 's/.*durum=\([^ ]*\).*/\1/p' "$DURUM_FILE" | head -n 1)
 	echo 0 > "$ROUTER_BAYRAK"
 	if [ -f "$DNSMASQ_PID_FILE" ]; then
 		kill -TERM "$(cat "$DNSMASQ_PID_FILE" 2>/dev/null)" 2>/dev/null || true
@@ -194,18 +276,25 @@ router_kapat_ic() {
 	elif systemctl list-unit-files kk-wifi-sta.service >/dev/null 2>&1; then
 		systemctl start kk-wifi-sta.service 2>/dev/null || true
 	fi
+	# Eger modem acik degilse (yalniz AP moduyduysa) durumu temizce guncelle
+	if [ "$onceki_st" = "ROUTER_YALNIZ" ] && ! ip link show rmnet0 >/dev/null 2>&1; then
+		local pa soc
+		pa=$(pa_oku_mc); : "${pa:=0}"
+		soc=$(soc_max_mc); : "${soc:=0}"
+		durum_yaz "KAPALI" 0 "-" "-" -999 -99 "$pa" "$soc" 0 0 0 "-" 0
+	fi
 }
 
 router_ac_ic() {
-	if ! ip link show rmnet0 >/dev/null 2>&1; then
-		echo "HATA: modem bagli degil (rmnet0 yok)"
-		return 1
+	local rmnet_var=0
+	if ip link show rmnet0 >/dev/null 2>&1; then
+		rmnet_var=1
 	fi
 	parola_hazirla
 	local parola
 	parola=$(cat "$PAROLA_FILE")
 	local dns1="1.1.1.1"
-	if [ -f "$ENV_NET" ]; then
+	if [ "$rmnet_var" = 1 ] && [ -f "$ENV_NET" ]; then
 		# shellcheck disable=SC1090
 		. "$ENV_NET"
 		[ -n "${DNS1:-}" ] && [ "${DNS1:-}" != "0.0.0.0" ] && dns1="$DNS1"
@@ -274,31 +363,31 @@ EOF
 		return 1
 	fi
 
-	AP_PREFIX="${KK_AP_PREFIX:-172.16.43}"
-	ip addr replace "${AP_PREFIX}.1/24" dev wlan0
+	ip addr replace 10.42.0.1/24 dev wlan0
 	ip link set wlan0 up
 
-	# dnsmasq: DHCP (wlan0 ${AP_PREFIX}.10-50) + DNS (wlan0 ${AP_PREFIX}.1 ve usb0 172.16.42.1)
+	# dnsmasq: DHCP (wlan0 10.42.0.10-50) + DNS
 	touch "$LEASES_FILE"
-	/usr/sbin/dnsmasq \
-		--pid-file="$DNSMASQ_PID_FILE" \
-		--bind-interfaces \
-		--listen-address="${AP_PREFIX}.1,172.16.42.1" \
-		--dhcp-range="interface:wlan0,${AP_PREFIX}.10,${AP_PREFIX}.50,255.255.255.0,12h" \
-		--dhcp-option="interface:wlan0,3,${AP_PREFIX}.1" \
-		--dhcp-option="interface:wlan0,6,${AP_PREFIX}.1" \
-		--dhcp-leasefile="$LEASES_FILE" \
-		--no-resolv \
-		--server="$dns1" \
-		--server=1.1.1.1 \
-		--cache-size=256 || { router_kapat_ic; echo "HATA: dnsmasq baslatilamadi"; return 1; }
+	if [ "$rmnet_var" = 1 ]; then
+		/usr/sbin/dnsmasq \
+			--pid-file="$DNSMASQ_PID_FILE" \
+			--bind-interfaces \
+			--listen-address=10.42.0.1,172.16.42.1 \
+			--dhcp-range=interface:wlan0,10.42.0.10,10.42.0.50,255.255.255.0,12h \
+			--dhcp-option=interface:wlan0,3,10.42.0.1 \
+			--dhcp-option=interface:wlan0,6,10.42.0.1 \
+			--dhcp-leasefile="$LEASES_FILE" \
+			--no-resolv \
+			--server="$dns1" \
+			--server=1.1.1.1 \
+			--cache-size=256 || { router_kapat_ic; echo "HATA: dnsmasq baslatilamadi"; return 1; }
 
-	# NAT + guvenlik duvari + dongusuz rota (rmnet0'dan gelen tum istenmeyen baglantilar duser)
-	sysctl -qw net.ipv4.ip_forward=1
-	ip route del default dev usb0 2>/dev/null || true
-	ip route replace default dev rmnet0 metric 50
-	/usr/sbin/nft delete table ip kk_router 2>/dev/null || true
-	/usr/sbin/nft -f - <<'NFT'
+		# NAT + guvenlik duvari + dongusuz rota (rmnet0'dan gelen tum istenmeyen baglantilar duser)
+		sysctl -qw net.ipv4.ip_forward=1
+		ip route del default dev usb0 2>/dev/null || true
+		ip route replace default dev rmnet0 metric 50
+		/usr/sbin/nft delete table ip kk_router 2>/dev/null || true
+		/usr/sbin/nft -f - <<'NFT'
 table ip kk_router {
 	chain input {
 		type filter hook input priority 0; policy accept;
@@ -317,9 +406,31 @@ table ip kk_router {
 	}
 }
 NFT
-	printf 'AP_BANT=%s\nAP_KANAL=%s\n' "$bap" "$ch" > "${RUN_DIR}/ap.env"
-	echo 1 > "$ROUTER_BAYRAK"
-	echo "ROUTER_ACIK ssid=${SSID_AD} bant=${bap} kanal=${ch} max_sta=5"
+		printf 'AP_BANT=%s\nAP_KANAL=%s\nAP_MOD=NAT\n' "$bap" "$ch" > "${RUN_DIR}/ap.env"
+		echo 1 > "$ROUTER_BAYRAK"
+		echo "ROUTER_ACIK ssid=${SSID_AD} bant=${bap} kanal=${ch} max_sta=5 mod=NAT"
+	else
+		# G180 B.1: SIM/modem yokken internetsiz yerel AP (NAT ve ip_forward kapali)
+		sysctl -qw net.ipv4.ip_forward=0 2>/dev/null || true
+		/usr/sbin/nft delete table ip kk_router 2>/dev/null || true
+		/usr/sbin/dnsmasq \
+			--pid-file="$DNSMASQ_PID_FILE" \
+			--bind-interfaces \
+			--listen-address=10.42.0.1 \
+			--dhcp-range=interface:wlan0,10.42.0.10,10.42.0.50,255.255.255.0,12h \
+			--dhcp-option=interface:wlan0,3,10.42.0.1 \
+			--dhcp-option=interface:wlan0,6,10.42.0.1 \
+			--dhcp-leasefile="$LEASES_FILE" \
+			--no-resolv \
+			--cache-size=64 || { router_kapat_ic; echo "HATA: dnsmasq baslatilamadi (yerel AP)"; return 1; }
+		printf 'AP_BANT=%s\nAP_KANAL=%s\nAP_MOD=YALNIZ\n' "$bap" "$ch" > "${RUN_DIR}/ap.env"
+		local pa soc ist
+		pa=$(pa_oku_mc); : "${pa:=0}"
+		soc=$(soc_max_mc); : "${soc:=0}"
+		ist=$(istemci_say)
+		durum_yaz "ROUTER_YALNIZ" 0 "-" "-" -999 -99 "$pa" "$soc" 1 "$ist" "$ch" "$bap" 0
+		echo "ROUTER_YALNIZ ssid=${SSID_AD} bant=${bap} kanal=${ch} max_sta=5 mod=INTERNETSIZ"
+	fi
 	return 0
 }
 
@@ -381,9 +492,10 @@ modem_kapat_ic() {
 		top_taban=$(toplam_taban_oku)
 		echo $((top_taban + oturum)) > "$VERI_TOPLAM_FILE"
 	fi
-	if [ "$son_st" = "KAPALI" ]; then
+	if [ "$son_st" = "KAPALI" ] || [ "$son_st" = "SIM_YOK" ] || [ "$son_st" = "PIN_ISTENDI" ] || [ "$son_st" = "KAYIT_RED" ]; then
 		echo 0 > "$ACIK_BAYRAK"
 	fi
+	oturum_temizle
 
 	if [ -f "$BEKCI_PID_FILE" ]; then
 		local bp
@@ -430,8 +542,10 @@ modem_kapat_ic() {
 		sleep 0.5
 		rm -f "$RFILE_PID_FILE"
 	fi
-	# CCPU sakinlestikten sonra yalniz AP bit0 kapanir (0x3 -> 0x2; 0 asla yazilmaz)
-	echo 0 > "$ABB" 2>/dev/null || true
+	# G181 A.1: CCPU bu acilista yuklendiyse (yukle=1) AP bit0 birakilmaz (PMIC 0x37 kapanmasin, usb0 kopmasin)
+	if ! grep -q "yukle=1" /sys/kernel/kk_tz/secboot 2>/dev/null; then
+		echo 0 > "$ABB" 2>/dev/null || true
+	fi
 	/usr/local/sbin/kk-modem-nv-ah kontrol >/dev/null 2>&1 || true
 	/usr/local/sbin/kk-modem-nv-ah sok >/dev/null 2>&1 || true
 
@@ -446,7 +560,17 @@ modem_ac_ic() {
 	local pa soc
 	pa=$(pa_oku_mc); : "${pa:=0}"
 	soc=$(soc_max_mc); : "${soc:=0}"
+	rm -f "$COKME_NEDEN_FILE"
+	oturum_isaretle
 	durum_yaz "HAZIRLANIYOR" 0 "-" "-" -999 -99 "$pa" "$soc" 0 0 0 "-" 0
+
+	if [ "${KK_MODEM_SIM_YOK:-0}" = "1" ]; then
+		echo 0 > "$ACIK_BAYRAK"
+		oturum_temizle
+		durum_yaz "SIM_YOK" 0 "-" "-" -999 -99 "$pa" "$soc" 0 0 0 "-" 0
+		echo "MODEM_RED neden=SIM_YOK"
+		return 11
+	fi
 
 	if [ -d /run/kk-modem-nv ]; then
 		/usr/local/sbin/kk-modem-nv-ah sok >/dev/null 2>&1 || true
@@ -455,7 +579,7 @@ modem_ac_ic() {
 	/usr/local/sbin/kk-modem-nv-ah dogrula >/dev/null || return 1
 	/usr/local/sbin/kk-modem-nv-ah kontrol >/dev/null || return 1
 
-	if ! grep -q "abb43c=00000003" "$ABB" 2>/dev/null; then
+	if ! grep -qE "abb43c=[0-9a-fA-F]{7}[13579bdfBDF]" "$ABB" 2>/dev/null; then
 		echo 1 > "$ABB" || return 1
 	fi
 	if ! grep -q "asama=5" /sys/kernel/kk_tz/durum 2>/dev/null; then
@@ -524,6 +648,7 @@ ${o}"
 	fi
 	if echo "$sim_out" | grep -q "sim=255"; then
 		modem_kapat_ic "SIM_YOK"
+		echo "MODEM_RED neden=SIM_YOK"
 		return 11
 	fi
 
@@ -594,6 +719,8 @@ ${o}"
 	ip rule add from "${IP4}/32" lookup 100 priority 100
 
 	echo 1 > "$ACIK_BAYRAK"
+	echo 0 > "$COKME_SAY_FILE"
+	oturum_isaretle
 	durum_yaz "BAGLI" 1 "LTE" "${bant:--}" "${rsrp:--999}" "${sinr:--99}" "$pa" "$soc" 0 0 0 "-" 0
 
 	bekci_dongusu </dev/null >/dev/null 2>&1 &
@@ -642,13 +769,44 @@ case "${1:-durum}" in
 		;;
 	acilis-kontrol)
 		if [ "$(cat "$ACIK_BAYRAK" 2>/dev/null)" = "1" ]; then
+			local cokme_neden=""
+			if cokme_neden=$(cokme_kontrol_et); then
+				local csay pa soc
+				csay=$(cat "$COKME_SAY_FILE" 2>/dev/null | tr -dc '0-9')
+				: "${csay:=0}"
+				csay=$((csay + 1))
+				echo "$csay" > "$COKME_SAY_FILE"
+				echo 0 > "$ACIK_BAYRAK"
+				echo 0 > "$ROUTER_BAYRAK"
+				oturum_temizle
+				printf '%s\n' "$cokme_neden" > "$COKME_NEDEN_FILE"
+				chmod 644 "$COKME_NEDEN_FILE"
+				pa=$(pa_oku_mc); : "${pa:=0}"
+				soc=$(soc_max_mc); : "${soc:=0}"
+				durum_yaz "COKME_DURDURDU" 0 "-" "-" -999 -99 "$pa" "$soc" 0 0 0 "-" 0
+				logger -t kk-modem-modu "ACILIS_COKME_KORUMASI: otomatik devam durduruldu (neden=${cokme_neden}, say=${csay})" 2>/dev/null || true
+				echo "ACILIS_COKME_DURDURDU neden=${cokme_neden} say=${csay}"
+				exit 0
+			fi
+			if [ "${KK_MODEM_DRY_RUN:-0}" = "1" ]; then
+				echo "ACILIS_DEVAM_OK router=$(cat "$ROUTER_BAYRAK" 2>/dev/null || echo 0)"
+				exit 0
+			fi
 			modem_ac_ic 0 && {
 				[ "$(cat "$ROUTER_BAYRAK" 2>/dev/null)" = "1" ] && router_ac_ic || true
 			}
+		else
+			[ "${KK_MODEM_DRY_RUN:-0}" = "1" ] && echo "ACILIS_KAPALI"
+			exit 0
 		fi
 		;;
+	saat-durum)
+		echo "ABB=$(cat "$ABB" 2>/dev/null | tr '\n' ' ')"
+		echo "M4=$(head -n 1 "$M4" 2>/dev/null)"
+		echo "TZ=$(cat /sys/kernel/kk_tz/durum 2>/dev/null)"
+		;;
 	*)
-		echo "kullanim: $0 {durum|ac [kota]|kapat|router-ac|router-kapat|ag-bilgi|kota-sifirla|esik-ayarla <bayt>|acilis-kontrol}"
+		echo "kullanim: $0 {durum|ac [kota]|kapat|router-ac|router-kapat|ag-bilgi|kota-sifirla|esik-ayarla <bayt>|acilis-kontrol|saat-durum}"
 		exit 2
 		;;
 esac

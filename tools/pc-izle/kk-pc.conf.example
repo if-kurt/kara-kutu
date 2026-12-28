@@ -1,0 +1,5 @@
+# Kara Kutu — LAN host monitor configuration (/etc/kk-pc.conf)
+# Format: NAME=lan:pattern1,pattern2:PORT/path (ARP + DNS/mDNS/NetBIOS name match)
+Makine-A=lan:host-a,workstation-a:8600/metrics
+Makine-B=lan:host-b,USB-Host,172.16.42.2:8600/metrics
+Makine-C=lan:host-c,laptop-c:8600/metrics
