@@ -52,27 +52,51 @@ acik_mi() {
 }
 
 # MAC adresi temizleyici: "Device XX:XX:XX:XX:XX:XX <ad>" satirlarindan yalniz MAC'siz cihaz adini cikarir.
-# Ad bos ya da XX-XX-XX-XX-XX-XX / XX:XX:XX:XX:XX:XX bicimindeyse "(Adsiz cihaz)" yazar (MAC ASLA gecmez).
+# G183-E.5: mawk uyumlu regex; ad bos/MAC-benzeri/ozellik-satiri ise "Bluetooth cihazi #N (adsiz)"
+# olarak listelenir (MAC ASLA gecmez, bluetoothctl'nin gordugu cihazlar kaybolmaz).
 cihaz_ad_suz() {
 	awk '
-	/^Device[[:space:]]+[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}[[:space:]]+/ {
-		sub(/^Device[[:space:]]+[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}[[:space:]]+/, "", $0)
-		gsub(/\r/, "", $0)
-		gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
-		if ($0 == "" || $0 ~ /^[0-9A-Fa-f]{2}([-:][0-9A-Fa-f]{2}){5}$/) {
-			adsiz++
-			next
+	BEGIN {
+		hx = "[0-9A-Fa-f][0-9A-Fa-f]"
+		macre = hx ":" hx ":" hx ":" hx ":" hx ":" hx
+		macdash = hx "[-:]" hx "[-:]" hx "[-:]" hx "[-:]" hx "[-:]" hx
+	}
+	$0 ~ ("Device[[:space:]]+" macre) {
+		line = $0
+		sub(/^.*Device[[:space:]]+/, "", line)
+		mac = toupper(substr(line, 1, 17))
+		ad = substr(line, 18)
+		gsub(/\r/, "", ad)
+		gsub(/^[[:space:]]+|[[:space:]]+$/, "", ad)
+		if (ad ~ /^(RSSI|TxPower|ManufacturerData|ServiceData|UUIDs|Flags|Connected|Paired|Trusted|LegacyPairing|Modalias|Class|Icon|Appearance|Advertising|ServicesResolved|WakeAllowed|Bonded|Blocked):?/) {
+			ad = ""
+		} else if (ad ~ /^Name:[[:space:]]+/) {
+			sub(/^Name:[[:space:]]+/, "", ad)
+		} else if (ad ~ /^Alias:[[:space:]]+/) {
+			sub(/^Alias:[[:space:]]+/, "", ad)
 		}
-		# Icinde kalan olasi MAC kalibini da temizle
-		gsub(/[0-9A-Fa-f]{2}([-:][0-9A-Fa-f]{2}){5}/, "", $0)
-		gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
-		if ($0 == "") { adsiz++; next }
-		if (!gor[$0]++) {
-			print "AD|" $0
-			say++
+		if (ad ~ ("^" macdash "$")) ad = ""
+		gsub(macdash, "", ad)
+		gsub(/^[[:space:]]+|[[:space:]]+$/, "", ad)
+		if (!(mac in mac_ad)) {
+			mac_sira[++nmac] = mac
+			mac_ad[mac] = ad
+		} else if (mac_ad[mac] == "" && ad != "") {
+			mac_ad[mac] = ad
 		}
 	}
 	END {
+		for (i = 1; i <= nmac; i++) {
+			m = mac_sira[i]
+			a = mac_ad[m]
+			if (a == "") {
+				adsiz++
+				print "AD|Bluetooth cihazi #" adsiz " (adsiz)"
+			} else if (!gor[a]++) {
+				print "AD|" a
+				say++
+			}
+		}
 		printf "OZET|adli=%d adsiz=%d toplam=%d\n", say + 0, adsiz + 0, (say + 0) + (adsiz + 0)
 	}'
 }
@@ -85,7 +109,7 @@ ac_ic() {
 		return 0
 	fi
 	if acik_mi; then
-		bluetoothctl power on >/dev/null 2>&1 || true
+		timeout 4 bluetoothctl power on </dev/null >/dev/null 2>&1 || true
 		echo "ZATEN_ACIK"
 		return 0
 	fi
@@ -111,7 +135,7 @@ ac_ic() {
 	fi
 	systemctl start bluetooth.service >/dev/null 2>&1 || true
 	sleep 0.6
-	bluetoothctl power on >/dev/null 2>&1 || true
+	timeout 4 bluetoothctl power on </dev/null >/dev/null 2>&1 || true
 	echo "TAMAM acildi"
 }
 
@@ -121,8 +145,8 @@ kapat_ic() {
 		echo "TAMAM kapatildi"
 		return 0
 	fi
-	bluetoothctl scan off >/dev/null 2>&1 || true
-	bluetoothctl power off >/dev/null 2>&1 || true
+	timeout 3 bluetoothctl scan off </dev/null >/dev/null 2>&1 || true
+	timeout 3 bluetoothctl power off </dev/null >/dev/null 2>&1 || true
 	systemctl stop bluetooth.service >/dev/null 2>&1 || true
 	systemctl stop "$UNIT" >/dev/null 2>&1 || true
 	sleep 0.2
@@ -160,9 +184,12 @@ tara_ic() {
 		fi
 		return 0
 	fi
-	bluetoothctl power on >/dev/null 2>&1 || true
-	bluetoothctl --timeout "$sure" scan on >/dev/null 2>&1 || true
-	bluetoothctl devices 2>/dev/null | cihaz_ad_suz > "$TARAMA_F.tmp.$$"
+	timeout 4 bluetoothctl power on </dev/null >/dev/null 2>&1 || true
+	# G183-E.5: kesif sirasinda gelen [NEW]/[CHG] satirlarini ve devices listesini birlikte topla
+	{
+		timeout "$((sure + 2))" bluetoothctl --timeout "$sure" scan on </dev/null 2>/dev/null || true
+		timeout 4 bluetoothctl devices </dev/null 2>/dev/null || true
+	} | cihaz_ad_suz > "$TARAMA_F.tmp.$$"
 	mv -f "$TARAMA_F.tmp.$$" "$TARAMA_F"
 	cat "$TARAMA_F"
 }

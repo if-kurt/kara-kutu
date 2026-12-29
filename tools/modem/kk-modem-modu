@@ -54,8 +54,15 @@ soc_max_mc() {
 
 esik_oku() {
 	local v
-	v=$(cat "$VERI_ESIK_FILE" 2>/dev/null | tr -dc '0-9')
-	[ -n "$v" ] && [ "$v" -gt 0 ] 2>/dev/null && echo "$v" || echo 1073741824
+	if [ -f "$VERI_ESIK_FILE" ]; then
+		v=$(cat "$VERI_ESIK_FILE" 2>/dev/null | tr -dc '0-9')
+		if [ "$v" = "0" ]; then
+			echo 0
+			return 0
+		fi
+		[ -n "$v" ] && [ "$v" -gt 0 ] 2>/dev/null && { echo "$v"; return 0; }
+	fi
+	echo 1073741824
 }
 
 toplam_taban_oku() {
@@ -87,7 +94,7 @@ durum_yaz() {
 	top=$((top_taban + oturum))
 	esik=$(esik_oku)
 	uyari=0
-	[ "$top" -ge "$esik" ] && uyari=1
+	[ "$esik" -gt 0 ] && [ "$top" -ge "$esik" ] && uyari=1
 	[ "$pa" -ge 60000 ] || [ "$soc" -ge 60000 ] && t_uyari=1
 	printf 'durum=%s sim=%s rat=%s bant=%s rsrp=%s sinr=%s pa_mc=%s soc_mc=%s router=%s istemci=%s kanal=%s bant_ap=%s oturum_b=%s toplam_b=%s esik_b=%s kota_uyari=%s termal_uyari=%s ts=%s\n' \
 		"$st" "$sim" "$rat" "$bant" "$rsrp" "$sinr" "$pa" "$soc" "$rtr" "$ist" "$knl" "$bap" \
@@ -108,8 +115,16 @@ icc_oku_coz() {
 }
 
 rfile_durulma_bekle() {
+	local ilk_yuk="${1:-1}"
+	local max_sn=45 hedef_durgun=5
+	if [ "$ilk_yuk" != "1" ]; then
+		# G183-B: CCPU zaten ayaktayken 2./N. acilista yeni RFILE istegi gelmez;
+		# FIFO bossa 3 sn icinde gec (90 sn bos bekleme yok).
+		max_sn=10
+		hedef_durgun=3
+	fi
 	local son_al=-1 durgun=0 sn icc_v al cnf rw rr gw gr
-	for sn in $(seq 1 45); do
+	for sn in $(seq 1 "$max_sn"); do
 		icc_v=$(cat "$ICC" 2>/dev/null || true)
 		al=$(echo "$icc_v" | sed -n 's/.*rfile_ram al=\([0-9]*\).*/\1/p' | head -n 1)
 		cnf=$(echo "$icc_v" | sed -n 's/.*rfile_ram al=[0-9]* cnf=\([0-9]*\).*/\1/p' | head -n 1)
@@ -118,22 +133,43 @@ rfile_durulma_bekle() {
 		gw=$(echo "$icc_v" | sed -n 's/^RFILE .* gon [^ ]* w=\([0-9a-f]*\) r=\([0-9a-f]*\).*/\1/p' | head -n 1)
 		gr=$(echo "$icc_v" | sed -n 's/^RFILE .* gon [^ ]* w=\([0-9a-f]*\) r=\([0-9a-f]*\).*/\2/p' | head -n 1)
 		: "${al:=0}" "${cnf:=0}"
-		if [ "$al" -gt 0 ] && [ "$al" = "$cnf" ] && [ "$rw" = "$rr" ] && [ "$gw" = "$gr" ]; then
+		if [ "$al" = "$cnf" ] && [ "$rw" = "$rr" ] && [ "$gw" = "$gr" ] && { [ "$ilk_yuk" != "1" ] || [ "$al" -gt 0 ]; }; then
 			if [ "$al" = "$son_al" ]; then
 				durgun=$((durgun + 1))
 			else
-				durgun=0
+				durgun=1
 				son_al="$al"
 			fi
 		else
 			durgun=0
 			son_al="$al"
 		fi
-		if [ "$durgun" -ge 5 ]; then
+		if [ "$durgun" -ge "$hedef_durgun" ]; then
 			return 0
 		fi
 		sleep 1
 	done
+	return 0
+}
+
+parola_degistir() {
+	local yeni="${1:-}" len
+	len=${#yeni}
+	if [ "$len" -lt 8 ] || [ "$len" -gt 63 ]; then
+		echo "HATA: WPA2 parola 8-63 karakter olmali" >&2
+		return 2
+	fi
+	# Yalniz gorunur ASCII (0x20-0x7E)
+	if printf '%s' "$yeni" | LC_ALL=C grep -q '[^ -~]'; then
+		echo "HATA: Parola yalniz ASCII karakter icermeli" >&2
+		return 2
+	fi
+	umask 077
+	printf '%s\n' "$yeni" > "${PAROLA_FILE}.tmp.$$"
+	chmod 600 "${PAROLA_FILE}.tmp.$$"
+	chown root:root "${PAROLA_FILE}.tmp.$$" 2>/dev/null || true
+	mv -f "${PAROLA_FILE}.tmp.$$" "$PAROLA_FILE"
+	echo "PAROLA_GUNCEL sonraki AP acilisinda gecerli"
 	return 0
 }
 
@@ -249,8 +285,13 @@ cokme_kontrol_et() {
 }
 
 router_kapat_ic() {
-	local onceki_st=""
+	local onceki_st="" ap_akti=0
 	[ -f "$DURUM_FILE" ] && onceki_st=$(sed -n 's/.*durum=\([^ ]*\).*/\1/p' "$DURUM_FILE" | head -n 1)
+	if [ -f "$HOSTAPD_PID_FILE" ] || [ -f "$DNSMASQ_PID_FILE" ] || [ -f "${RUN_DIR}/ap.env" ] || [ -f /run/kk-wifi/bekci.kapali ]; then
+		ap_akti=1
+	elif [ -r "$AP_KAPI" ] && [ "$(cat "$AP_KAPI" 2>/dev/null || echo 0)" != "0" ]; then
+		ap_akti=1
+	fi
 	echo 0 > "$ROUTER_BAYRAK"
 	if [ -f "$DNSMASQ_PID_FILE" ]; then
 		kill -TERM "$(cat "$DNSMASQ_PID_FILE" 2>/dev/null)" 2>/dev/null || true
@@ -265,16 +306,18 @@ router_kapat_ic() {
 	/usr/sbin/nft delete table ip kk_router 2>/dev/null || true
 	ip route del default dev rmnet0 2>/dev/null || true
 	sysctl -qw net.ipv4.ip_forward=0 2>/dev/null || true
-	[ -w "$AP_KAPI" ] && echo 0 > "$AP_KAPI" 2>/dev/null || true
-	/usr/sbin/iw dev wlan0 set type managed 2>/dev/null || true
-	ip addr flush dev wlan0 2>/dev/null || true
-	ip link set wlan0 up 2>/dev/null || true
-	rm -f /run/kk-wifi/bekci.kapali
-	# STA kk-wpa geri baslat
-	if systemctl list-unit-files kk-wpa.service >/dev/null 2>&1; then
-		systemctl start kk-wpa.service 2>/dev/null || true
-	elif systemctl list-unit-files kk-wifi-sta.service >/dev/null 2>&1; then
-		systemctl start kk-wifi-sta.service 2>/dev/null || true
+	if [ "$ap_akti" = 1 ]; then
+		[ -w "$AP_KAPI" ] && echo 0 > "$AP_KAPI" 2>/dev/null || true
+		/usr/sbin/iw dev wlan0 set type managed 2>/dev/null || true
+		ip addr flush dev wlan0 2>/dev/null || true
+		ip link set wlan0 up 2>/dev/null || true
+		rm -f /run/kk-wifi/bekci.kapali
+		# STA kk-wpa geri baslat (restart: DHCP yenilensin)
+		if systemctl list-unit-files kk-wpa.service >/dev/null 2>&1; then
+			systemctl restart kk-wpa.service 2>/dev/null || true
+		elif systemctl list-unit-files kk-wifi-sta.service >/dev/null 2>&1; then
+			systemctl restart kk-wifi-sta.service 2>/dev/null || true
+		fi
 	fi
 	# Eger modem acik degilse (yalniz AP moduyduysa) durumu temizce guncelle
 	if [ "$onceki_st" = "ROUTER_YALNIZ" ] && ! ip link show rmnet0 >/dev/null 2>&1; then
@@ -557,35 +600,48 @@ modem_kapat_ic() {
 
 modem_ac_ic() {
 	local kota="${1:-0}"
-	local pa soc
+	local pa soc bas_ts max_sn ilk_yuk=0
+	max_sn="${KK_MODEM_HAZIR_MAX_SN:-120}"
+	bas_ts=$(date +%s)
 	pa=$(pa_oku_mc); : "${pa:=0}"
 	soc=$(soc_max_mc); : "${soc:=0}"
 	rm -f "$COKME_NEDEN_FILE"
 	oturum_isaretle
 	durum_yaz "HAZIRLANIYOR" 0 "-" "-" -999 -99 "$pa" "$soc" 0 0 0 "-" 0
 
+	hazir_zaman_kontrol() {
+		local gecen=$(( $(date +%s) - bas_ts ))
+		if [ "$gecen" -ge "$max_sn" ]; then
+			modem_kapat_ic "ZAMAN_ASIMI"
+			echo "MODEM_HATA neden=HAZIRLANIYOR_ZAMAN_ASIMI sure=${gecen}s"
+			return 1
+		fi
+		return 0
+	}
+
 	if [ "${KK_MODEM_SIM_YOK:-0}" = "1" ]; then
 		echo 0 > "$ACIK_BAYRAK"
 		oturum_temizle
 		durum_yaz "SIM_YOK" 0 "-" "-" -999 -99 "$pa" "$soc" 0 0 0 "-" 0
-		echo "MODEM_RED neden=SIM_YOK"
+		echo "MODEM_RED neden=SIM_YOK (SIM takili degil)"
 		return 11
 	fi
 
 	if [ -d /run/kk-modem-nv ]; then
 		/usr/local/sbin/kk-modem-nv-ah sok >/dev/null 2>&1 || true
 	fi
-	/usr/local/sbin/kk-modem-nv-ah kur >/dev/null || { durum_yaz "HATA_NV" 0 "-" "-" -999 -99 "$pa" "$soc" 0 0 0 "-" 0; return 1; }
-	/usr/local/sbin/kk-modem-nv-ah dogrula >/dev/null || return 1
-	/usr/local/sbin/kk-modem-nv-ah kontrol >/dev/null || return 1
+	/usr/local/sbin/kk-modem-nv-ah kur >/dev/null || { modem_kapat_ic "HATA_NV"; return 1; }
+	/usr/local/sbin/kk-modem-nv-ah dogrula >/dev/null || { modem_kapat_ic "HATA_NV"; return 1; }
+	/usr/local/sbin/kk-modem-nv-ah kontrol >/dev/null || { modem_kapat_ic "HATA_NV"; return 1; }
 
 	if ! grep -qE "abb43c=[0-9a-fA-F]{7}[13579bdfBDF]" "$ABB" 2>/dev/null; then
-		echo 1 > "$ABB" || return 1
+		echo 1 > "$ABB" || { modem_kapat_ic "HATA_ABB"; return 1; }
 	fi
 	if ! grep -q "asama=5" /sys/kernel/kk_tz/durum 2>/dev/null; then
 		for a in 1 2 3 4 5; do echo "$a" > /sys/kernel/kk_tz/asama; sleep 0.25; done
 	fi
 	if ! grep -q "yukle=1" /sys/kernel/kk_tz/secboot 2>/dev/null; then
+		ilk_yuk=1
 		echo ac > /sys/kernel/kk_tz/secboot; sleep 2
 		echo yukle > /sys/kernel/kk_tz/secboot
 		local sec_ok=0
@@ -593,8 +649,9 @@ modem_ac_ic() {
 			grep -q "yukle=1" /sys/kernel/kk_tz/secboot 2>/dev/null && { sec_ok=1; break; }
 			sleep 1
 		done
-		[ "$sec_ok" = 1 ] || return 1
+		[ "$sec_ok" = 1 ] || { modem_kapat_ic "HATA_SECBOOT"; return 1; }
 	fi
+	hazir_zaman_kontrol || return 35
 
 	if ! grep -q "kuruldu=1" "$ICC" 2>/dev/null; then
 		local sign_ok=0
@@ -606,8 +663,8 @@ modem_ac_ic() {
 			fi
 			sleep 1
 		done
-		[ "$sign_ok" = 1 ] || return 1
-		echo kur > "$ICC" || return 1
+		[ "$sign_ok" = 1 ] || { modem_kapat_ic "HATA_ICC"; return 1; }
+		echo kur > "$ICC" || { modem_kapat_ic "HATA_ICC"; return 1; }
 		sleep 0.5
 	fi
 	if [ ! -f "$RFILE_PID_FILE" ] || ! kill -0 "$(cat "$RFILE_PID_FILE" 2>/dev/null)" 2>/dev/null; then
@@ -615,7 +672,8 @@ modem_ac_ic() {
 		echo $! > "$RFILE_PID_FILE"
 		sleep 1
 	fi
-	rfile_durulma_bekle
+	rfile_durulma_bekle "$ilk_yuk"
+	hazir_zaman_kontrol || return 35
 
 	if ! grep -q "yanit=2" "$ICC" 2>/dev/null; then
 		local onoff_y=0
@@ -628,28 +686,41 @@ modem_ac_ic() {
 			fi
 			sleep 1.5
 		done
+		rfile_durulma_bekle 1
+	else
+		# 2./N. acilis: eski GUOM4 birikintisini bosalt ki bayat yanit okunmasin
+		icc_oku_coz >/dev/null 2>&1 || true
+		rm -f "${RUN_DIR}/g4.bin"
 	fi
-	rfile_durulma_bekle
+	hazir_zaman_kontrol || return 35
 
 	icc_g surum
 	local sim_out="" w o
-	for w in $(seq 1 12); do
+	for w in $(seq 1 8); do
+		hazir_zaman_kontrol || return 35
 		icc_g mod; icc_g pin; icc_g sysinfoex
-		sleep 2.5
+		sleep 2
 		o=$(icc_oku_coz)
 		sim_out="${sim_out}
 ${o}"
-		echo "$sim_out" | grep -qE "PHONE_MODE_QRY_CNF|SYSINFOEX_CNF" && break
-		sleep 2
+		echo "$sim_out" | grep -qE "PHONE_MODE_QRY_CNF|SYSINFOEX_CNF|SIM_NOT_INSERTED|NO_SIM|sim=255|PIN_REQUIRED|PUK_REQUIRED" && break
+		sleep 1.5
 	done
 	if echo "$sim_out" | grep -qE "PIN_REQUIRED|PUK_REQUIRED"; then
 		modem_kapat_ic "PIN_ISTENDI"
 		return 10
 	fi
-	if echo "$sim_out" | grep -q "sim=255"; then
+	if echo "$sim_out" | grep -qE "sim=255|SIM_NOT_INSERTED|NO_SIM" || ! echo "$sim_out" | grep -qE "PHONE_MODE_QRY_CNF|SYSINFOEX_CNF"; then
 		modem_kapat_ic "SIM_YOK"
-		echo "MODEM_RED neden=SIM_YOK"
+		echo "MODEM_RED neden=SIM_YOK (SIM takili degil)"
 		return 11
+	fi
+
+	# Test penceresi (SIM'siz 0-RF 2. acilis sinamasi): RF acmadan temiz don
+	if [ "${KK_MODEM_SIFIR_RF:-0}" = "1" ]; then
+		modem_kapat_ic "KAPALI"
+		echo "MODEM_SIFIR_RF_OK ilk_yuk=${ilk_yuk} sure=$(( $(date +%s) - bas_ts ))s"
+		return 0
 	fi
 
 	icc_g syscfg_lte; sleep 1.5; icc_oku_coz >/dev/null || true
@@ -670,6 +741,7 @@ ${o}"
 	echo full > "$ICC"
 	local kayit_ok=0 tur out bant="-" rsrp="-999" sinr="-99"
 	for tur in $(seq 1 24); do
+		hazir_zaman_kontrol || return 35
 		sleep 4
 		pa=$(pa_oku_mc); : "${pa:=0}"
 		soc=$(soc_max_mc); : "${soc:=0}"
@@ -764,8 +836,15 @@ case "${1:-durum}" in
 		;;
 	esik-ayarla)
 		v=$(echo "${2:-1073741824}" | tr -dc '0-9')
-		[ -n "$v" ] && [ "$v" -ge 10485760 ] && echo "$v" > "$VERI_ESIK_FILE"
+		if [ "$v" = "0" ]; then
+			echo 0 > "$VERI_ESIK_FILE"
+		elif [ -n "$v" ] && [ "$v" -ge 10485760 ]; then
+			echo "$v" > "$VERI_ESIK_FILE"
+		fi
 		echo "ESIK=$(esik_oku)"
+		;;
+	parola-ayarla)
+		parola_degistir "${2:-}"
 		;;
 	acilis-kontrol)
 		if [ "$(cat "$ACIK_BAYRAK" 2>/dev/null)" = "1" ]; then

@@ -65,7 +65,7 @@ _Static_assert(sizeof(struct input_event) == 24, "input_event 24 bayt olmali");
 #define PAR_ARALIK_MS 100
 #define MAXG 4
 #define MAXSLOT 10
-#define KABUK_SURUM "G174-24"
+#define KABUK_SURUM "G183-32"
 #define TIK_DIS_MS 250		/* G158-A1: Win+K birakinca <= 250 ms'de kabuga don */
 enum { YON_DIKEY = 0, YON_YATAY_SOL = 1, YON_YATAY_SAG = 2, YON_OTO = 3 };
 static int g_yon;		/* 0=dikey, 1=yatay_sol (kablo solda), 2=yatay_sag (kablo sagda) */
@@ -596,8 +596,8 @@ static void girdi_oku(struct girdi *d)
 	}
 }
 
-/* G178-C / G179-D: Titresim motoru (PMIC BOOST_LDO31) sysfs darbe ve etkilesimli dokunma/NFC/pil geri bildirimi */
-static int g_tit_dokun = 1;	/* 0=Kapali, 1=Hafif (12 ms, varsayilan), 2=Guclu (25 ms) */
+/* G178-C / G179-D / G183-E7: Titresim motoru (PMIC BOOST_LDO31) sysfs darbe ve etkilesimli dokunma/NFC/pil geri bildirimi */
+static int g_tit_dokun = 1;	/* 0=Kapali, 1=Hafif (18 ms, varsayilan), 2=Guclu (25 ms) */
 static int64_t g_tit_son_dok_ms = 0;
 static int g_nfc_son_tit_say = 0;
 static lv_timer_t *g_tit_pil_t = NULL;
@@ -655,7 +655,7 @@ static int titresim_dokun_sure(int mod, int uzun)
 		return 0;
 	if (uzun)
 		return 30;
-	return mod == 2 ? 25 : 12;
+	return mod == 2 ? 25 : 18;
 }
 
 static void titresim_etkilesim(int uzun)
@@ -704,7 +704,7 @@ static void titresim_dokun_yukle(void)
 {
 	char b[16];
 
-	g_tit_dokun = 1;	/* G179-D: varsayilan Hafif (12 ms) */
+	g_tit_dokun = 1;	/* G183-E7: varsayilan Hafif (18 ms) */
 	if (oku("/var/lib/kk-kok/titresim-dokun", b, sizeof(b)) >= 0) {
 		if (b[0] == '0')
 			g_tit_dokun = 0;
@@ -4075,12 +4075,22 @@ static long g_son_sensor, g_son_pil;
 static void sensor_yenile(int pil_de);
 static void sayfa_yenile(void);
 
-/* dokunus mu (jest degil)? jestten sonra gelen CLICKED yok sayilir */
-static int g_sw_x0, g_sw_y0, g_sw_aktif, g_sw_oldu;	/* sayfadan sagdan kaydirma ile geri */
+/* dokunus mu (jest/kaydirma degil)? ~8 dp (~24 px) alti + kisa sure = dokunma, ustu = kaydirma */
+#define DOKUN_ESIK_PX 24
+static int g_sw_x0, g_sw_y0, g_sw_aktif, g_sw_oldu, g_sw_kaydi;	/* sayfadan sagdan kaydirma + dokunma/kaydirma */
+static uint32_t g_sw_t0;
+static int g_pil_sag_bolme;
+
+static int dokun_kaydir_karar(int dx, int dy, uint32_t sure_ms)
+{
+	if (dx < 0) dx = -dx;
+	if (dy < 0) dy = -dy;
+	return (dx <= DOKUN_ESIK_PX && dy <= DOKUN_ESIK_PX && sure_ms <= 600u) ? 1 : 0;
+}
 
 static int tap_ok(void)
 {
-	return !g_sw_oldu;
+	return !g_sw_oldu && !g_sw_kaydi;
 }
 
 static void reg_k(lv_obj_t *o) { if (g_nrk < NREG) g_rk[g_nrk++] = o; }
@@ -4151,6 +4161,30 @@ static int kip_uygula(int k)
 	return 0;
 }
 
+static void pil_fcp_konumla(void)
+{
+	int top_y, fcp_y, kip_h;
+
+	if (!g_fcp_kart || !g_kip_blok)
+		return;
+	kip_h = g_kip_bek ? 620 : 370;
+	lv_obj_set_height(g_kip_blok, kip_h);
+	if (!g_yon) {
+		if (lv_obj_has_flag(g_kip_blok, LV_OBJ_FLAG_HIDDEN))
+			fcp_y = 1070;
+		else
+			fcp_y = 1070 + kip_h + 24;
+		lv_obj_set_y(g_fcp_kart, fcp_y);
+	} else {
+		top_y = g_pil_sag_bolme ? 16 : 128;
+		if (lv_obj_has_flag(g_kip_blok, LV_OBJ_FLAG_HIDDEN))
+			fcp_y = top_y + 10;
+		else
+			fcp_y = top_y + 10 + kip_h + 24;
+		lv_obj_set_y(g_fcp_kart, fcp_y);
+	}
+}
+
 static void kip_vazgec(void)
 {
 	g_kip_bek = 0;
@@ -4158,6 +4192,7 @@ static void kip_vazgec(void)
 		lv_obj_add_flag(g_kip_onay, LV_OBJ_FLAG_HIDDEN);
 		lv_obj_set_y(g_kip_not, 260);
 	}
+	pil_fcp_konumla();
 }
 
 static void kip_zaman(uint32_t simdi)
@@ -4179,7 +4214,8 @@ static void kip_iste(int k)
 	lv_label_set_text(g_kip_onay_alt, k == 2 ? "Pil %90–95 arasına kadar şarj olur. 10 sn içinde onaylanmazsa vazgeçilir."
 						 : "Şarj %50–62'de durur, pil boşalmaz. 10 sn içinde onaylanmazsa vazgeçilir.");
 	lv_obj_remove_flag(g_kip_onay, LV_OBJ_FLAG_HIDDEN);
-	lv_obj_set_y(g_kip_not, 540);
+	lv_obj_set_y(g_kip_not, 532);
+	pil_fcp_konumla();
 }
 
 static void kip_onayla(void)
@@ -4266,13 +4302,17 @@ static int g_wt_n;
 static lv_obj_t *g_pg_wtara, *g_wt_bilgi, *g_wt_bos;
 static lv_obj_t *g_wt_kart[WTARA_MAX], *g_wt_ssid[WTARA_MAX], *g_wt_alt[WTARA_MAX], *g_wt_dbm[WTARA_MAX];
 
-/* G156-F: Wi-Fi sec & baglan maskeli ekran klavyesi (sifre ekranda ve gunlukte ASLA gosterilmez) */
+/* G156-F + G183-E6: Ekran klavyesi (hedef=0 Wi-Fi sifre, hedef=1 Modem AP parola degistir) */
 static int g_wt_sec_idx = -1;
 static int g_wt_klv_kip;		/* 0=abc, 1=ABC, 2=123 */
+static int g_wt_klv_hedef;		/* 0=Wi-Fi, 1=Modem AP parolasi */
 static char g_wt_sec_ssid[40];
 static char g_wt_sec_guv[12];
 static char g_wt_psk[68];
 static size_t g_wt_psk_len;
+static int modem_parola_kaydet(const char *par, size_t len);
+static void modem_qr_guncelle(void);
+static void modem_boya(void);
 static lv_obj_t *g_wt_klv, *g_wt_klv_pk, *g_wt_klv_bas, *g_wt_klv_psk, *g_wt_klv_kip_et;
 static lv_obj_t *g_wt_tus[30], *g_wt_tus_et[30];
 static lv_obj_t *g_wt_ozel_btn[4], *g_wt_ozel_et[4];
@@ -4338,8 +4378,17 @@ static void wtara_klv_guncelle(void)
 
 	if (!g_wt_klv)
 		return;
-	wtara_psk_maskele(g_wt_psk_len, mb, sizeof(mb));
+	if (g_wt_klv_hedef == 1 && !g_goruntu_modu) {
+		if (g_wt_psk_len == 0)
+			snprintf(mb, sizeof(mb), "Yeni parola (8–63 ASCII karakter)");
+		else
+			snprintf(mb, sizeof(mb), "%s", g_wt_psk);
+	} else {
+		wtara_psk_maskele(g_wt_psk_len, mb, sizeof(mb));
+	}
 	yazi_if(g_wt_klv_psk, mb);
+	if (g_wt_bag_et)
+		yazi_if(g_wt_bag_et, g_wt_klv_hedef == 1 ? "Kaydet" : "Bağlan");
 	for (int i = 0; i < 30; i++) {
 		if (!g_wt_tus_et[i]) continue;
 		tk[0] = tab[i];
@@ -4356,6 +4405,7 @@ static void wtara_klv_kapa(void)
 		vp[i] = 0;
 	g_wt_psk_len = 0;
 	g_wt_sec_idx = -1;
+	g_wt_klv_hedef = 0;
 	g_wt_sec_ssid[0] = '\0';
 	if (g_wt_klv)
 		lv_obj_add_flag(g_wt_klv, LV_OBJ_FLAG_HIDDEN);
@@ -4461,7 +4511,30 @@ static void wtara_ozel_cb(lv_event_t *e)
 		}
 	} else if (ak == 4) { /* iptal */
 		wtara_klv_kapa();
-	} else if (ak == 5) { /* baglan */
+	} else if (ak == 5) { /* baglan veya modem parola kaydet */
+		if (g_wt_klv_hedef == 1) {
+			char psk_k[68];
+			size_t pl = g_wt_psk_len;
+			if (pl < 8 || pl > 63) {
+				titresim_hata();
+				toast_goster("Parola 8–63 karakter olmalı");
+				return;
+			}
+			memcpy(psk_k, g_wt_psk, pl);
+			psk_k[pl] = '\0';
+			wtara_klv_kapa();
+			if (modem_parola_kaydet(psk_k, pl) == 0) {
+				toast_goster("Parola kaydedildi (sonraki Router açılışında etkin)");
+				modem_qr_guncelle();
+				modem_boya();
+			} else {
+				titresim_hata();
+				toast_goster("Parola kaydedilemedi (yalnız ASCII)");
+			}
+			volatile char *vp = (volatile char *)psk_k;
+			for (size_t k = 0; k < sizeof(psk_k); k++) vp[k] = 0;
+			return;
+		}
 		int acik_ag = !strcmp(g_wt_sec_guv, "Açık");
 		if (!acik_ag && g_wt_psk_len < 8) {
 			toast_goster("Şifre en az 8 karakter olmalı");
@@ -6208,8 +6281,16 @@ static lv_obj_t *g_ar_kutu_ad[ARAC_KUTU_N], *g_ar_kutu_dur[ARAC_KUTU_N];
 
 static lv_obj_t *g_ar_det_kap, *g_ar_sol_kap, *g_ar_son_kap;
 static lv_obj_t *g_ar_bilgi_btn, *g_ar_bilgi_btn_et, *g_ar_bilgi_kap, *g_ar_bilgi_bas, *g_ar_bilgi_met, *g_ar_bilgi_kapa, *g_ar_bilgi_kapa_et;
-static lv_obj_t *g_ar_mod_kap, *g_ar_mod_bas, *g_ar_mod_met, *g_ar_mod_buyuk, *g_ar_mod_kapa, *g_ar_mod_kapa_et;
+static lv_obj_t *g_ar_mod_kap, *g_ar_mod_bas, *g_ar_mod_scroll, *g_ar_mod_met, *g_ar_mod_buyuk, *g_ar_mod_kapa, *g_ar_mod_kapa_et;
 static lv_obj_t *g_ar_mod_btn[ARAC_MOD_BTN_N], *g_ar_mod_btn_et[ARAC_MOD_BTN_N];
+/* G183 E.4/E.5: Arka plan non-blocking Ag / Bluetooth taramasi (donma yok, kismi sonuc + iptal) */
+static pid_t g_ag_pid = -1;
+static int g_ag_fd = -1;
+static int g_ag_tip;		/* 0=yok, 1=ag-cihazlar, 2=ag-kontrol, 3=ag-internet, 4=ble-tara */
+static uint32_t g_ag_bas_ms;
+static lv_timer_t *g_ag_t;
+static char g_ag_buf[4096];
+static size_t g_ag_blen;
 static lv_obj_t *g_ar_durum_et, *g_ar_ipucu_et;
 static lv_obj_t *g_ar_sw_kap, *g_ar_sw_ad, *g_ar_sw_alt, *g_ar_sw_btn, *g_ar_sw_btn_et;
 static lv_obj_t *g_ar_seg_kap, *g_ar_seg_btn[2], *g_ar_seg_et[2];
@@ -6847,35 +6928,35 @@ static void arac_bilgi_metin_hazirla(char *o, size_t n)
 			 "Betik dizini: /etc/kk-hid/*.txt\n"
 			 "Gönderim kapısı: /run/kk-hid/gonderim-acik\n"
 			 "Hedef: %s\n"
-			 "Sürüm: kk-kabuk G179-28",
+			 "Sürüm: kk-kabuk " KABUK_SURUM,
 			 arac_wink_aktif() ? "Win+K (UIBC)" : "USB HID");
 	} else if (g_ar_sek == 1) {
 		snprintf(o, n,
 			 "Wi-Fi: salt dinleme (saldırı/deauth yok)\n"
 			 "Kanal doluluğu (2,4 ve 5 GHz) + kanal önerisi\n"
-			 "Bluetooth: yalnız pasif dinleme, geçmiş tutulmaz\n"
+			 "Bluetooth: BR/EDR + BLE dinleme, geçmiş tutulmaz\n"
 			 "Kendi MAC'imiz gösterilmez; diğerleri maskeli\n"
-			 "Sürüm: kk-kabuk G179-28");
+			 "Sürüm: kk-kabuk " KABUK_SURUM);
 	} else if (g_ar_sek == 2) {
 		snprintf(o, n,
 			 "Etkin tarama yalnız güvenilir ağda çalışır\n"
 			 "Güvenilir ağ ayarı: Ayarlar > Wi-Fi > Güvenilir Ağ\n"
 			 "WoL MAC adresi yalnız yerelde tutulur (maskeli)\n"
 			 "Ham paket yakalama: kk-arac ag-yakala (CLI)\n"
-			 "Sürüm: kk-kabuk G179-28");
+			 "Sürüm: kk-kabuk " KABUK_SURUM);
 	} else if (g_ar_sek == 3) {
 		snprintf(o, n,
 			 "USB bellek: yalnız salt okunur (-o ro) bağlanır ve hemen ayrılır\n"
 			 "Seri konsol: 115200 8N1 (USB-TTL)\n"
 			 "Araç: /usr/local/sbin/kk-arac\n"
-			 "Sürüm: kk-kabuk G179-28");
+			 "Sürüm: kk-kabuk " KABUK_SURUM);
 	} else {
 		snprintf(o, n,
 			 "Yonga: NXP PN553 (I2C4 0x28)\n"
 			 "Güç: sayfa açıkken açık; çıkınca veya 2 dk boşta kapanır\n"
 			 "Sabit sınırlar: DLOAD=0, HISEE/eSE kapalı\n"
 			 "Ulaşım/banka kartına yazma ve anahtar kırma kapalı\n"
-			 "Sürüm: kk-kabuk G179-28");
+			 "Sürüm: kk-kabuk " KABUK_SURUM);
 	}
 }
 
@@ -7126,6 +7207,267 @@ static void arac_nfc_dokum_ac(void)
 	arac_boya();
 }
 
+static void arac_ag_durdur(int iptal_mesaj)
+{
+	if (g_ag_t) {
+		lv_timer_delete(g_ag_t);
+		g_ag_t = NULL;
+	}
+	if (g_ag_fd >= 0) {
+		close(g_ag_fd);
+		g_ag_fd = -1;
+	}
+	if (g_ag_pid > 0) {
+		int st = 0;
+		kill(g_ag_pid, SIGTERM);
+		usleep(40000);
+		if (waitpid(g_ag_pid, &st, WNOHANG) == 0) {
+			kill(g_ag_pid, SIGKILL);
+			waitpid(g_ag_pid, &st, 0);
+		}
+		g_ag_pid = -1;
+	}
+	if (g_ag_tip != 0) {
+		g_ag_tip = 0;
+		g_ag_blen = 0;
+		g_ag_buf[0] = 0;
+		if (iptal_mesaj) {
+			snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
+				 "Tarama iptal edildi (%d sonuç)", g_ar_sat_n);
+			arac_boya();
+		}
+	}
+}
+
+static void arac_ag_satir_isle(char *sat)
+{
+	if (!sat || !*sat || g_ar_sat_n >= ARAC_SAT_MAX)
+		return;
+	if (strncmp(sat, "CIHAZ|", 6) == 0) {
+		char *f[5]; int fn = 0; char *q = sat + 6;
+		while (fn < 5) {
+			f[fn++] = q;
+			char *bar = strchr(q, '|');
+			if (!bar) break;
+			*bar = 0; q = bar + 1;
+		}
+		if (fn >= 4) {
+			struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
+			snprintf(sv->bas, sizeof(sv->bas), "%s", f[0]);
+			snprintf(sv->alt, sizeof(sv->alt), "%s · %s · %s", f[1], f[2], f[3]);
+			snprintf(sv->ek_id, sizeof(sv->ek_id), "%s", f[1]);
+			snprintf(sv->rozet[0], sizeof(sv->rozet[0]), "Detay ›");
+			sv->rozet_ok[0] = 1;
+			sv->rozet_n = 1;
+			g_ar_bos_var = 0;
+		}
+	} else if (strncmp(sat, "AG|", 3) == 0) {
+		char *f[5]; int fn = 0; char *q = sat + 3;
+		while (fn < 5) {
+			f[fn++] = q;
+			char *bar = strchr(q, '|');
+			if (!bar) break;
+			*bar = 0; q = bar + 1;
+		}
+		if (fn >= 4) {
+			struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
+			snprintf(sv->bas, sizeof(sv->bas), "%s", f[0]);
+			snprintf(sv->alt, sizeof(sv->alt), "%s%s%s", f[1],
+				 (strcmp(f[2], "ACIK") && f[3][0]) ? " · " : "",
+				 (strcmp(f[2], "ACIK") && f[3][0]) ? f[3] : "");
+			snprintf(sv->ek_id, sizeof(sv->ek_id), "%s", f[1]);
+			ar_ag_durum_rozet(sv, f[2], f[3]);
+			g_ar_bos_var = 0;
+		}
+	} else if (strncmp(sat, "INET|", 5) == 0) {
+		char *f[4]; int fn = 0; char *q = sat + 5;
+		while (fn < 4) {
+			f[fn++] = q;
+			char *bar = strchr(q, '|');
+			if (!bar) break;
+			*bar = 0; q = bar + 1;
+		}
+		static const char *const in_ad[3] = { "Ağ Geçidi", "DNS Çözümleme", "Dış İnternet" };
+		for (int k = 0; k < 3 && k < fn && g_ar_sat_n < ARAC_SAT_MAX; k++) {
+			f[k][strcspn(f[k], "\r\n")] = 0;
+			int ok = strstr(f[k], "=1(") != NULL;
+			struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
+			snprintf(sv->bas, sizeof(sv->bas), "%s", in_ad[k]);
+			snprintf(sv->alt, sizeof(sv->alt), "%s", f[k]);
+			snprintf(sv->rozet[0], sizeof(sv->rozet[0]), ok ? "✓ Açık" : "✗ Yok");
+			sv->rozet_ok[0] = ok ? 1 : 0;
+			sv->rozet_n = 1;
+			g_ar_bos_var = 0;
+		}
+	} else if (strncmp(sat, "HIZ_SONUC|", 10) == 0 || strncmp(sat, "HIZ_HATA|", 9) == 0) {
+		const char *msg = strchr(sat, '|');
+		struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
+		snprintf(sv->bas, sizeof(sv->bas), "Ana Makine Bağlantı / Hız");
+		snprintf(sv->alt, sizeof(sv->alt), "%s", msg ? msg + 1 : sat);
+		int ok = strncmp(sat, "HIZ_SONUC|", 10) == 0 && !strstr(sat, "bağlı değil");
+		snprintf(sv->rozet[0], sizeof(sv->rozet[0]), ok ? "✓ Hazır" : "○ Yok");
+		sv->rozet_ok[0] = ok ? 1 : 4;
+		sv->rozet_n = 1;
+		g_ar_bos_var = 0;
+	} else if (strncmp(sat, "BLE|", 4) == 0) {
+		char *f[6]; int fn = 0; char *q = sat + 4;
+		while (fn < 6) {
+			f[fn++] = q;
+			char *bar = strchr(q, '|');
+			if (!bar) break;
+			*bar = 0; q = bar + 1;
+		}
+		if (fn >= 2) {
+			int dbm = (int)strtol(f[1], NULL, 10);
+			struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
+			snprintf(sv->bas, sizeof(sv->bas), "%s", f[0]);
+			if (fn >= 5) {
+				snprintf(sv->alt, sizeof(sv->alt), "%s · %s · ID %s",
+					 f[2], strcmp(f[3], "-") ? f[3] : "Genel", f[4]);
+				snprintf(sv->ek_id, sizeof(sv->ek_id), "%s", f[4]);
+			}
+			sv->sinyal = (dbm < 0 && dbm > -120) ? ar_dbm_kademe(dbm) : 1;
+			g_ar_bos_var = 0;
+		}
+	}
+}
+
+static void arac_ag_tik_cb(lv_timer_t *tm)
+{
+	int degisti = 0, bitti = 0;
+	(void)tm;
+	if (g_ag_tip == 0) {
+		arac_ag_durdur(0);
+		return;
+	}
+	if (g_ag_fd >= 0) {
+		char tmp[512];
+		for (;;) {
+			ssize_t r = read(g_ag_fd, tmp, sizeof(tmp));
+			if (r > 0) {
+				size_t k = (size_t)r;
+				if (g_ag_blen + k >= sizeof(g_ag_buf) - 1)
+					k = sizeof(g_ag_buf) - 1 - g_ag_blen;
+				if (k > 0) {
+					memcpy(g_ag_buf + g_ag_blen, tmp, k);
+					g_ag_blen += k;
+					g_ag_buf[g_ag_blen] = 0;
+				}
+			} else if (r == 0) {
+				bitti = 1;
+				break;
+			} else {
+				if (errno != EAGAIN && errno != EINTR) bitti = 1;
+				break;
+			}
+		}
+		char *nl;
+		while ((nl = strchr(g_ag_buf, '\n')) != NULL) {
+			*nl = 0;
+			size_t ll = (size_t)(nl - g_ag_buf);
+			if (ll > 0 && g_ag_buf[ll - 1] == '\r') g_ag_buf[ll - 1] = 0;
+			arac_ag_satir_isle(g_ag_buf);
+			degisti = 1;
+			size_t kalan = g_ag_blen - (ll + 1);
+			if (kalan > 0) memmove(g_ag_buf, nl + 1, kalan);
+			g_ag_blen = kalan;
+			g_ag_buf[g_ag_blen] = 0;
+		}
+	}
+	if (g_ag_pid > 0) {
+		int st = 0;
+		if (waitpid(g_ag_pid, &st, WNOHANG) > 0) {
+			g_ag_pid = -1;
+			bitti = 1;
+		}
+	}
+	uint32_t gec_sn = (mono_ms() - g_ag_bas_ms) / 1000u;
+	if (gec_sn >= 25u) bitti = 1;
+
+	if (bitti) {
+		if (g_ag_blen > 0) {
+			arac_ag_satir_isle(g_ag_buf);
+			g_ag_blen = 0;
+			g_ag_buf[0] = 0;
+		}
+		int tip = g_ag_tip;
+		arac_ag_durdur(0);
+		if (tip == 1) {
+			snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
+				 g_ar_sat_n ? "Güvenilir ağ · %d cihaz · dokununca ayrıntı" : "Ağda başka cihaz bulunamadı",
+				 g_ar_sat_n);
+			if (!g_ar_sat_n) {
+				g_ar_bos_var = 1;
+				snprintf(g_ar_bos_y1, sizeof(g_ar_bos_y1), "Ağda cihaz bulunamadı");
+				snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2), "Wi-Fi bağlantısını kontrol edip tekrar dene.");
+			}
+		} else if (tip == 2) {
+			snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
+				 "%d makine kontrol edildi · ayrıntı için dokun", g_ar_sat_n);
+		} else if (tip == 3) {
+			char r2[256] = "";
+			arac_komut_calistir("ag-hiz", r2, sizeof(r2));
+			r2[strcspn(r2, "\r\n")] = 0;
+			if (r2[0]) arac_ag_satir_isle(r2);
+			snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "İnternet ve ana makine erişim kontrolü tamamlandı");
+		} else if (tip == 4) {
+			if (g_ar_sat_n > 0) {
+				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "%d Bluetooth cihazı · bulmak için dokun", g_ar_sat_n);
+			} else {
+				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "Bluetooth cihazı bulunamadı");
+				g_ar_bos_var = 1;
+				snprintf(g_ar_bos_y1, sizeof(g_ar_bos_y1), "Yakında Bluetooth cihazı yok");
+				snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2), "Bluetooth açık değilse Ayarlar'dan açabilirsin.");
+			}
+		}
+		arac_boya();
+		return;
+	}
+	/* Canli ilerleme metni (arayuz donmaz) */
+	{
+		const char *ad = (g_ag_tip == 1) ? "Ağ taranıyor" :
+				 (g_ag_tip == 2) ? "Makineler yoklanıyor" :
+				 (g_ag_tip == 3) ? "İnternet test ediliyor" : "Bluetooth taranıyor";
+		snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "%s… %d bulundu (%u sn)", ad, g_ar_sat_n, gec_sn);
+		if (degisti || (gec_sn > 0))
+			arac_boya();
+	}
+}
+
+static void arac_ag_baslat(int tip, const char *arg, const char *bas_durum)
+{
+	int pfd[2];
+	const char *bin = yol("KK_ARAC_BIN", "/usr/local/sbin/kk-arac");
+
+	arac_ag_durdur(0);
+	arac_sat_temizle();
+	g_ar_bos_var = 0;
+	if (pipe(pfd) != 0)
+		return;
+	pid_t pid = fork();
+	if (pid < 0) { close(pfd[0]); close(pfd[1]); return; }
+	if (pid == 0) {
+		dup2(pfd[1], 1);
+		int dn = open("/dev/null", O_RDWR);
+		if (dn >= 0) { dup2(dn, 0); dup2(dn, 2); if (dn > 2) close(dn); }
+		close(pfd[0]); close(pfd[1]);
+		execl(bin, "kk-arac", arg, (char *)NULL);
+		_exit(127);
+	}
+	close(pfd[1]);
+	int fl = fcntl(pfd[0], F_GETFL, 0);
+	if (fl >= 0) fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+	g_ag_pid = pid;
+	g_ag_fd = pfd[0];
+	g_ag_tip = tip;
+	g_ag_bas_ms = mono_ms();
+	g_ag_blen = 0;
+	g_ag_buf[0] = 0;
+	snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "%s", bas_durum);
+	g_ag_t = lv_timer_create(arac_ag_tik_cb, 150, NULL);
+	arac_boya();
+}
+
 static void arac_sekme_yenile(int aksiyon)
 {
 	char raw[2560];
@@ -7282,41 +7624,8 @@ static void arac_sekme_yenile(int aksiyon)
 				snprintf(g_ar_bos_y1, sizeof(g_ar_bos_y1), "Çevredeki Bluetooth cihazlarını tara");
 				snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2), "Geçmiş tutulmaz; dokunarak canlı bulucu veya ad verme açılır.");
 			} else {
-				arac_komut_calistir("ble-tara", raw, sizeof(raw));
-				char *p = raw;
-				while (*p && g_ar_sat_n < ARAC_SAT_MAX) {
-					char *nl = strchr(p, '\n'); if (nl) *nl = 0;
-					if (strncmp(p, "BLE|", 4) == 0) {
-						char *f[6]; int fn = 0; char *q = p + 4;
-						while (fn < 6) {
-							f[fn++] = q;
-							char *bar = strchr(q, '|');
-							if (!bar) break;
-							*bar = 0; q = bar + 1;
-						}
-						if (fn >= 2) {
-							int dbm = (int)strtol(f[1], NULL, 10);
-							struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
-							snprintf(sv->bas, sizeof(sv->bas), "%s", f[0]);
-							if (fn >= 5) {
-								snprintf(sv->alt, sizeof(sv->alt), "%s · %s · ID %s",
-									 f[2], strcmp(f[3], "-") ? f[3] : "Genel", f[4]);
-								snprintf(sv->ek_id, sizeof(sv->ek_id), "%s", f[4]);
-							}
-							sv->sinyal = (dbm < 0 && dbm > -120) ? ar_dbm_kademe(dbm) : 1;
-						}
-					}
-					if (!nl) break;
-					p = nl + 1;
-				}
-				if (g_ar_sat_n > 0) {
-					snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "%d Bluetooth cihazı · bulmak için dokun", g_ar_sat_n);
-				} else {
-					snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "Bluetooth cihazı bulunamadı");
-					g_ar_bos_var = 1;
-					snprintf(g_ar_bos_y1, sizeof(g_ar_bos_y1), "Yakında Bluetooth cihazı yok");
-					snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2), "Bluetooth açık değilse Ayarlar'dan açabilirsin.");
-				}
+				arac_ag_baslat(4, "ble-tara", "Bluetooth taranıyor… (0 bulundu)");
+				return;
 			}
 		}
 	} else if (g_ar_sek == 2) {	/* Ag Araclari v3 */
@@ -7388,106 +7697,17 @@ static void arac_sekme_yenile(int aksiyon)
 					snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2),
 						 "Cihazları görmek için Ağdaki Cihazlar'a dokun.");
 				} else {
-					arac_komut_calistir("ag-cihazlar", raw, sizeof(raw));
-					char *p = raw;
-					while (*p && g_ar_sat_n < ARAC_SAT_MAX) {
-						char *nl = strchr(p, '\n'); if (nl) *nl = 0;
-						if (strncmp(p, "CIHAZ|", 6) == 0) {
-							char *f[5]; int fn = 0; char *q = p + 6;
-							while (fn < 5) {
-								f[fn++] = q;
-								char *bar = strchr(q, '|');
-								if (!bar) break;
-								*bar = 0; q = bar + 1;
-							}
-							if (fn >= 4) {
-								struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
-								snprintf(sv->bas, sizeof(sv->bas), "%s", f[0]);
-								snprintf(sv->alt, sizeof(sv->alt), "%s · %s · %s", f[1], f[2], f[3]);
-								snprintf(sv->ek_id, sizeof(sv->ek_id), "%s", f[1]);
-								snprintf(sv->rozet[0], sizeof(sv->rozet[0]), "Detay ›");
-								sv->rozet_ok[0] = 1;
-								sv->rozet_n = 1;
-							}
-						}
-						if (!nl) break;
-						p = nl + 1;
-					}
-					snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
-						 g_ar_sat_n ? "Güvenilir ağ · %d cihaz · dokununca ayrıntı" : "Ağda başka cihaz bulunamadı",
-						 g_ar_sat_n);
-					if (!g_ar_sat_n) {
-						g_ar_bos_var = 1;
-						snprintf(g_ar_bos_y1, sizeof(g_ar_bos_y1), "Ağda cihaz bulunamadı");
-						snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2), "Wi-Fi bağlantısını kontrol edip tekrar dene.");
-					}
+					arac_ag_baslat(1, "ag-cihazlar", "Ağ taranıyor… (0 bulundu)");
+					return;
 				}
-			} else if (aksiyon == 2) {	/* Kayitli makineler (4 ayri durum) */
+			} else if (aksiyon == 2) {	/* Kayitli makineler (4 ayri durum, arka plan) */
 				g_ar_ag_gorunum = 1;
-				arac_komut_calistir("ag-kontrol", raw, sizeof(raw));
-				char *p = raw;
-				while (*p && g_ar_sat_n < ARAC_SAT_MAX) {
-					char *nl = strchr(p, '\n'); if (nl) *nl = 0;
-					if (strncmp(p, "AG|", 3) == 0) {
-						char *f[5]; int fn = 0; char *q = p + 3;
-						while (fn < 5) {
-							f[fn++] = q;
-							char *bar = strchr(q, '|');
-							if (!bar) break;
-							*bar = 0; q = bar + 1;
-						}
-						if (fn >= 4) {
-							struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
-							snprintf(sv->bas, sizeof(sv->bas), "%s", f[0]);
-							snprintf(sv->alt, sizeof(sv->alt), "%s%s%s", f[1],
-								 (strcmp(f[2], "ACIK") && f[3][0]) ? " · " : "",
-								 (strcmp(f[2], "ACIK") && f[3][0]) ? f[3] : "");
-							snprintf(sv->ek_id, sizeof(sv->ek_id), "%s", f[1]);
-							ar_ag_durum_rozet(sv, f[2], f[3]);
-						}
-					}
-					if (!nl) break;
-					p = nl + 1;
-				}
-				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
-					 "%d makine kontrol edildi · ayrıntı için dokun", g_ar_sat_n);
-			} else {			/* Internet & Hiz testi */
+				arac_ag_baslat(2, "ag-kontrol", "Makineler yoklanıyor… (0 bulundu)");
+				return;
+			} else {			/* Internet & Hiz testi (arka plan) */
 				g_ar_ag_gorunum = 2;
-				char r1[512] = "", r2[512] = "";
-				arac_komut_calistir("ag-internet", r1, sizeof(r1));
-				arac_komut_calistir("ag-hiz", r2, sizeof(r2));
-				if (strncmp(r1, "INET|", 5) == 0) {
-					char *f[4]; int fn = 0; char *q = r1 + 5;
-					while (fn < 4) {
-						f[fn++] = q;
-						char *bar = strchr(q, '|');
-						if (!bar) break;
-						*bar = 0; q = bar + 1;
-					}
-					static const char *const in_ad[3] = { "Ağ Geçidi", "DNS Çözümleme", "Dış İnternet" };
-					for (int k = 0; k < 3 && k < fn && g_ar_sat_n < ARAC_SAT_MAX; k++) {
-						f[k][strcspn(f[k], "\r\n")] = 0;
-						int ok = strstr(f[k], "=1(") != NULL;
-						struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
-						snprintf(sv->bas, sizeof(sv->bas), "%s", in_ad[k]);
-						snprintf(sv->alt, sizeof(sv->alt), "%s", f[k]);
-						snprintf(sv->rozet[0], sizeof(sv->rozet[0]), ok ? "✓ Açık" : "✗ Yok");
-						sv->rozet_ok[0] = ok ? 1 : 0;
-						sv->rozet_n = 1;
-					}
-				}
-				if (r2[0] && g_ar_sat_n < ARAC_SAT_MAX) {
-					r2[strcspn(r2, "\r\n")] = 0;
-					const char *msg = strchr(r2, '|');
-					struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
-					snprintf(sv->bas, sizeof(sv->bas), "Ana Makine Bağlantı / Hız");
-					snprintf(sv->alt, sizeof(sv->alt), "%s", msg ? msg + 1 : r2);
-					int ok = strncmp(r2, "HIZ_SONUC|", 10) == 0 && !strstr(r2, "bağlı değil");
-					snprintf(sv->rozet[0], sizeof(sv->rozet[0]), ok ? "✓ Hazır" : "○ Yok");
-					sv->rozet_ok[0] = ok ? 1 : 4;
-					sv->rozet_n = 1;
-				}
-				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "İnternet ve ana makine erişim kontrolü tamamlandı");
+				arac_ag_baslat(3, "ag-internet", "İnternet test ediliyor…");
+				return;
 			}
 		}
 	} else if (g_ar_sek == 3) {	/* USB Host */
@@ -7615,18 +7835,17 @@ static void arac_duzen_uygula(void)
 		} else {
 			lv_obj_add_flag(g_ar_mod_buyuk, LV_OBJ_FLAG_HIDDEN);
 		}
-		lv_obj_set_pos(g_ar_mod_met, 32, my);
-		lv_obj_set_width(g_ar_mod_met, mw - 64);
 		int bn = 0;
 		for (i = 0; i < ARAC_MOD_BTN_N; i++)
 			if (!lv_obj_has_flag(g_ar_mod_btn[i], LV_OBJ_FLAG_HIDDEN)) bn++;
+		int by0 = mh - 28;
 		if (bn > 0) {
 			int cols = (bn <= 2) ? bn : (g_yon ? 3 : 2);
 			int rows = (bn + cols - 1) / cols;
 			int gap = 16;
 			int bw = (mw - 64 - (cols - 1) * gap) / cols;
 			int bh = 74;
-			int by0 = mh - 28 - rows * bh - (rows - 1) * gap;
+			by0 = mh - 28 - rows * bh - (rows - 1) * gap;
 			int bi = 0;
 			for (i = 0; i < ARAC_MOD_BTN_N; i++) {
 				if (!lv_obj_has_flag(g_ar_mod_btn[i], LV_OBJ_FLAG_HIDDEN)) {
@@ -7637,6 +7856,12 @@ static void arac_duzen_uygula(void)
 				}
 			}
 		}
+		int sh_m = by0 - my - 20;
+		if (sh_m < 120) sh_m = 120;
+		lv_obj_set_pos(g_ar_mod_scroll, 32, my);
+		lv_obj_set_size(g_ar_mod_scroll, mw - 64, sh_m);
+		lv_obj_set_pos(g_ar_mod_met, 0, 0);
+		lv_obj_set_width(g_ar_mod_met, mw - 76);
 	}
 
 	if (g_ar_gorunum == 0) {
@@ -7797,24 +8022,6 @@ static void arac_duzen_uygula(void)
 			lv_obj_set_pos(g_ar_sat[i], 0, ry);
 			lv_obj_set_size(g_ar_sat[i], sag_w, rh);
 
-			int sag_pad = 24;
-			if (sv->sinyal > 0) sag_pad += 64;
-			if (sv->kilit) sag_pad += 42;
-			if (sv->rozet_n > 0) sag_pad += sv->rozet_n * 136;
-
-			int tw = sag_w - 36 - sag_pad;
-			if (tw < 200) tw = 200;
-			lv_obj_set_width(g_ar_sat_bas[i], tw);
-			lv_obj_set_pos(g_ar_sat_bas[i], 28, sv->alt[0] ? 16 : 22);
-
-			if (sv->alt[0]) {
-				lv_obj_remove_flag(g_ar_sat_alt[i], LV_OBJ_FLAG_HIDDEN);
-				lv_obj_set_width(g_ar_sat_alt[i], tw);
-				lv_obj_set_pos(g_ar_sat_alt[i], 28, 56);
-			} else {
-				lv_obj_add_flag(g_ar_sat_alt[i], LV_OBJ_FLAG_HIDDEN);
-			}
-
 			int rx = sag_w - 24;
 			if (sv->kilit) {
 				rx -= 32;
@@ -7846,6 +8053,18 @@ static void arac_duzen_uygula(void)
 				} else {
 					lv_obj_add_flag(g_ar_sat_roz[i][r], LV_OBJ_FLAG_HIDDEN);
 				}
+			}
+			int tw = rx - 28 - 12;
+			if (tw < 180) tw = 180;
+			lv_obj_set_width(g_ar_sat_bas[i], tw);
+			lv_obj_set_pos(g_ar_sat_bas[i], 28, sv->alt[0] ? 16 : 22);
+
+			if (sv->alt[0]) {
+				lv_obj_remove_flag(g_ar_sat_alt[i], LV_OBJ_FLAG_HIDDEN);
+				lv_obj_set_width(g_ar_sat_alt[i], tw);
+				lv_obj_set_pos(g_ar_sat_alt[i], 28, 56);
+			} else {
+				lv_obj_add_flag(g_ar_sat_alt[i], LV_OBJ_FLAG_HIDDEN);
 			}
 			ry += rh + 14;
 		} else {
@@ -7950,10 +8169,11 @@ static void arac_boya(void)
 		snprintf(kdur[3], sizeof(kdur[3]), "Bellek · Seri konsol");
 		snprintf(kdur[4], sizeof(kdur[4]), "NFC · %s", g_ar_nfc_acik ? "Açık" : "Kapalı");
 		for (i = 0; i < ARAC_KUTU_N; i++) {
+			uint32_t chip_c = t->chip_var ? t->chip[i] : t->kart[i % 8];
 			lv_obj_set_style_bg_color(g_ar_kutu[i], lv_color_hex(t->panel), 0);
 			lv_obj_set_style_border_width(g_ar_kutu[i], 2, 0);
 			lv_obj_set_style_border_color(g_ar_kutu[i], lv_color_hex(t->panel_kenar), 0);
-			lv_obj_set_style_bg_color(g_ar_kutu_chip[i], lv_color_hex(t->chip[i]), 0);
+			lv_obj_set_style_bg_color(g_ar_kutu_chip[i], lv_color_hex(chip_c), 0);
 			yazi_renk(g_ar_kutu_ad[i], t->sayfa_metin);
 			yazi_if(g_ar_kutu_dur[i], kdur[i]);
 			yazi_renk(g_ar_kutu_dur[i], t->sayfa_alt);
@@ -8004,13 +8224,19 @@ static void arac_boya(void)
 		const char *ik_y[2] = { NULL, NULL };
 		int kilitli = 0;
 
+		int iptal_mod = 0;
 		if (g_ar_sek == 0) {
 			ana_y = "Betiği Çalıştır";
 			ik_y[0] = "Yenile";
 			ik_y[1] = g_ar_hid_oniz ? "Önizleme ▴" : "Önizleme ▾";
 			kilitli = !g_hid_gonderim || g_ar_hid_n == 0;
 		} else if (g_ar_sek == 1) {
-			ana_y = g_ar_cevre_alt == 0 ? "Wi-Fi Tara" : "Bluetooth Tara";
+			if (g_ar_cevre_alt == 1 && g_ag_tip == 4) {
+				ana_y = "Taramayı İptal Et";
+				iptal_mod = 1;
+			} else {
+				ana_y = g_ar_cevre_alt == 0 ? "Wi-Fi Tara" : "Bluetooth Tara";
+			}
 			if (g_ar_cevre_alt == 0) {
 				ik_y[0] = "Kanal & Ayrıntı";
 				ik_y[1] = "Sinyal Bulucu";
@@ -8019,10 +8245,15 @@ static void arac_boya(void)
 				ik_y[1] = "Ad Ver";
 			}
 		} else if (g_ar_sek == 2) {
-			ana_y = "Ağdaki Cihazları Tara";
+			if (g_ag_tip >= 1 && g_ag_tip <= 3) {
+				ana_y = "Taramayı İptal Et";
+				iptal_mod = 1;
+			} else {
+				ana_y = "Ağdaki Cihazları Tara";
+				kilitli = !g_ar_ag_guvenilir;
+			}
 			ik_y[0] = "Kayıtlı Makineler";
 			ik_y[1] = "İnternet & Hız";
-			kilitli = !g_ar_ag_guvenilir;
 		} else if (g_ar_sek == 3) {
 			ana_y = "USB Bellek Oku";
 			ik_y[0] = "Seri Konsol";
@@ -8034,9 +8265,11 @@ static void arac_boya(void)
 		}
 
 		yazi_if(g_ar_ana_btn_et, ana_y);
-		lv_obj_set_style_bg_color(g_ar_ana_btn, lv_color_hex(kilitli ? t->seg_kapali : t->vurgu), 0);
+		lv_obj_set_style_bg_color(g_ar_ana_btn,
+			lv_color_hex(iptal_mod ? 0xC0392B : (kilitli ? t->seg_kapali : t->vurgu)), 0);
 		lv_obj_set_style_border_width(g_ar_ana_btn, 0, 0);
-		yazi_renk(g_ar_ana_btn_et, kilitli ? t->sayfa_alt : t->seg_acik_tx);
+		yazi_renk(g_ar_ana_btn_et,
+			iptal_mod ? 0xFFFFFF : (kilitli ? t->sayfa_alt : t->seg_acik_tx));
 
 		for (i = 0; i < 2; i++) {
 			if (ik_y[i]) {
@@ -8110,6 +8343,7 @@ static void arac_kutu_cb(lv_event_t *e)
 {
 	int s = (int)(intptr_t)lv_event_get_user_data(e);
 	if (!tap_ok() || s < 0 || s >= ARAC_KUTU_N) return;
+	arac_ag_durdur(0);
 	arac_bulucu_durdur();
 	g_ar_mod = 0;
 	g_ar_sek = s;
@@ -8256,6 +8490,7 @@ static void arac_seg_cb(lv_event_t *e)
 {
 	int s = (int)(intptr_t)lv_event_get_user_data(e);
 	if (!tap_ok() || (s != 0 && s != 1) || s == g_ar_cevre_alt) return;
+	arac_ag_durdur(0);
 	arac_bulucu_durdur();
 	g_ar_mod = 0;
 	g_ar_cevre_alt = s;
@@ -8341,6 +8576,10 @@ static void arac_aksiyon_yap(int idx)
 		}
 	} else if (g_ar_sek == 1) {	/* Cevre Tarama v3 */
 		if (idx == 0) {
+			if (g_ar_cevre_alt == 1 && g_ag_tip == 4) {
+				arac_ag_durdur(1);
+				return;
+			}
 			arac_sekme_yenile(1);
 		} else if (g_ar_cevre_alt == 0 && idx == 1) {
 			g_ar_mod = 1;
@@ -8367,6 +8606,10 @@ static void arac_aksiyon_yap(int idx)
 			}
 		}
 	} else if (g_ar_sek == 2) {	/* Ag Araclari v3 */
+		if (idx == 0 && g_ag_tip >= 1 && g_ag_tip <= 3) {
+			arac_ag_durdur(1);
+			return;
+		}
 		if (idx == 0 && !g_ar_ag_guvenilir) {
 			toast_goster("Ayarlar > Wi-Fi > Güvenilir Ağ'ı aç");
 			return;
@@ -8579,8 +8822,13 @@ static void arac_sayfa_kur(int W)
 	g_ar_mod_buyuk = etiket(g_ar_mod_kap, f_k64, 0, "");
 	lv_obj_set_style_text_align(g_ar_mod_buyuk, LV_TEXT_ALIGN_CENTER, 0);
 	lv_obj_add_flag(g_ar_mod_buyuk, LV_OBJ_FLAG_HIDDEN);
-	g_ar_mod_met = etiket(g_ar_mod_kap, f_28, 0, "");
+	g_ar_mod_scroll = kutu(g_ar_mod_kap, 876, 540, 0, 0);
+	lv_obj_set_style_bg_opa(g_ar_mod_scroll, LV_OPA_TRANSP, 0);
+	lv_obj_add_flag(g_ar_mod_scroll, LV_OBJ_FLAG_SCROLLABLE);
+	lv_obj_set_scroll_dir(g_ar_mod_scroll, LV_DIR_VER);
+	g_ar_mod_met = etiket(g_ar_mod_scroll, f_28, 0, "");
 	lv_label_set_long_mode(g_ar_mod_met, LV_LABEL_LONG_WRAP);
+	lv_obj_set_style_text_line_space(g_ar_mod_met, 6, 0);
 	for (i = 0; i < ARAC_MOD_BTN_N; i++) {
 		g_ar_mod_btn[i] = kutu(g_ar_mod_kap, 280, 74, 0, 22);
 		lv_obj_add_flag(g_ar_mod_btn[i], LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
@@ -8651,8 +8899,43 @@ static struct modem_d g_md;
 static lv_obj_t *g_pg_modem, *g_md_k_dur, *g_md_bas, *g_md_alt, *g_md_veri, *g_md_pa, *g_md_ipucu, *g_md_bar;
 static lv_obj_t *g_md_ana_btn, *g_md_ana_et;
 static lv_obj_t *g_md_rtr_btn, *g_md_rtr_et, *g_md_ag_btn, *g_md_ag_et, *g_md_esik_btn, *g_md_esik_et;
-static lv_obj_t *g_md_qr_kap, *g_md_qr_bas, *g_md_qr_alt, *g_md_qr_obj, *g_md_qr_gos, *g_md_qr_gos_et, *g_md_qr_kapa, *g_md_qr_kapa_et;
+static lv_obj_t *g_md_qr_kap, *g_md_qr_bas, *g_md_qr_alt, *g_md_qr_obj, *g_md_qr_gos, *g_md_qr_gos_et, *g_md_qr_deg, *g_md_qr_deg_et, *g_md_qr_kapa, *g_md_qr_kapa_et;
 static int g_md_qr_acik, g_md_qr_goster;
+static int g_md_rtr_bekle;	/* G183-E6: 0=yok, 1=aciliyor, 2=kapatiliyor (bayat durum dosyasi dugmeyi geri cevirmez) */
+static uint32_t g_md_rtr_ms;
+
+static int modem_parola_kaydet(const char *par, size_t len)
+{
+	const char *yol_p = yol("KK_MODEM_PAROLA", "/etc/kk-modem/ap-parola");
+	char tmp[256];
+	int fd;
+	size_t i;
+
+	if (!par || len < 8 || len > 63)
+		return -1;
+	for (i = 0; i < len; i++) {
+		unsigned char c = (unsigned char)par[i];
+		if (c < 0x20u || c > 0x7eu)
+			return -1;
+	}
+	if (!strcmp(yol_p, "/etc/kk-modem/ap-parola"))
+		mkdir("/etc/kk-modem", 0700);
+	snprintf(tmp, sizeof(tmp), "%s.tmp", yol_p);
+	fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return -1;
+	if (fchmod(fd, 0600) != 0 || write(fd, par, len) != (ssize_t)len || write(fd, "\n", 1) != 1 || fsync(fd) != 0) {
+		close(fd);
+		unlink(tmp);
+		return -1;
+	}
+	close(fd);
+	if (rename(tmp, yol_p) != 0) {
+		unlink(tmp);
+		return -1;
+	}
+	return 0;
+}
 
 static void modem_bayt_yazi(uint64_t b, char *o, size_t n)
 {
@@ -8781,49 +9064,47 @@ static void modem_rtr_cb(lv_event_t *e)
 {
 	(void)e;
 	if (!tap_ok()) return;
+	if (g_md_rtr_bekle != 0) {
+		toast_goster(g_md_rtr_bekle == 1 ? "Router açılıyor, lütfen bekleyin" : "Router kapatılıyor, lütfen bekleyin");
+		return;
+	}
 	if (!strcmp(g_md.durum, "HAZIRLANIYOR") || !strcmp(g_md.durum, "TERMAL_KESME")) {
 		titresim_hata();
 		toast_goster("Modem şu an hazır değil");
 		return;
 	}
 	if (g_md.router) {
+		g_md_rtr_bekle = 2;
+		g_md_rtr_ms = mono_ms();
 		modem_arka_komut("router-kapat");
-		g_md.router = 0;
-		if (!strcmp(g_md.durum, "ROUTER_ACIK"))
-			snprintf(g_md.durum, sizeof(g_md.durum), "BAGLI");
-		else
-			snprintf(g_md.durum, sizeof(g_md.durum), "KAPALI");
-		toast_goster("Router kapatılıyor");
+		toast_goster("Router kapatılıyor…");
 	} else {
+		g_md_rtr_bekle = 1;
+		g_md_rtr_ms = mono_ms();
 		modem_arka_komut("router-ac");
-		g_md.router = 1;
-		if (!strcmp(g_md.durum, "BAGLI")) {
-			snprintf(g_md.durum, sizeof(g_md.durum), "ROUTER_ACIK");
-			toast_goster("Yedek Wi-Fi (KaraKutu-Yedek) açılıyor");
-		} else {
-			snprintf(g_md.durum, sizeof(g_md.durum), "ROUTER_YALNIZ");
-			toast_goster("Yerel AP (internetsiz) açılıyor");
-		}
+		toast_goster(!strcmp(g_md.durum, "BAGLI")
+			? "Yedek Wi-Fi (KaraKutu-Yedek) açılıyor…"
+			: "Yerel AP (internetsiz) açılıyor…");
 	}
 	modem_boya();
 }
 
 static void modem_qr_guncelle(void)
 {
-	char payload[160], par[64];
+	char payload[160], par[64], alt_y[220];
 
 	if (!g_md_qr_obj)
 		return;
 	if (!g_md_qr_goster) {
 		lv_obj_add_flag(g_md_qr_obj, LV_OBJ_FLAG_HIDDEN);
-		yazi_if(g_md_qr_alt, "Ağ adı: KaraKutu-Yedek\nGüvenlik: WPA2-PSK (CCMP)\nParola gizli · QR için Göster'e dokun");
+		yazi_if(g_md_qr_alt, "Ağ adı: KaraKutu-Yedek · WPA2-PSK (CCMP)\nParola gizli · Düz metin + QR için Göster'e dokun");
 		yazi_if(g_md_qr_gos_et, "Göster");
 		return;
 	}
 	par[0] = 0;
 	if (g_goruntu_modu) {
 		snprintf(par, sizeof(par), "ORNEK-MASKELI-PAROLA");
-	} else if (oku("/etc/kk-modem/ap-parola", par, sizeof(par)) < 0) {
+	} else if (oku(yol("KK_MODEM_PAROLA", "/etc/kk-modem/ap-parola"), par, sizeof(par)) < 0) {
 		snprintf(par, sizeof(par), "HAZIRLANMADI");
 	} else {
 		char *nl = strpbrk(par, "\r\n");
@@ -8832,10 +9113,15 @@ static void modem_qr_guncelle(void)
 	snprintf(payload, sizeof(payload), "WIFI:T:WPA;S:KaraKutu-Yedek;P:%s;;", par);
 	lv_qrcode_update(g_md_qr_obj, payload, (uint32_t)strlen(payload));
 	lv_obj_remove_flag(g_md_qr_obj, LV_OBJ_FLAG_HIDDEN);
-	yazi_if(g_md_qr_alt, g_goruntu_modu
-		? "Ağ adı: KaraKutu-Yedek · WPA2-PSK\nQR kod (maskeli örnek)"
-		: "Ağ adı: KaraKutu-Yedek · WPA2-PSK\nTelefon kamerasıyla QR'ı okut");
+	snprintf(alt_y, sizeof(alt_y),
+		 g_goruntu_modu
+			? "Ağ adı: KaraKutu-Yedek · WPA2-PSK\nParola: %s (maskeli örnek)"
+			: "Ağ adı: KaraKutu-Yedek · WPA2-PSK\nParola: %s",
+		 par);
+	yazi_if(g_md_qr_alt, alt_y);
 	yazi_if(g_md_qr_gos_et, "Gizle");
+	memset(par, 0, sizeof(par));
+	memset(payload, 0, sizeof(payload));
 }
 
 static void modem_ag_cb(lv_event_t *e)
@@ -8856,6 +9142,23 @@ static void modem_qr_gos_cb(lv_event_t *e)
 	modem_qr_guncelle();
 }
 
+static void modem_qr_deg_cb(lv_event_t *e)
+{
+	(void)e;
+	if (!tap_ok()) return;
+	wtara_klv_kapa();
+	g_wt_klv_hedef = 1;
+	g_wt_klv_kip = 0;
+	g_wt_psk_len = 0;
+	yazi_if(g_wt_klv_bas, "KaraKutu-Yedek yeni parola (8–63)");
+	wtara_klv_guncelle();
+	wtara_boya();
+	if (g_wt_klv) {
+		lv_obj_remove_flag(g_wt_klv, LV_OBJ_FLAG_HIDDEN);
+		lv_obj_move_foreground(g_wt_klv);
+	}
+}
+
 static void modem_qr_kapa_cb(lv_event_t *e)
 {
 	(void)e;
@@ -8867,22 +9170,24 @@ static void modem_qr_kapa_cb(lv_event_t *e)
 
 static void modem_esik_cb(lv_event_t *e)
 {
-	static const uint64_t esikler[4] = { 536870912ULL, 1073741824ULL, 2147483648ULL, 5368709120ULL };
-	static const char *const adlar[4] = { "500 MB", "1 GB", "2 GB", "5 GB" };
-	int i, next = 1;
+	static const uint64_t esikler[5] = { 0ULL, 536870912ULL, 1073741824ULL, 2147483648ULL, 5368709120ULL };
+	static const char *const adlar[5] = { "Kapalı (Sınırsız)", "500 MB", "1 GB", "2 GB", "5 GB" };
+	int i, next = 0;
 	char msg[64];
 
 	(void)e;
 	if (!tap_ok()) return;
-	for (i = 0; i < 4; i++) {
-		if (g_md.esik_b == esikler[i]) { next = (i + 1) % 4; break; }
+	for (i = 0; i < 5; i++) {
+		if (g_md.esik_b == esikler[i]) { next = (i + 1) % 5; break; }
 	}
 	g_md.esik_b = esikler[next];
+	if (g_md.esik_b == 0) g_md.kota_uyari = 0;
 	if (!g_goruntu_modu) {
+		mkdir("/var/lib/kk-kok", 0755);
 		FILE *f = fopen("/var/lib/kk-kok/modem-veri-esik", "w");
 		if (f) { fprintf(f, "%llu\n", (unsigned long long)g_md.esik_b); fclose(f); }
 	}
-	snprintf(msg, sizeof(msg), "Veri eşiği uyarısı: %s", adlar[next]);
+	snprintf(msg, sizeof(msg), "Veri eşiği: %s", adlar[next]);
 	toast_goster(msg);
 	modem_boya();
 }
@@ -8898,9 +9203,17 @@ static void modem_boya(void)
 	acik = !strcmp(g_md.durum, "BAGLI") || !strcmp(g_md.durum, "ROUTER_ACIK") || !strcmp(g_md.durum, "HAZIRLANIYOR");
 
 	if (!strcmp(g_md.durum, "SIM_YOK")) {
-		snprintf(bas, sizeof(bas), "SIM yok");
+		snprintf(bas, sizeof(bas), "SIM takılı değil");
 		snprintf(alt, sizeof(alt), "SIM kart algılanmadı · Yalnız yerel AP açabilirsin");
 		snprintf(kart_alt, sizeof(kart_alt), "SIM yok");
+	} else if (!strcmp(g_md.durum, "ZAMAN_ASIMI")) {
+		snprintf(bas, sizeof(bas), "Zaman aşımı · Kapatıldı");
+		snprintf(alt, sizeof(alt), "Modem 120 sn içinde hazır olamadı ve güvenle kapatıldı");
+		snprintf(kart_alt, sizeof(kart_alt), "Zaman aşımı");
+	} else if (!strcmp(g_md.durum, "KAYIT_YOK")) {
+		snprintf(bas, sizeof(bas), "Şebeke kaydı yok");
+		snprintf(alt, sizeof(alt), "4G şebekesine kayıt kurulamadı · Tekrar deneyebilirsin");
+		snprintf(kart_alt, sizeof(kart_alt), "Kayıt yok");
 	} else if (!strcmp(g_md.durum, "COKME_DURDURDU")) {
 		snprintf(bas, sizeof(bas), "Önceki açılış çöktü!");
 		snprintf(alt, sizeof(alt), "Otomatik devam durduruldu (%s) · Elle açabilirsin",
@@ -8937,9 +9250,13 @@ static void modem_boya(void)
 
 	modem_bayt_yazi(g_md.oturum_b, ob, sizeof(ob));
 	modem_bayt_yazi(g_md.toplam_b, tb, sizeof(tb));
-	modem_bayt_yazi(g_md.esik_b, eb, sizeof(eb));
-	snprintf(veri, sizeof(veri), "Veri: oturum %s · toplam %s (eşik %s)%s",
-		 ob, tb, eb, g_md.kota_uyari ? " · EŞİK AŞILDI" : "");
+	if (g_md.esik_b == 0) {
+		snprintf(veri, sizeof(veri), "Veri: oturum %s · toplam %s (eşik kapalı)", ob, tb);
+	} else {
+		modem_bayt_yazi(g_md.esik_b, eb, sizeof(eb));
+		snprintf(veri, sizeof(veri), "Veri: oturum %s · toplam %s (eşik %s)%s",
+			 ob, tb, eb, g_md.kota_uyari ? " · EŞİK AŞILDI" : "");
+	}
 	if (g_md.pa_mc > 0)
 		snprintf(pa, sizeof(pa), "PA sıcaklığı: %.1f °C%s",
 			 g_md.pa_mc / 1000.0, g_md.termal_uyari ? " · SICAK UYARISI" : "");
@@ -8951,7 +9268,18 @@ static void modem_boya(void)
 	yazi_if(g_md_veri, veri);
 	yazi_if(g_md_pa, pa);
 	yazi_if(g_md_ana_et, acik ? "Modemi Kapat" : "Modemi Aç");
-	yazi_if(g_md_rtr_et, g_md.router ? "Router Kapat" : "Router Aç");
+	yazi_if(g_md_rtr_et, g_md_rtr_bekle == 1 ? "Açılıyor…" :
+			     (g_md_rtr_bekle == 2 ? "Kapatılıyor…" :
+			     (g_md.router ? "Router Kapat" : "Router Aç")));
+	if (g_md_esik_et) {
+		if (g_md.esik_b == 0)
+			yazi_if(g_md_esik_et, "Veri eşiği: Kapalı (Sınırsız) — değiştir");
+		else {
+			char et_b[80];
+			snprintf(et_b, sizeof(et_b), "Veri eşiği: %s — değiştir (Sınırsız / 500 MB–5 GB)", eb);
+			yazi_if(g_md_esik_et, et_b);
+		}
+	}
 	if (g_kart[6].alt)
 		yazi_if(g_kart[6].alt, kart_alt);
 	if (g_kart[6].pill) {
@@ -8978,10 +9306,10 @@ static void modem_boya(void)
 	lv_obj_set_style_bg_color(g_md_ana_btn, lv_color_hex(acik ? 0xC0392B : t->vurgu), 0);
 	yazi_renk(g_md_ana_et, acik ? 0xFFFFFF : t->seg_acik_tx);
 
-	lv_obj_set_style_bg_color(g_md_rtr_btn, lv_color_hex(g_md.router ? t->vurgu : t->panel), 0);
+	lv_obj_set_style_bg_color(g_md_rtr_btn, lv_color_hex((g_md.router && g_md_rtr_bekle == 0) ? t->vurgu : t->panel), 0);
 	lv_obj_set_style_border_width(g_md_rtr_btn, 2, 0);
-	lv_obj_set_style_border_color(g_md_rtr_btn, lv_color_hex(g_md.router ? t->vurgu : t->panel_kenar), 0);
-	yazi_renk(g_md_rtr_et, g_md.router ? t->seg_acik_tx : t->sayfa_metin);
+	lv_obj_set_style_border_color(g_md_rtr_btn, lv_color_hex((g_md.router || g_md_rtr_bekle != 0) ? t->vurgu : t->panel_kenar), 0);
+	yazi_renk(g_md_rtr_et, (g_md.router && g_md_rtr_bekle == 0) ? t->seg_acik_tx : t->sayfa_metin);
 
 	lv_obj_set_style_bg_color(g_md_ag_btn, lv_color_hex(t->panel), 0);
 	lv_obj_set_style_border_width(g_md_ag_btn, 2, 0);
@@ -9002,6 +9330,12 @@ static void modem_boya(void)
 		yazi_renk(g_md_qr_alt, t->sayfa_alt);
 		lv_obj_set_style_bg_color(g_md_qr_gos, lv_color_hex(t->vurgu), 0);
 		yazi_renk(g_md_qr_gos_et, t->seg_acik_tx);
+		if (g_md_qr_deg) {
+			lv_obj_set_style_bg_color(g_md_qr_deg, lv_color_hex(t->seg_kapali), 0);
+			lv_obj_set_style_border_width(g_md_qr_deg, 2, 0);
+			lv_obj_set_style_border_color(g_md_qr_deg, lv_color_hex(t->panel_kenar), 0);
+			yazi_renk(g_md_qr_deg_et, t->sayfa_metin);
+		}
 		lv_obj_set_style_bg_color(g_md_qr_kapa, lv_color_hex(t->seg_kapali), 0);
 		yazi_renk(g_md_qr_kapa_et, t->sayfa_metin);
 		if (g_md_qr_acik) lv_obj_remove_flag(g_md_qr_kap, LV_OBJ_FLAG_HIDDEN);
@@ -9011,8 +9345,15 @@ static void modem_boya(void)
 
 static void modem_yenile(void)
 {
-	if (!g_goruntu_modu)
+	if (!g_goruntu_modu) {
 		modem_durum_oku(&g_md);
+		if (g_md_rtr_bekle == 1 && g_md.router == 1)
+			g_md_rtr_bekle = 0;
+		else if (g_md_rtr_bekle == 2 && g_md.router == 0)
+			g_md_rtr_bekle = 0;
+		else if (g_md_rtr_bekle != 0 && mono_ms() - g_md_rtr_ms >= 18000u)
+			g_md_rtr_bekle = 0;
+	}
 	modem_boya();
 }
 
@@ -9070,12 +9411,12 @@ static void modem_sayfa_kur(int W)
 	g_md_esik_et = etiket(g_md_esik_btn, f_k30, 0, "Veri eşiği değiştir (500 MB / 1 GB / 2 GB / 5 GB)");
 	lv_obj_center(g_md_esik_et);
 
-	/* Ag bilgisi QR modal katmani */
-	g_md_qr_kap = kutu(g_pg_modem, 880, 740, 0, 36);
+	/* Ag bilgisi QR + duz metin parola + parola degistir modal katmani */
+	g_md_qr_kap = kutu(g_pg_modem, 880, 780, 0, 36);
 	lv_obj_center(g_md_qr_kap);
 	lv_obj_add_flag(g_md_qr_kap, LV_OBJ_FLAG_HIDDEN);
 	g_md_qr_bas = etiket(g_md_qr_kap, f_k40, 0, "Ağ bilgisi (KaraKutu-Yedek)");
-	lv_obj_set_pos(g_md_qr_bas, 36, 30);
+	lv_obj_set_pos(g_md_qr_bas, 36, 28);
 	g_md_qr_alt = etiket(g_md_qr_kap, f_28, 0, "");
 	lv_label_set_long_mode(g_md_qr_alt, LV_LABEL_LONG_WRAP);
 	lv_obj_set_width(g_md_qr_alt, 808);
@@ -9086,19 +9427,25 @@ static void modem_sayfa_kur(int W)
 	lv_qrcode_set_light_color(g_md_qr_obj, lv_color_hex(0xFFFFFF));
 	lv_obj_set_style_border_color(g_md_qr_obj, lv_color_hex(0xFFFFFF), 0);
 	lv_obj_set_style_border_width(g_md_qr_obj, 12, 0);
-	lv_obj_align(g_md_qr_obj, LV_ALIGN_TOP_MID, 0, 210);
+	lv_obj_align(g_md_qr_obj, LV_ALIGN_TOP_MID, 0, 232);
 	lv_obj_add_flag(g_md_qr_obj, LV_OBJ_FLAG_HIDDEN);
-	g_md_qr_gos = kutu(g_md_qr_kap, 360, 96, 0, 28);
-	lv_obj_set_pos(g_md_qr_gos, 52, 608);
+	g_md_qr_gos = kutu(g_md_qr_kap, 240, 92, 0, 26);
+	lv_obj_set_pos(g_md_qr_gos, 36, 656);
 	lv_obj_add_flag(g_md_qr_gos, LV_OBJ_FLAG_CLICKABLE);
 	lv_obj_add_event_cb(g_md_qr_gos, modem_qr_gos_cb, LV_EVENT_CLICKED, NULL);
-	g_md_qr_gos_et = etiket(g_md_qr_gos, f_k30, 0, "Göster");
+	g_md_qr_gos_et = etiket(g_md_qr_gos, f_k26, 0, "Göster");
 	lv_obj_center(g_md_qr_gos_et);
-	g_md_qr_kapa = kutu(g_md_qr_kap, 360, 96, 0, 28);
-	lv_obj_set_pos(g_md_qr_kapa, 468, 608);
+	g_md_qr_deg = kutu(g_md_qr_kap, 296, 92, 0, 26);
+	lv_obj_set_pos(g_md_qr_deg, 292, 656);
+	lv_obj_add_flag(g_md_qr_deg, LV_OBJ_FLAG_CLICKABLE);
+	lv_obj_add_event_cb(g_md_qr_deg, modem_qr_deg_cb, LV_EVENT_CLICKED, NULL);
+	g_md_qr_deg_et = etiket(g_md_qr_deg, f_k26, 0, "Parola değiştir");
+	lv_obj_center(g_md_qr_deg_et);
+	g_md_qr_kapa = kutu(g_md_qr_kap, 240, 92, 0, 26);
+	lv_obj_set_pos(g_md_qr_kapa, 604, 656);
 	lv_obj_add_flag(g_md_qr_kapa, LV_OBJ_FLAG_CLICKABLE);
 	lv_obj_add_event_cb(g_md_qr_kapa, modem_qr_kapa_cb, LV_EVENT_CLICKED, NULL);
-	g_md_qr_kapa_et = etiket(g_md_qr_kapa, f_k30, 0, "Kapat");
+	g_md_qr_kapa_et = etiket(g_md_qr_kapa, f_k26, 0, "Kapat");
 	lv_obj_center(g_md_qr_kapa_et);
 
 	modem_durum_oku(&g_md);
@@ -9130,7 +9477,7 @@ static struct pc_bilgi g_pc[PC_MAX];
 static int g_pc_n, g_pc_det_idx = -1;
 static lv_obj_t *g_pg_pc, *g_pc_k[PC_MAX], *g_pc_ad[PC_MAX], *g_pc_pill[PC_MAX], *g_pc_pill_et[PC_MAX];
 static lv_obj_t *g_pc_metin[PC_MAX], *g_pc_alt[PC_MAX];
-static lv_obj_t *g_pc_det_kap, *g_pc_det_bas, *g_pc_det_icerik, *g_pc_det_kapa, *g_pc_det_kapa_et;
+static lv_obj_t *g_pc_det_kap, *g_pc_det_bas, *g_pc_det_scroll, *g_pc_det_icerik, *g_pc_det_kapa, *g_pc_det_kapa_et;
 
 static const char *pc_j_bul(const char *s, const char *end, const char *k)
 {
@@ -9466,17 +9813,23 @@ static void pc_sayfa_kur(int W)
 		lv_obj_add_flag(g_pc_k[i], LV_OBJ_FLAG_HIDDEN);
 	}
 
-	g_pc_det_kap = kutu(g_pg_pc, 900, 760, 0, 36);
+	g_pc_det_kap = kutu(g_pg_pc, 920, 860, 0, 36);
 	lv_obj_center(g_pc_det_kap);
 	lv_obj_add_flag(g_pc_det_kap, LV_OBJ_FLAG_HIDDEN);
 	g_pc_det_bas = etiket(g_pc_det_kap, f_k46, 0, "Makine");
 	lv_obj_set_pos(g_pc_det_bas, 36, 28);
-	g_pc_det_icerik = etiket(g_pc_det_kap, f_30, 0, "");
+	g_pc_det_scroll = kutu(g_pc_det_kap, 848, 610, 0, 0);
+	lv_obj_set_style_bg_opa(g_pc_det_scroll, LV_OPA_TRANSP, 0);
+	lv_obj_set_pos(g_pc_det_scroll, 36, 104);
+	lv_obj_add_flag(g_pc_det_scroll, LV_OBJ_FLAG_SCROLLABLE);
+	lv_obj_set_scroll_dir(g_pc_det_scroll, LV_DIR_VER);
+	g_pc_det_icerik = etiket(g_pc_det_scroll, f_30, 0, "");
 	lv_label_set_long_mode(g_pc_det_icerik, LV_LABEL_LONG_WRAP);
-	lv_obj_set_width(g_pc_det_icerik, 828);
-	lv_obj_set_pos(g_pc_det_icerik, 36, 102);
+	lv_obj_set_style_text_line_space(g_pc_det_icerik, 10, 0);
+	lv_obj_set_width(g_pc_det_icerik, 836);
+	lv_obj_set_pos(g_pc_det_icerik, 0, 0);
 	g_pc_det_kapa = kutu(g_pc_det_kap, 360, 96, 0, 28);
-	lv_obj_align(g_pc_det_kapa, LV_ALIGN_BOTTOM_MID, 0, -30);
+	lv_obj_align(g_pc_det_kapa, LV_ALIGN_BOTTOM_MID, 0, -28);
 	lv_obj_add_flag(g_pc_det_kapa, LV_OBJ_FLAG_CLICKABLE);
 	lv_obj_add_event_cb(g_pc_det_kapa, pc_det_kapa_cb, LV_EVENT_CLICKED, NULL);
 	g_pc_det_kapa_et = etiket(g_pc_det_kapa, f_k30, 0, "Kapat");
@@ -9503,11 +9856,14 @@ static void sayfa_ac(int s)
 		host_sysrq_vazgec();
 	}
 	if (g_sayfa == 12 && s != 12) {
+		arac_ag_durdur(0);
 		arac_bulucu_durdur();
 		g_ar_mod = 0;
 		if (g_ar_nfc_acik && !g_goruntu_modu)
 			nfc_kapat_neden("sayfadan çıkıldı");
 	}
+	if (g_sayfa == 13 && s != 13)
+		wtara_klv_kapa();
 	/* G158-A4: Sayfa 10'dan cikinca Win+K durdurulmaz; Baslat/Durdur durumu kalici hatirlanir */
 	g_sayfa = s;
 	sayfa_log(s);
@@ -9594,6 +9950,7 @@ static void sayfa_geri(void)
 			arac_boya();
 			return;
 		}
+		arac_ag_durdur(0);
 		arac_bulucu_durdur();
 		if (g_ar_sek == 4 && g_ar_nfc_acik && !g_goruntu_modu)
 			nfc_kapat_neden("sayfadan çıkıldı");
@@ -9645,22 +10002,33 @@ static void sw_cb(lv_event_t *e)
 		g_tit_bas_etkilesimli = titresim_obj_etkilesimli(hedef);
 		g_sw_x0 = p.x;
 		g_sw_y0 = p.y;
+		g_sw_t0 = mono_ms();
 		g_sw_aktif = g_sayfa > 0 && g_sayfa != 6 && !g_klt_acik;
 		g_sw_oldu = 0;
+		g_sw_kaydi = 0;
+		return;
+	}
+	if (c == LV_EVENT_PRESSING) {
+		if (abs(p.x - g_sw_x0) > DOKUN_ESIK_PX || abs(p.y - g_sw_y0) > DOKUN_ESIK_PX)
+			g_sw_kaydi = 1;
 		return;
 	}
 	if (c == LV_EVENT_LONG_PRESSED) {
-		if (g_tit_bas_etkilesimli && !lv_indev_get_scroll_obj(i) && !g_sw_oldu &&
-		    abs(p.x - g_sw_x0) <= 28 && abs(p.y - g_sw_y0) <= 28)
+		if (g_tit_bas_etkilesimli && !lv_indev_get_scroll_obj(i) && !g_sw_oldu && !g_sw_kaydi &&
+		    abs(p.x - g_sw_x0) <= DOKUN_ESIK_PX && abs(p.y - g_sw_y0) <= DOKUN_ESIK_PX)
 			titresim_etkilesim(1);
 		return;
 	}
 	if (c == LV_EVENT_CLICKED) {
-		if (g_tit_bas_etkilesimli && !lv_indev_get_scroll_obj(i) && !g_sw_oldu &&
-		    abs(p.x - g_sw_x0) <= 28 && abs(p.y - g_sw_y0) <= 28)
+		if (g_tit_bas_etkilesimli && !lv_indev_get_scroll_obj(i) && !g_sw_oldu && !g_sw_kaydi &&
+		    abs(p.x - g_sw_x0) <= DOKUN_ESIK_PX && abs(p.y - g_sw_y0) <= DOKUN_ESIK_PX)
 			titresim_etkilesim(0);
 		g_tit_bas_etkilesimli = 0;
 		return;
+	}
+	if (c == LV_EVENT_RELEASED) {
+		if (abs(p.x - g_sw_x0) > DOKUN_ESIK_PX || abs(p.y - g_sw_y0) > DOKUN_ESIK_PX)
+			g_sw_kaydi = 1;
 	}
 	if (c != LV_EVENT_RELEASED || !g_sw_aktif || g_slider_basili || mono_ms() - g_slider_son < 500)
 		return;
@@ -9724,13 +10092,13 @@ static lv_obj_t *sayfa_kap(lv_obj_t *ata, int W, const char *baslik)
 	lv_obj_add_flag(pg, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN | LV_OBJ_FLAG_SCROLLABLE);
 	lv_obj_set_scroll_dir(pg, LV_DIR_VER);
 	lv_obj_set_style_pad_bottom(pg, 80, 0);
-	geri = mk_dugme(pg, 0, 4, 190, 112, geri_cb, 0);
+	geri = mk_dugme(pg, 0, 4, 136, 112, geri_cb, 0);
 	lv_obj_set_style_bg_opa(geri, LV_OPA_TRANSP, 0);
 	l = mk_et(geri, f_k64, 0, "‹");
 	lv_obj_align(l, LV_ALIGN_LEFT_MID, KENAR, -4);
 	l = mk_et(pg, f_k46, 0, baslik);
 	lv_label_set_long_mode(l, LV_LABEL_LONG_DOT);
-	lv_obj_set_width(l, 900);
+	lv_obj_set_width(l, 780);
 	lv_obj_set_pos(l, KENAR + 90, 30);
 	if (g_sayfa_say < (int)(sizeof(g_sayfalar) / sizeof(g_sayfalar[0]))) {
 		g_sayfalar[g_sayfa_say] = pg;
@@ -9944,6 +10312,8 @@ static void usb_onay_vazgec(void)
 		return;
 	lv_obj_add_flag(g_ub_onay, LV_OBJ_FLAG_HIDDEN);
 	lv_obj_remove_flag(g_ub_dugme, LV_OBJ_FLAG_HIDDEN);
+	if (g_yon && g_usb_kart_th)
+		lv_obj_set_y(g_usb_kart_th, (g_sayfa == 1 ? 16 : 128) + 292);
 }
 
 static void usb_onay_zaman(uint32_t simdi)
@@ -9968,6 +10338,8 @@ static void usb_onay_ac(void)
 	lv_label_set_text(g_ub_onay_alt, b);
 	lv_obj_add_flag(g_ub_dugme, LV_OBJ_FLAG_HIDDEN);
 	lv_obj_remove_flag(g_ub_onay, LV_OBJ_FLAG_HIDDEN);
+	if (g_yon && g_usb_kart_th)
+		lv_obj_set_y(g_usb_kart_th, (g_sayfa == 1 ? 16 : 128) + 476);
 }
 
 static void usb_onayla(void)
@@ -11034,7 +11406,7 @@ static void kilit_ayar_boya(void)
 static void tit_seg_cb(lv_event_t *e)
 {
 	int yeni = (int)(intptr_t)lv_event_get_user_data(e);
-	static const char *const adlar[3] = { "Kapalı", "Hafif (12 ms)", "Güçlü (25 ms)" };
+	static const char *const adlar[3] = { "Kapalı", "Hafif (18 ms)", "Güçlü (25 ms)" };
 	char msg[64];
 
 	if (!tap_ok() || yeni < 0 || yeni > 2)
@@ -11042,7 +11414,7 @@ static void tit_seg_cb(lv_event_t *e)
 	if (titresim_dokun_kaydet(yeni) == 0) {
 		g_tit_dokun = yeni;
 		if (yeni > 0)
-			titresim_darbe(yeni == 2 ? 25 : 12);
+			titresim_darbe(yeni == 2 ? 25 : 18);
 		snprintf(msg, sizeof(msg), "Dokunma titreşimi: %s", adlar[yeni]);
 		toast_goster(msg);
 	} else {
@@ -11419,7 +11791,7 @@ static void ayarlar_kur(int W)
 		}
 	}
 	{
-		static const char *const tad[3] = { "Kapalı", "Hafif (12 ms)", "Güçlü (25 ms)" };
+		static const char *const tad[3] = { "Kapalı", "Hafif (18 ms)", "Güçlü (25 ms)" };
 		l = mk_et(k, f_32, 1, "Dokunma titreşimi");
 		lv_obj_set_pos(l, 40, 896);
 		for (i = 0; i < 3; i++) {
@@ -11958,6 +12330,7 @@ static void pil_sayfa_yenile(void)
 		lv_obj_add_flag(g_kip_blok, LV_OBJ_FLAG_HIDDEN);
 	yazi_if(g_kip_not, g_p.kip == 2 ? "Mobil kip pili %90–95'e kadar doldurur. Uzun süre prizdeyse Sunucu kipi pil ömrü için daha iyidir."
 					: "Sunucu kipi şarjı durdurur, pili boşaltmaz; pil pilde çalışınca iner.");
+	pil_fcp_konumla();
 	kseg_boya();
 
 	/* G182-A: Hizli sarj (9 V FCP) durumu + canli deneme telemetrisi */
@@ -12706,7 +13079,7 @@ static void alt_sayfa_yerlestir(lv_obj_t *pg, int sag_bolme)
 	if (!pg)
 		return;
 	lv_obj_set_pos(pg, px, UST_H);
-	lv_obj_set_size(pg, pw, LH - UST_H);
+	lv_obj_set_size(pg, (pg == g_pg_ayar && g_yon) ? 780 : pw, LH - UST_H);
 	lv_obj_set_style_pad_left(pg, 0, 0);
 	sayfa_baslik_goster(pg, !sag_bolme);
 
@@ -12741,8 +13114,9 @@ static void alt_sayfa_yerlestir(lv_obj_t *pg, int sag_bolme)
 				lv_obj_set_width(g_pc_metin[i], KART_W - 64);
 				lv_obj_set_width(g_pc_alt[i], KART_W - 64);
 			}
-			lv_obj_set_size(g_pc_det_kap, 900, 760);
-			lv_obj_set_width(g_pc_det_icerik, 828);
+			lv_obj_set_size(g_pc_det_kap, 920, 860);
+			lv_obj_set_size(g_pc_det_scroll, 848, 610);
+			lv_obj_set_width(g_pc_det_icerik, 836);
 		} else {
 			int cw_p = 708;
 			for (i = 0; i < PC_MAX; i++) {
@@ -12751,8 +13125,9 @@ static void alt_sayfa_yerlestir(lv_obj_t *pg, int sag_bolme)
 				lv_obj_set_width(g_pc_metin[i], cw_p - 64);
 				lv_obj_set_width(g_pc_alt[i], cw_p - 64);
 			}
-			lv_obj_set_size(g_pc_det_kap, 1200, 700);
-			lv_obj_set_width(g_pc_det_icerik, 1128);
+			lv_obj_set_size(g_pc_det_kap, 1240, 740);
+			lv_obj_set_size(g_pc_det_scroll, 1168, 490);
+			lv_obj_set_width(g_pc_det_icerik, 1156);
 		}
 		lv_obj_center(g_pc_det_kap);
 		return;
@@ -12845,6 +13220,7 @@ static void alt_sayfa_yerlestir(lv_obj_t *pg, int sag_bolme)
 	}
 
 	if (pg == g_pg_pil) {
+		g_pil_sag_bolme = sag_bolme;
 		if (!g_yon) {
 			lv_obj_align(g_pg_yuzde, LV_ALIGN_TOP_MID, 0, 128);
 			lv_obj_align(g_pg_durum, LV_ALIGN_TOP_MID, 0, 300);
@@ -12860,9 +13236,12 @@ static void alt_sayfa_yerlestir(lv_obj_t *pg, int sag_bolme)
 			lv_obj_set_width(g_kip_blok, KART_W);
 			for (i = 0; i < 2; i++) { lv_obj_set_size(g_kseg[i], 468, 170); lv_obj_set_pos(g_kseg[i], i * 500, 70); }
 			lv_obj_set_width(g_kip_onay, KART_W);
+			lv_obj_set_width(g_kip_onay_alt, KART_W - 64);
+			lv_obj_set_size(g_kip_ok, 436, 80); lv_obj_set_pos(g_kip_ok, 32, 150);
+			lv_obj_set_size(g_kip_vaz, 436, 80); lv_obj_set_pos(g_kip_vaz, 500, 150);
 			lv_obj_set_width(g_kip_not, KART_W);
 			if (g_fcp_kart) {
-				lv_obj_set_pos(g_fcp_kart, KENAR, 1520);
+				lv_obj_set_x(g_fcp_kart, KENAR);
 				lv_obj_set_size(g_fcp_kart, KART_W, 330);
 				lv_obj_set_width(g_fcp_durum, KART_W - 64);
 				lv_obj_set_width(g_fcp_canli, KART_W - 64);
@@ -12896,13 +13275,14 @@ static void alt_sayfa_yerlestir(lv_obj_t *pg, int sag_bolme)
 				lv_obj_set_size(g_kip_vaz, bw, 78); lv_obj_set_pos(g_kip_vaz, 56 + bw, 152);
 				lv_obj_set_width(g_kip_not, colw);
 				if (g_fcp_kart) {
-					lv_obj_set_pos(g_fcp_kart, x1, top_y + 390);
+					lv_obj_set_x(g_fcp_kart, x1);
 					lv_obj_set_size(g_fcp_kart, colw, 330);
 					lv_obj_set_width(g_fcp_durum, colw - 64);
 					lv_obj_set_width(g_fcp_canli, colw - 64);
 				}
 			}
 		}
+		pil_fcp_konumla();
 		return;
 	}
 
@@ -12910,8 +13290,9 @@ static void alt_sayfa_yerlestir(lv_obj_t *pg, int sag_bolme)
 		int w = cw;
 		lv_obj_set_pos(g_wt_ust_kart, lx, top_y);
 		lv_obj_set_size(g_wt_ust_kart, w, 96);
-		lv_obj_set_width(g_wt_bilgi, w - 240);
-		lv_obj_set_pos(g_wt_yen_btn, w - 196, 12);
+		lv_obj_set_width(g_wt_bilgi, w - 440);
+		if (g_wt_guv_btn) lv_obj_set_pos(g_wt_guv_btn, w - 404, 12);
+		lv_obj_set_pos(g_wt_yen_btn, w - 192, 12);
 		for (i = 0; i < WTARA_MAX; i++) {
 			if (!g_yon) {
 				lv_obj_set_pos(g_wt_kart[i], KENAR, 252 + i * 196);
@@ -12922,7 +13303,7 @@ static void alt_sayfa_yerlestir(lv_obj_t *pg, int sag_bolme)
 				int col = i % 2, row = i / 2;
 				lv_obj_set_pos(g_wt_kart[i], lx + col * (colw + 24), top_y + 114 + row * 158);
 				lv_obj_set_size(g_wt_kart[i], colw, 142);
-				lv_obj_set_width(g_wt_ssid[i], colw - 220);
+				lv_obj_set_width(g_wt_ssid[i], colw - 284);
 			}
 		}
 		return;
@@ -13058,9 +13439,14 @@ static void alt_sayfa_yerlestir(lv_obj_t *pg, int sag_bolme)
 	}
 
 	if (pg == g_pg_makro) {
+		for (i = 0; i < g_sayfa_say; i++)
+			if (g_sayfalar[i] == g_pg_makro && g_sayfa_bas[i])
+				lv_obj_set_width(g_sayfa_bas[i], g_yon ? 256 : 780);
 		if (!g_yon) {
 			int dcw = (KART_W - 44) / 3, dch = 300;
 			lv_obj_remove_flag(g_mk_sw_kart, LV_OBJ_FLAG_HIDDEN);
+			lv_obj_set_pos(g_mk_usb_d, KENAR, 290);
+			lv_obj_set_size(g_mk_usb_d, (KART_W - 24) / 2, 114);
 			lv_obj_remove_flag(g_mk_usb_d, LV_OBJ_FLAG_HIDDEN);
 			lv_obj_remove_flag(g_mk_pad_d, LV_OBJ_FLAG_HIDDEN);
 			lv_obj_remove_flag(g_mk_durum, LV_OBJ_FLAG_HIDDEN);
@@ -13174,19 +13560,19 @@ static void yon_duzen_uygula(void)
 			int col = i % 4, row = i / 4;
 			lv_obj_set_size(g_kart[i].k, 356, 412);
 			lv_obj_set_pos(g_kart[i].k, 760 + col * 380, 140 + row * 440);
-			lv_obj_align(g_kart[i].chip, LV_ALIGN_TOP_MID, 0, 44);
+			lv_obj_align(g_kart[i].chip, LV_ALIGN_TOP_MID, 0, 72);
 			lv_obj_set_style_text_font(g_kart[i].baslik, f_k30, 0);
 			lv_obj_set_style_text_align(g_kart[i].baslik, LV_TEXT_ALIGN_CENTER, 0);
 			lv_label_set_long_mode(g_kart[i].baslik, LV_LABEL_LONG_DOT);
 			lv_obj_set_width(g_kart[i].baslik, 324);
-			lv_obj_align(g_kart[i].baslik, LV_ALIGN_TOP_MID, 0, 198);
+			lv_obj_align(g_kart[i].baslik, LV_ALIGN_TOP_MID, 0, 212);
 			lv_obj_set_style_text_font(g_kart[i].alt, f_26, 0);
 			lv_obj_set_style_text_align(g_kart[i].alt, LV_TEXT_ALIGN_CENTER, 0);
 			lv_label_set_long_mode(g_kart[i].alt, LV_LABEL_LONG_DOT);
 			lv_obj_set_width(g_kart[i].alt, 324);
-			lv_obj_align(g_kart[i].alt, LV_ALIGN_TOP_MID, 0, 266);
+			lv_obj_align(g_kart[i].alt, LV_ALIGN_TOP_MID, 0, 276);
 			lv_obj_add_flag(g_kart[i].ok, LV_OBJ_FLAG_HIDDEN);
-			if (g_kart[i].pill) lv_obj_align(g_kart[i].pill, LV_ALIGN_TOP_RIGHT, -16, 16);
+			if (g_kart[i].pill) lv_obj_align(g_kart[i].pill, LV_ALIGN_TOP_RIGHT, -16, 14);
 		}
 		/* Yatay iki bolmeli Ayarlar: dikey kartlari gizle, ekran kartini sag bolmeye tasi */
 		for (i = 0; i < 7; i++)
@@ -13202,6 +13588,8 @@ static void yon_duzen_uygula(void)
 		if (!g_sayfalar[i]) continue;
 		alt_sayfa_yerlestir(g_sayfalar[i], 0);
 	}
+	if (g_yon && g_pg_ayar)
+		lv_obj_set_width(g_pg_ayar, 780);
 	if (g_yon && g_sayfa == 1)
 		ayar_bolum_sec(g_ay_bolum);
 	arac_duzen_uygula();
@@ -14692,7 +15080,7 @@ static int dene(void)
 		sistem_metin(&si2, sm2, sizeof(sm2));
 		DENE(strstr(sm2, "Wi-Fi seviyesi: —") && strstr(sm2, "Wi-Fi ölçümü: ölçüm yok") && !strstr(sm2, "Wi-Fi hızı"),
 		     "sistem metni: hiz yoksa satir yok");
-		DENE(!strcmp(KABUK_SURUM, "G174-24"), "surum G174-24");
+		DENE(!strcmp(KABUK_SURUM, "G183-32"), "surum G183-32");
 	}
 
 	/* G144: Kablosuz ekran karti durum ayristirma + kural 22a maske 3 */
@@ -14995,13 +15383,13 @@ static int dene(void)
 			if (tfd >= 0) {
 				close(tfd);
 				setenv("KK_TITRESIM", ty, 1);
-				DENE(g_tit_dokun == 1, "g179-tit: dokunma titresimi varsayilan Hafif (12 ms)");
+				DENE(g_tit_dokun == 1, "g183-tit: dokunma titresimi varsayilan Hafif (18 ms)");
 				DENE(titresim_darbe(45) == 0 && oku(ty, tb, sizeof(tb)) > 0 && strncmp(tb, "45", 2) == 0,
 				     "g178-tit: 45 ms darbe sysfs yazimi");
 				DENE(titresim_darbe(5) == 0 && oku(ty, tb, sizeof(tb)) > 0 && strncmp(tb, "10", 2) == 0,
 				     "g179-tit: <10 ms tabana cekilir");
-				DENE(titresim_darbe(12) == 0 && oku(ty, tb, sizeof(tb)) > 0 && strncmp(tb, "12", 2) == 0,
-				     "g179-tit: 12 ms hafif darbe");
+				DENE(titresim_darbe(18) == 0 && oku(ty, tb, sizeof(tb)) > 0 && strncmp(tb, "18", 2) == 0,
+				     "g183-tit: 18 ms hafif darbe");
 				DENE(titresim_darbe(501) < 0, "g178-tit: >500 ms red");
 				unsetenv("KK_TITRESIM");
 				unlink(ty);
@@ -15009,11 +15397,27 @@ static int dene(void)
 		}
 	}
 
-	/* G179-C/D: Modem modu ve etkilesimli dokunma titresimi denetimleri */
+	/* G179-C/D + G183-E3/E6/E7: Modem modu, dokunma/kaydirma ayrimi ve 18 ms hafif titresim */
 	DENE(titresim_dokun_sure(0, 0) == 0, "titresim kapali 0 ms");
-	DENE(titresim_dokun_sure(1, 0) == 12, "titresim hafif 12 ms");
+	DENE(titresim_dokun_sure(1, 0) == 18, "g183-e7: titresim hafif 18 ms");
 	DENE(titresim_dokun_sure(2, 0) == 25, "titresim guclu 25 ms");
 	DENE(titresim_dokun_sure(1, 1) == 30, "titresim uzun basis 30 ms");
+	DENE(dokun_kaydir_karar(0, 0, 80) == 1 && dokun_kaydir_karar(24, -20, 200) == 1, "g183-e3: <=24 px kisa dokunus = tap");
+	DENE(dokun_kaydir_karar(25, 0, 100) == 0 && dokun_kaydir_karar(0, -30, 120) == 0 && dokun_kaydir_karar(5, 5, 700) == 0,
+	     "g183-e3: >24 px veya uzun sure = kaydirma");
+	{
+		char py[] = "/tmp/kk-md-par-XXXXXX", pb[80] = "";
+		int pfd = mkstemp(py);
+		if (pfd >= 0) {
+			close(pfd);
+			setenv("KK_MODEM_PAROLA", py, 1);
+			DENE(modem_parola_kaydet("kisa", 4) < 0, "g183-e6: <8 karakter parola reddi");
+			DENE(modem_parola_kaydet("OrnekParola123", 14) == 0 && oku(py, pb, sizeof(pb)) > 0 && !strncmp(pb, "OrnekParola123", 14),
+			     "g183-e6: gecerli parola 0600 kayit");
+			unsetenv("KK_MODEM_PAROLA");
+			unlink(py);
+		}
+	}
 	DENE(modem_rsrp_kademe(-80) == 4 && modem_rsrp_kademe(-96) == 3 && modem_rsrp_kademe(-108) == 2 && modem_rsrp_kademe(-118) == 1 && modem_rsrp_kademe(-999) == 0, "modem rsrp kademe");
 	{
 		struct bil_g bg = { .pil_var = 1, .yuzde = 70, .gsn = 0, .wifi_yok = 1 };
@@ -15147,17 +15551,82 @@ static void goruntu_ppm_yaz(const char *yol_p, int yon)
 	fclose(f);
 }
 
+/* G183-E2: Otomatik LVGL kardes oge kutusu cakisma denetleyicisi */
+static int g_cakisma_say;
+
+static int cakisma_yoksay(lv_obj_t *o)
+{
+	/* Bilincli olarak ust uste duran katman/dolgu/simge/modal/dokunma alanlari */
+	if (o == g_pil_alan || o == g_pil_dolgu || o == g_simsek || o == g_pil_et)
+		return 1;
+	if (o == g_ar_bilgi_kap || o == g_ar_mod_kap || o == g_md_qr_kap || o == g_pc_det_kap)
+		return 1;
+	if (o == g_wt_klv || o == g_panel || o == g_klt || o == g_toast || o == g_wb_bal || o == g_wb_menu)
+		return 1;
+	if (o == g_tp_onay || o == g_ub_onay)
+		return 1;
+	return 0;
+}
+
+static void cakisma_agac_tara(lv_obj_t *ata, const char *ekran)
+{
+	uint32_t n, i, j;
+	lv_area_t ar[48];
+	uint32_t vn = 0;
+
+	if (!ata || lv_obj_has_flag(ata, LV_OBJ_FLAG_HIDDEN))
+		return;
+	n = lv_obj_get_child_count(ata);
+	for (i = 0; i < n && vn < 48; i++) {
+		lv_obj_t *c = lv_obj_get_child(ata, (int32_t)i);
+		if (!c || lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN))
+			continue;
+		if (!cakisma_yoksay(c)) {
+			lv_area_t a;
+			lv_obj_get_coords(c, &a);
+			if (a.x2 - a.x1 >= 8 && a.y2 - a.y1 >= 8)
+				ar[vn++] = a;
+		}
+		cakisma_agac_tara(c, ekran);
+	}
+	for (i = 0; i < vn; i++) {
+		for (j = i + 1; j < vn; j++) {
+			int32_t ox = LV_MIN(ar[i].x2, ar[j].x2) - LV_MAX(ar[i].x1, ar[j].x1);
+			int32_t oy = LV_MIN(ar[i].y2, ar[j].y2) - LV_MAX(ar[i].y1, ar[j].y1);
+			if (ox > 6 && oy > 6) {
+				g_cakisma_say++;
+				printf("CAKISMA_HATA ekran=%s dx=%d dy=%d a=(%d,%d-%d,%d) b=(%d,%d-%d,%d)\n",
+				       ekran, (int)ox, (int)oy,
+				       (int)ar[i].x1, (int)ar[i].y1, (int)ar[i].x2, (int)ar[i].y2,
+				       (int)ar[j].x1, (int)ar[j].y1, (int)ar[j].x2, (int)ar[j].y2);
+			}
+		}
+	}
+}
+
+static void goruntu_denetle(const char *yol_p, int yon, const char *ad)
+{
+	lv_obj_t *kok = g_scr;
+	lv_refr_now(g_disp);
+	if (g_sayfa == 1 && g_yon && g_ay_ekran_kap && !lv_obj_has_flag(g_ay_ekran_kap, LV_OBJ_FLAG_HIDDEN))
+		cakisma_agac_tara(g_ay_ekran_kap, ad);
+	cakisma_agac_tara(kok, ad);
+	goruntu_ppm_yaz(yol_p, yon);
+}
+
 static void goruntu_cek(const char *dizin)
 {
 	static const char *const yad[3] = { "dikey", "yatay_sol", "yatay_sag" };
+	static const char *const tad[2] = { "koyu", "renkli" };
 	static const char *const ay_ad[AYAR_BOLUM_N] = {
 		"ayar_pil", "ayar_ekran", "ayar_wifi", "ayar_bt", "ayar_wdisp",
 		"ayar_wssh", "ayar_host", "ayar_usb", "ayar_sistem"
 	};
-	char yol_p[320];
+	char yol_p[320], ad_b[96];
 
 	mkdir(dizin, 0755);
 	g_goruntu_modu = 1;
+	g_cakisma_say = 0;
 	/* Maskeli ornek durum verisi (hicbir gercek SSID/MAC/IP/seri yok!) */
 	g_p.var = 1; g_p.yuzde = 74; g_p.mv = 3920; g_p.ibat_var = 1; g_p.ibat = -240;
 	g_p.c_var = 1; g_p.c10 = 312; g_p.sarj = 0; g_p.kip = 1; g_p.kap_mah = 3291;
@@ -15197,7 +15666,9 @@ static void goruntu_cek(const char *dizin)
 	makro_yukle();
 	g_hid_gonderim = 1;
 
-	for (int y = 0; y < 3; y++) {
+	for (int ti = 0; ti < 2; ti++) {
+	g_ti = ti;
+	for (int y = 0; y < 2; y++) {
 		g_yon = y;
 		yon_duzen_uygula();
 		tema_uygula();
@@ -15205,17 +15676,17 @@ static void goruntu_cek(const char *dizin)
 		/* 1. Ana sayfa */
 		sayfa_ac(0);
 		wdisp_kart_guncelle();
-		lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/01_ana_%s.ppm", dizin, yad[y]);
-		goruntu_ppm_yaz(yol_p, y);
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_01_ana_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_ana_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
 
 		/* 2. Makro (Makrolar + Dokunmatik yuzey) */
 		g_mk_sek = 0;
 		sayfa_ac(5);
 		makro_ui();
-		lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/02_makro_%s.ppm", dizin, yad[y]);
-		goruntu_ppm_yaz(yol_p, y);
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_02_makro_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_makro_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
 
 		if (y > 0) {
 			g_mk_sek = 1;
@@ -15223,22 +15694,24 @@ static void goruntu_cek(const char *dizin)
 		} else {
 			sayfa_ac(6);
 		}
-		lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/03_dokunmatik_%s.ppm", dizin, yad[y]);
-		goruntu_ppm_yaz(yol_p, y);
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_03_dokunmatik_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_dokunmatik_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
 		g_mk_sek = 0;
 
 		/* 3. Kablosuz ekran (tam sayfa) */
 		sayfa_ac(10);
 		wdisp_boya();
-		lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/04_wdisp_%s.ppm", dizin, yad[y]);
-		goruntu_ppm_yaz(yol_p, y);
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_04_wdisp_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_wdisp_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
 
 		/* 4. Ayarlar (dikeyde ana + alt sayfalar, yatayda 9 bolumlu iki bolmeli) */
 		if (y == 0) {
-			sayfa_ac(1); lv_refr_now(g_disp);
-			snprintf(yol_p, sizeof(yol_p), "%s/05_ayarlar_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
+			sayfa_ac(1);
+			snprintf(yol_p, sizeof(yol_p), "%s/%s_05_ayarlar_%s.ppm", dizin, tad[ti], yad[y]);
+			snprintf(ad_b, sizeof(ad_b), "%s_ayarlar_%s", tad[ti], yad[y]);
+			goruntu_denetle(yol_p, y, ad_b);
 			int ds[7] = { 2, 8, 11, 9, 7, 3, 4 };
 			const char *dn[7] = { "ayar_pil", "ayar_wifi", "ayar_bt", "ayar_wssh", "ayar_host", "ayar_usb", "ayar_sistem" };
 			for (int k = 0; k < 7; k++) {
@@ -15255,8 +15728,9 @@ static void goruntu_cek(const char *dizin)
 					lv_obj_add_flag(g_wt_bos, LV_OBJ_FLAG_HIDDEN);
 					wtara_boya();
 				}
-				lv_refr_now(g_disp);
-				snprintf(yol_p, sizeof(yol_p), "%s/06_%s_%s.ppm", dizin, dn[k], yad[y]); goruntu_ppm_yaz(yol_p, y);
+				snprintf(yol_p, sizeof(yol_p), "%s/%s_06_%s_%s.ppm", dizin, tad[ti], dn[k], yad[y]);
+				snprintf(ad_b, sizeof(ad_b), "%s_%s_%s", tad[ti], dn[k], yad[y]);
+				goruntu_denetle(yol_p, y, ad_b);
 			}
 		} else {
 			for (int b = 0; b < AYAR_BOLUM_N; b++) {
@@ -15274,138 +15748,60 @@ static void goruntu_cek(const char *dizin)
 					lv_obj_add_flag(g_wt_bos, LV_OBJ_FLAG_HIDDEN);
 					wtara_boya();
 				}
-				lv_refr_now(g_disp);
-				snprintf(yol_p, sizeof(yol_p), "%s/06_%s_%s.ppm", dizin, ay_ad[b], yad[y]); goruntu_ppm_yaz(yol_p, y);
+				snprintf(yol_p, sizeof(yol_p), "%s/%s_06_%s_%s.ppm", dizin, tad[ti], ay_ad[b], yad[y]);
+				snprintf(ad_b, sizeof(ad_b), "%s_%s_%s", tad[ti], ay_ad[b], yad[y]);
+				goruntu_denetle(yol_p, y, ad_b);
 			}
 		}
 
-		/* 5. Ekran klavyesi (Wi-Fi sifre girisi) */
-		if (y == 0) sayfa_ac(8);
-		else { g_ay_bolum = 2; sayfa_ac(1); }
-		g_wt_sec_idx = 0; g_wt_klv_kip = 0; g_wt_psk_len = 6;
-		yazi_if(g_wt_klv_bas, "Ornek-Ag-5G (WPA2)");
-		wtara_klv_guncelle();
-		wtara_boya();
-		lv_obj_remove_flag(g_wt_klv, LV_OBJ_FLAG_HIDDEN);
-		lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/07_klavye_%s.ppm", dizin, yad[y]);
-		goruntu_ppm_yaz(yol_p, y);
-		wtara_klv_kapa();
-
-		/* 6. Acilir panel */
-		sayfa_ac(0);
-		panel_y_ayarla(0);
-		lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/08_panel_%s.ppm", dizin, yad[y]);
-		goruntu_ppm_yaz(yol_p, y);
-		panel_y_ayarla(-panel_yuk());
-		lv_obj_add_flag(g_panel, LV_OBJ_FLAG_HIDDEN);
-
-		/* 7. Kilit ekrani (PIN) */
-		g_k_etkin = 1; g_k_pin_var = 1;
-		kilit_goster(KM_GIR);
-		kilit_tik("09:15", "26 Aralık Cumartesi");
-		lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/09_kilit_pin_%s.ppm", dizin, yad[y]);
-		goruntu_ppm_yaz(yol_p, y);
-		kilit_kapat();
-
-		/* 8. Arka plan Win+K baloncugu + menusu */
-		sayfa_ac(0);
-		lv_obj_set_pos(g_wb_bal, (y ? 2312 : 1080) - 196, (y ? 1080 : 2312) - 240);
-		lv_obj_remove_flag(g_wb_bal, LV_OBJ_FLAG_HIDDEN);
-		lv_obj_set_pos(g_wb_menu, (y ? 2312 : 1080) - 572, (y ? 1080 : 2312) - 260);
-		lv_obj_remove_flag(g_wb_menu, LV_OBJ_FLAG_HIDDEN);
-		lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/10_baloncuk_%s.ppm", dizin, yad[y]);
-		goruntu_ppm_yaz(yol_p, y);
-		lv_obj_add_flag(g_wb_bal, LV_OBJ_FLAG_HIDDEN);
-		lv_obj_add_flag(g_wb_menu, LV_OBJ_FLAG_HIDDEN);
-
-		/* 9. G177-B: Araclar v3 (Ana sayfa + Cevre Wi-Fi/Kanal/Bulucu/BLE + Ag Cihazlar/Detay/Makineler + NFC v3 + Ayarlar>Wi-Fi Guvenilir Ag) */
+		/* 5. Araclar (Ana + Cevre + Ag + NFC + Modal) */
 		g_ar_gorunum = 0; g_ar_bilgi_acik = 0; g_ar_mod = 0; g_ar_nfc_acik = 0; g_hid_gonderim = 0;
-		sayfa_ac(12); arac_sekme_yenile(0); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/01_araclar_ana_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
+		sayfa_ac(12); arac_sekme_yenile(0);
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_07_araclar_ana_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_araclar_ana_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
 
-		g_ar_gorunum = 1; g_ar_sek = 1; g_ar_cevre_alt = 0; g_ar_mod = 0; arac_sekme_yenile(0); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/02_cevre_wifi_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
+		g_ar_gorunum = 1; g_ar_sek = 1; g_ar_cevre_alt = 0; g_ar_mod = 0; arac_sekme_yenile(0);
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_08_cevre_wifi_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_cevre_wifi_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
 
-		g_ar_mod = 1; g_ar_mod_buyuk_y[0] = 0;
-		snprintf(g_ar_mod_bas_y, sizeof(g_ar_mod_bas_y), "Wi-Fi Kanal & Bağlantı Ayrıntısı");
-		snprintf(g_ar_mod_met_y, sizeof(g_ar_mod_met_y), "%s", g_ar_wifi_ayrinti);
-		arac_boya(); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/03_cevre_wifi_kanal_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
+		g_ar_cevre_alt = 1; arac_sekme_yenile(0);
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_09_cevre_ble_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_cevre_ble_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
 
-		arac_bulucu_ac(0, "Ev-Agi-5G", "Ev-Agi-5G"); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/04_cevre_wifi_bulucu_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
+		g_ar_sek = 2; g_ar_ag_gorunum = 0; g_ar_mod = 0; arac_sekme_yenile(0);
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_10_ag_cihazlar_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_ag_cihazlar_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
+
+		arac_ag_detay_ac("198.51.100.10", "Makine-A");
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_11_ag_detay_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_ag_detay_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
 		g_ar_mod = 0;
 
-		g_ar_cevre_alt = 1; arac_sekme_yenile(0); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/05_cevre_ble_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-
-		g_ar_sek = 2; g_ar_ag_gorunum = 0; g_ar_mod = 0; arac_sekme_yenile(0); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/06_ag_cihazlar_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-
-		arac_ag_detay_ac("198.51.100.10", "Makine-A"); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/07_ag_cihaz_detay_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-		g_ar_mod = 0;
-
-		g_ar_ag_gorunum = 1; arac_sekme_yenile(0); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/08_ag_makineler_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-		g_ar_ag_gorunum = 0;
-
-		g_ar_sek = 4; g_ar_nfc_acik = 0; g_ar_mod = 0;
-		snprintf(g_ar_nfc_kapanis, sizeof(g_ar_nfc_kapanis), "NFC kapatıldı (sayfadan çıkıldı)");
-		arac_sekme_yenile(0); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/09_nfc_kapali_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-
-		g_ar_sek = 4; g_ar_nfc_acik = 1; g_nfc_uid_goster = 0;
-		nfc_sonuc_bicimle("OKU_TAMAM|T2T|NFC-A|04000000000000|4400|00|uri|https://kara-kutu.ornek|NTAG215|504|Acik|1|-|Imzali|0\n",
-				  g_ar_nfc_son_y1, sizeof(g_ar_nfc_son_y1), g_ar_nfc_son_y2, sizeof(g_ar_nfc_son_y2));
-		arac_sekme_yenile(0); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/10_nfc_acik_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-
-		arac_nfc_islemler_ac(); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/11_nfc_islemler_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-		g_ar_mod = 0; g_ar_nfc_acik = 0;
-
-		/* Ayarlar > Wi-Fi (Guvenilir Ag dugmesi gorunur) */
-		sayfa_ac(8);
-		wtara_yenile();
-		lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/12_ayarlar_wifi_guvenilir_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-
-		/* G179-C: Ana ekran + elektrik kesintisi bildirimi + 7. Modem modu kutucugu */
-		g_gsn = 0; g_w.bagli = 0;
-		snprintf(g_md.durum, sizeof(g_md.durum), "KAPALI");
-		g_md.pa_mc = 35200; g_md.oturum_b = 0; g_md.toplam_b = 128ULL * 1048576ULL; g_md.esik_b = 1073741824ULL;
-		bildirim_yenile(); modem_boya(); sayfa_ac(0); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/13_ana_kesinti_modem_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-		g_gsn = 1; g_w.bagli = 1; bildirim_yenile();
-
-		/* G179-C: Modem modu — Router acik (4G + 2 cihaz + veri sayaci + PA) */
+		/* 6. Modem modu (Router + Ag bilgisi duz metin parola + QR) */
 		snprintf(g_md.durum, sizeof(g_md.durum), "ROUTER_ACIK");
 		g_md.sim = 1; snprintf(g_md.rat, sizeof(g_md.rat), "LTE"); snprintf(g_md.bant, sizeof(g_md.bant), "B1");
 		g_md.rsrp = -96; g_md.sinr = 8; g_md.pa_mc = 41500; g_md.router = 1; g_md.istemci = 2;
 		g_md.kanal = 36; snprintf(g_md.bant_ap, sizeof(g_md.bant_ap), "5G");
-		g_md.oturum_b = 42ULL * 1048576ULL; g_md.toplam_b = 310ULL * 1048576ULL; g_md.esik_b = 1073741824ULL;
+		g_md.oturum_b = 42ULL * 1048576ULL; g_md.toplam_b = 310ULL * 1048576ULL; g_md.esik_b = 0ULL;
 		g_md_qr_acik = 0; g_md_qr_goster = 0;
-		sayfa_ac(13); modem_boya(); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/14_modem_router_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
+		sayfa_ac(13); modem_boya();
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_12_modem_router_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_modem_router_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
 
-		/* G179-C: Modem modu — Ag bilgisi QR (maskeli ornek) */
 		g_md_qr_acik = 1; g_md_qr_goster = 1;
-		modem_qr_guncelle(); modem_boya(); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/15_modem_qr_maskeli_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
+		modem_qr_guncelle(); modem_boya();
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_13_modem_qr_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_modem_qr_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
 		g_md_qr_acik = 0; g_md_qr_goster = 0;
 
-		/* G179-D: Ayarlar > Ekran — 3'lu Dokunma titresimi (Kapali / Hafif 12 ms / Guclu 25 ms) */
-		g_tit_dokun = 1; kilit_ayar_boya();
-		if (y) { g_ay_bolum = 1; sayfa_ac(1); } else { sayfa_ac(1); }
-		lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/16_ayar_ekran_titresim_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-
-		/* G181-B: Bilgisayarlar paneli + detay (100% maskeli ornek veri; Kural 22a) */
+		/* 7. Bilgisayarlar paneli + ferah detay */
 		g_pc_n = 3;
 		memset(g_pc, 0, sizeof(g_pc));
 		snprintf(g_pc[0].ad, sizeof(g_pc[0].ad), "Makine-A");
@@ -15415,34 +15811,37 @@ static void goruntu_cek(const char *dizin)
 		g_pc[0].gpu_var = 1; g_pc[0].gpu_u10 = 120; g_pc[0].gpu_t10 = 460; g_pc[0].pil_var = 1; g_pc[0].pil_pct = 86; g_pc[0].pil_sarj = 1;
 		snprintf(g_pc[0].disk, sizeof(g_pc[0].disk), "/ 54%% (210 GB bos)"); snprintf(g_pc[0].net_tip, sizeof(g_pc[0].net_tip), "Wi-Fi");
 		g_pc[0].net_d10 = 45; g_pc[0].net_u10 = 12; g_pc[0].uptime_s = 18400;
-
 		snprintf(g_pc[1].ad, sizeof(g_pc[1].ad), "Makine-B");
 		g_pc[1].online = 1; g_pc[1].latency_ms = 8; g_pc[1].last_seen_ts = 1798470000L;
 		snprintf(g_pc[1].cpu_ad, sizeof(g_pc[1].cpu_ad), "Core i7-7700HQ"); snprintf(g_pc[1].gpu_ad, sizeof(g_pc[1].gpu_ad), "GTX 1060");
 		g_pc[1].cpu_10 = 120; g_pc[1].cpu_t10 = 580; g_pc[1].ram_10 = 250; g_pc[1].ram_u = 8192; g_pc[1].ram_t = 32768;
-		g_pc[1].gpu_var = 1; g_pc[1].gpu_u10 = 0; g_pc[1].gpu_t10 = 430; g_pc[1].pil_var = 0;
-		snprintf(g_pc[1].disk, sizeof(g_pc[1].disk), "/ 25%% (164 GB bos)"); snprintf(g_pc[1].net_tip, sizeof(g_pc[1].net_tip), "Wi-Fi");
-		g_pc[1].net_d10 = 18; g_pc[1].net_u10 = 9; g_pc[1].uptime_s = 86400;
-
+		g_pc[1].gpu_var = 1; g_pc[1].gpu_u10 = 0; g_pc[1].gpu_t10 = 430;
 		snprintf(g_pc[2].ad, sizeof(g_pc[2].ad), "Makine-C");
 		g_pc[2].online = 0; g_pc[2].last_seen_ts = 1798469100L;
 		snprintf(g_pc[2].hata, sizeof(g_pc[2].hata), "Ulaşılamıyor");
-
 		g_pc_det_idx = -1;
-		sayfa_ac(0); pc_boya(); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/17_ana_bilgisayarlar_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-		sayfa_ac(14); pc_boya(); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/18_bilgisayarlar_kartlar_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
-		g_pc_det_idx = 0; pc_boya(); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/19_bilgisayarlar_detay_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
+		sayfa_ac(14); pc_boya();
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_14_bilgisayarlar_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_bilgisayarlar_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
+
+		g_pc_det_idx = 0; pc_boya();
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_15_bilgisayarlar_detay_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_bilgisayarlar_detay_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
 		g_pc_det_idx = -1;
 
-		/* G182-A: Ayarlar > Pil + Hizli sarj (9 V) maskeli ornek goruntusu */
+		/* 8. Pil > Mobil onay acik + Hizli sarj (9 V) — ust uste binme denetimi */
 		fcp_durum_coz("durum=0 etiket=FCP_9V_HAZIR istek=0 kilit=0 dcp=1 fcp=1 vbus_var=1 vbus_mv=5040 iin_ma=1500 ichg_ma=500 ibat_ma=-480 vbat_mv=3890 pil_mc=26800 chip_mc=35400 soc_mc=39200 neden=kapali-5v", &g_fcp);
-		sayfa_ac(2); sayfa_yenile(); lv_refr_now(g_disp);
-		snprintf(yol_p, sizeof(yol_p), "%s/20_pil_hizli_sarj_%s.ppm", dizin, yad[y]); goruntu_ppm_yaz(yol_p, y);
+		sayfa_ac(2); sayfa_yenile();
+		kip_iste(2);
+		snprintf(yol_p, sizeof(yol_p), "%s/%s_16_pil_mobil_onay_%s.ppm", dizin, tad[ti], yad[y]);
+		snprintf(ad_b, sizeof(ad_b), "%s_pil_mobil_onay_%s", tad[ti], yad[y]);
+		goruntu_denetle(yol_p, y, ad_b);
+		kip_vazgec();
 	}
-	printf("GORUNTU_TAMAM dizin=%s\n", dizin);
+	}
+	printf("GORUNTU_TAMAM dizin=%s CAKISMA_TOPLAM=%d\n", dizin, g_cakisma_say);
 }
 
 /* ---------------------------------------------------------------- ana */
@@ -15514,7 +15913,9 @@ int main(int argc, char **argv)
 	g_indev = lv_indev_create();
 	lv_indev_set_type(g_indev, LV_INDEV_TYPE_POINTER);
 	lv_indev_set_read_cb(g_indev, indev_read_cb);
+	lv_indev_set_scroll_limit(g_indev, DOKUN_ESIK_PX);
 	lv_indev_add_event_cb(g_indev, sw_cb, LV_EVENT_PRESSED, NULL);
+	lv_indev_add_event_cb(g_indev, sw_cb, LV_EVENT_PRESSING, NULL);
 	lv_indev_add_event_cb(g_indev, sw_cb, LV_EVENT_RELEASED, NULL);
 	lv_indev_add_event_cb(g_indev, sw_cb, LV_EVENT_CLICKED, NULL);
 	lv_indev_add_event_cb(g_indev, sw_cb, LV_EVENT_LONG_PRESSED, NULL);
