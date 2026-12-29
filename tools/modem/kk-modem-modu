@@ -375,7 +375,6 @@ router_ac_ic() {
 		cat > "$HOSTAPD_CONF" <<EOF
 interface=wlan0
 driver=nl80211
-country_code=TR
 ssid=${SSID_AD}
 hw_mode=${hw}
 channel=${ch}
