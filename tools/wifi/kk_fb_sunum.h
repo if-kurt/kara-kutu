@@ -214,6 +214,7 @@ struct kk_fb_sunum {
 
 	/* On-hesapli olcek/donus esleme tablolari */
 	int son_sw, son_sh;
+	int son_yatay;
 	enum kk_olcek_kip son_olcek;
 	uint32_t src_x0, src_y0, src_cw, src_ch;
 	struct kk_panel_algi panel;
@@ -680,7 +681,8 @@ static inline int kk_fb_ac(struct kk_fb_sunum *f, int yatay, int drm_iste, int v
 	f->fd = -1;
 	f->drm_fd = -1;
 	f->front_idx = -1;
-	f->yatay = yatay ? 1 : 0;
+	f->yatay = (yatay == 2) ? 2 : (yatay ? 1 : 0);
+	f->son_yatay = -1;
 	f->olcek = olcek;
 	f->vsync_etkin = vsync_iste ? 1 : 0;
 	f->imlec_golge = imlec_golge ? 1 : 0;
@@ -862,11 +864,16 @@ static inline void kk_fb_geometri_kur(struct kk_fb_sunum *f, int sw, int sh)
 	f->src_cw = src_cw;
 	f->src_ch = src_ch;
 
-	if (f->yatay) {
+	if (f->yatay == 1) {
 		for (dy = 0; dy < f->out_h; dy++)
 			f->map_y[dy] = (uint16_t)(src_x0 + (((uint64_t)dy * src_cw) / f->out_h));
 		for (dx = 0; dx < f->out_w; dx++)
 			f->map_x[dx] = (uint16_t)((src_y0 + src_ch - 1u) - (((uint64_t)dx * src_ch) / f->out_w));
+	} else if (f->yatay == 2) {
+		for (dy = 0; dy < f->out_h; dy++)
+			f->map_y[dy] = (uint16_t)((src_x0 + src_cw - 1u) - (((uint64_t)dy * src_cw) / f->out_h));
+		for (dx = 0; dx < f->out_w; dx++)
+			f->map_x[dx] = (uint16_t)(src_y0 + (((uint64_t)dx * src_ch) / f->out_w));
 	} else {
 		for (dx = 0; dx < f->out_w; dx++)
 			f->map_x[dx] = (uint16_t)(src_x0 + (((uint64_t)dx * src_cw) / f->out_w));
@@ -875,6 +882,7 @@ static inline void kk_fb_geometri_kur(struct kk_fb_sunum *f, int sw, int sh)
 	}
 	f->son_sw = sw;
 	f->son_sh = sh;
+	f->son_yatay = f->yatay;
 	f->son_olcek = f->olcek;
 	if (f->drm_aktif)
 		kk_drm_flip_bekle(f);
@@ -938,12 +946,18 @@ static inline void kk_fb_imlec_bas(const struct kk_fb_sunum *f, uint8_t *dst_bas
 		return;
 
 	uint32_t dx0, dx1, dy0, dy1;
-	if (f->yatay) {
+	if (f->yatay == 1) {
 		/* dy -> sx (artan), dx -> sy (azalan) */
 		dy0 = (uint32_t)(((uint64_t)(sx0 - cx0) * f->out_h) / f->src_cw);
 		dy1 = (uint32_t)(((uint64_t)(sx1 - cx0) * f->out_h + f->src_cw - 1u) / f->src_cw);
 		dx0 = (uint32_t)(((uint64_t)(cy1 - sy1) * f->out_w) / f->src_ch);
 		dx1 = (uint32_t)(((uint64_t)(cy1 - sy0) * f->out_w + f->src_ch - 1u) / f->src_ch);
+	} else if (f->yatay == 2) {
+		/* 270° CW (kablo solda): dy -> sx (azalan), dx -> sy (artan) */
+		dy0 = (uint32_t)(((uint64_t)(cx1 - sx1) * f->out_h) / f->src_cw);
+		dy1 = (uint32_t)(((uint64_t)(cx1 - sx0) * f->out_h + f->src_cw - 1u) / f->src_cw);
+		dx0 = (uint32_t)(((uint64_t)(sy0 - cy0) * f->out_w) / f->src_ch);
+		dx1 = (uint32_t)(((uint64_t)(sy1 - cy0) * f->out_w + f->src_ch - 1u) / f->src_ch);
 	} else {
 		dx0 = (uint32_t)(((uint64_t)(sx0 - cx0) * f->out_w) / f->src_cw);
 		dx1 = (uint32_t)(((uint64_t)(sx1 - cx0) * f->out_w + f->src_cw - 1u) / f->src_cw);
@@ -1068,7 +1082,7 @@ static inline void kk_fb_ciz_imlecli(struct kk_fb_sunum *f, const struct kk_yuv_
 	if (!f->drm_aktif && !f->fb_map)
 		return;
 	int panel_deg = (f->olcek == KK_OLCEK_PANEL) ? kk_panel_serit_tara(&f->panel, k) : 0;
-	if (panel_deg || k->w != f->son_sw || k->h != f->son_sh || f->olcek != f->son_olcek || !f->siyah_temiz)
+	if (panel_deg || k->w != f->son_sw || k->h != f->son_sh || f->olcek != f->son_olcek || f->yatay != f->son_yatay || !f->siyah_temiz)
 		kk_fb_geometri_kur(f, k->w, k->h);
 
 	if (f->drm_aktif) {

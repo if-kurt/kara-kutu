@@ -457,6 +457,8 @@ struct e3_durum {
 
 	/* G164-F: Arka plan (RTSP canli), 5 sn kaydirma sag bant, kucuk kartlar (8 sn), 10 sn sarj onayi */
 	int arkaplan;
+	int lat_mgmt_istendi;		/* G186-E2: MS-WFDPE gecikme yonetimi (varsayilan 1) */
+	int lat_mgmt_aktif;		/* G186-E2: M4'te Windows gecikme yonetimini etkinlestirdi */
 	long long yp_gecici_son_ms;
 	int yp_kaydir_aktif;
 	int yp_kaydir_bas_ux;
@@ -1167,6 +1169,11 @@ static void olcum_ve_uibc_kaydet(struct e3_durum *st, int kalici)
 	const char *uk_yol = kalici ? st->uibc_kal_yol : NULL;
 	if (st->kare_coz > 0 || st->ts.rtp_pkt > 0) {
 		if (st->sunum_acik) pthread_mutex_lock(&st->sunum_mtx);
+		st->olcum.lat_mgmt_destek = st->lat_mgmt_istendi;
+		st->olcum.lat_mgmt_aktif = st->lat_mgmt_aktif;
+		st->olcum.imlec_etkin = st->imlec.etkin ? 1 : 0;
+		st->olcum.imlec_ort_ms = st->imlec_ciz_say
+			? ((double)st->imlec_gec_top_us / 1000.0 / (double)st->imlec_ciz_say) : 0.0;
 		struct kk_olcum kopya = st->olcum;
 		unsigned long kc = st->kare_coz, kz = st->kare_ciz, kd = st->kare_dusen;
 		if (st->sunum_acik) pthread_mutex_unlock(&st->sunum_mtx);
@@ -1372,6 +1379,7 @@ static void *sunum_dongu(void *arg)
 			kk_olcum_ciz_ekle(&st->olcum, olc_ts, (uint32_t)ciz_du, (uint32_t)vbl_du);
 			if (yv->t_rtp_us > 0 && t1 > yv->t_rtp_us)
 				kk_olcum_e2e_ekle(&st->olcum, (uint32_t)(t1 - yv->t_rtp_us));
+			kk_olcum_tampon_ekle(&st->olcum, (uint32_t)(st->akicilik ? st->fifo_say : st->hazir_var));
 			unsigned long kc = st->kare_ciz;
 			if (imlec_var && im_t0 > 0 && t1 >= im_t0) {
 				st->imlec_ciz_say++;
@@ -1658,12 +1666,12 @@ static void au_geldi(const uint8_t *au, size_t len, void *ctx)
 						  (st->thread_tip_tercih == 1) ? 0 :
 						  (dilim == 1 ? 1 : 0);
 				if (!ak) {
-					/* Hizli kip: 720p -> 1 thread (0 kare gecikme), 1080p -> <=2 thread */
-					if (bil_h > 720) {
+					/* G186-E2 Hizli kip: 0 kare cozucu tamponu (slice + low_delay); 1080p'de bile frame-threading kapali */
+					hedef_frame = 0;
+					if (bil_h > 720 && dilim > 1) {
 						if (hedef_th > 2) hedef_th = 2;
 					} else {
 						hedef_th = 1;
-						hedef_frame = 0;
 					}
 				}
 				if (hedef_th <= 1)
@@ -1871,6 +1879,7 @@ static void uibc_baglanti_kapat(struct e3_durum *st)
 	st->uibc.baglaniyor = 0;
 	st->uibc.hidc_desc_gitti = 0;
 	st->uibc.hidc_kbd_desc_gitti = 0;
+	st->uibc.hidc_mouse_desc_gitti = 0;
 	yp_tazele(st, 1);
 }
 
@@ -2059,7 +2068,7 @@ static void komut_dosya_denetle(struct e3_durum *st)
 		}
 	}
 
-	/* 2) /run/kk-mice/uibc-tus: arka/on planda Makro tuslarini canli UIBC'den gonder ("mod hid") */
+	/* 2) /run/kk-mice/uibc-tus: arka/on planda Makro tus/medya/fare komutlarini canli UIBC'den gonder */
 	fd = open(uibc_tus_dosya_yol(), O_RDONLY | O_CLOEXEC);
 	if (fd >= 0) {
 		n = read(fd, buf, sizeof(buf) - 1);
@@ -2071,18 +2080,38 @@ static void komut_dosya_denetle(struct e3_durum *st)
 			while (*p) {
 				while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
 				if (!*p) break;
-				char *e1 = NULL, *e2 = NULL;
-				unsigned long mod = strtoul(p, &e1, 0);
-				if (e1 == p) break;
-				unsigned long hid = strtoul(e1, &e2, 0);
-				if (e2 == e1) break;
-				int rc = kk_uibc_klavye_tus(&st->uibc, (uint8_t)(mod & 0xffu),
-							    (uint8_t)(hid & 0xffu), 0u, 0u,
-							    uibc_tx_gonder, st);
-				printf("UIBC_MAKRO mod=0x%02lx hid=0x%02lx rc=%d\n",
-				       mod & 0xfful, hid & 0xfful, rc);
-				fflush(stdout);
-				p = e2;
+				if (strncmp(p, "medya ", 6) == 0) {
+					char *e1 = NULL;
+					unsigned long usg = strtoul(p + 6, &e1, 0);
+					if (e1 != p + 6 && usg > 0) {
+						int rc = kk_uibc_medya_tus(&st->uibc, (uint16_t)(usg & 0xffffu),
+									   uibc_tx_gonder, st);
+						printf("UIBC_MEDYA usage=0x%04lx rc=%d\n", usg & 0xfffful, rc);
+						fflush(stdout);
+					}
+				} else if (strncmp(p, "fare ", 5) == 0) {
+					int dx = 0, dy = 0, btn = 0, wh = 0;
+					if (sscanf(p + 5, "%d %d %d %d", &dx, &dy, &btn, &wh) >= 3) {
+						int rc = kk_uibc_fare_goreli(&st->uibc, dx, dy,
+									     (uint8_t)(btn & 0x07), wh,
+									     uibc_tx_gonder, st);
+						printf("UIBC_FARE dx=%d dy=%d btn=%d wh=%d rc=%d\n",
+						       dx, dy, btn, wh, rc);
+						fflush(stdout);
+					}
+				} else {
+					char *e1 = NULL, *e2 = NULL;
+					unsigned long mod = strtoul(p, &e1, 0);
+					if (e1 == p) break;
+					unsigned long hid = strtoul(e1, &e2, 0);
+					if (e2 == e1) break;
+					int rc = kk_uibc_klavye_tus(&st->uibc, (uint8_t)(mod & 0xffu),
+								    (uint8_t)(hid & 0xffu), 0u, 0u,
+								    uibc_tx_gonder, st);
+					printf("UIBC_MAKRO mod=0x%02lx hid=0x%02lx rc=%d\n",
+					       mod & 0xfful, hid & 0xfful, rc);
+					fflush(stdout);
+				}
 				while (*p && *p != '\n') p++;
 			}
 		}
@@ -2094,7 +2123,8 @@ static void uibc_ev_oku_idx(struct e3_durum *st, int idx)
 	struct input_event evs[64];
 	ssize_t r;
 
-	if (idx < 0 || idx >= 4 || st->uibc_evs[idx] < 0)
+	/* G186-D4: Arka plandayken ham dokunma olayi asla UIBC'ye gitmez (yalniz uibc-tus makrolari). */
+	if (st->arkaplan || idx < 0 || idx >= 4 || st->uibc_evs[idx] < 0)
 		return;
 	int vw = st->son_w > 0 ? st->son_w : 1280;
 	int vh = st->son_h > 0 ? st->son_h : 720;
@@ -2738,6 +2768,19 @@ static void rtsp_mesaj_isle(struct e3_durum *st, const char *hdr, const char *bo
 					else
 						ro += (size_t)snprintf(resp + ro, sizeof(resp) - ro,
 							"microsoft_cursor: none\r\n");
+				} else if (!strcmp(key, "microsoft_latency_management_capability")) {
+					ro += (size_t)snprintf(resp + ro, sizeof(resp) - ro,
+						"microsoft_latency_management_capability: %s\r\n",
+						st->lat_mgmt_istendi ? "supported" : "none");
+				} else if (!strcmp(key, "microsoft_latency_management_version")) {
+					if (st->lat_mgmt_istendi)
+						ro += (size_t)snprintf(resp + ro, sizeof(resp) - ro,
+							"microsoft_latency_management_version: 1.0\r\n");
+				} else if (!strcmp(key, "microsoft_max_buffering_delay")) {
+					if (st->lat_mgmt_istendi)
+						ro += (size_t)snprintf(resp + ro, sizeof(resp) - ro,
+							"microsoft_max_buffering_delay: %d\r\n",
+							st->akicilik ? 50 : 0);
 				} else if (!strcmp(key, "wfd_standby_resume_capability"))
 					ro += (size_t)snprintf(resp + ro, sizeof(resp) - ro, "wfd_standby_resume_capability: none\r\n");
 				else if (!strcmp(key, "wfd_3d_video_formats"))
@@ -2803,7 +2846,8 @@ static void rtsp_mesaj_isle(struct e3_durum *st, const char *hdr, const char *bo
 				video_degisti = 1;
 			} else if ((ll > 19 && strncmp(p, "wfd2_video_formats:", 19) == 0) ||
 				   (ll > 24 && strncmp(p, "microsoft_video_formats:", 24) == 0) ||
-				   (ll > 17 && strncmp(p, "microsoft_cursor:", 17) == 0)) {
+				   (ll > 17 && strncmp(p, "microsoft_cursor:", 17) == 0) ||
+				   (ll > 28 && strncmp(p, "microsoft_latency_management", 28) == 0)) {
 				char lbuf[160];
 				size_t sl = ll < sizeof(lbuf) - 1 ? ll : sizeof(lbuf) - 1;
 				for (size_t k = 0; k < sl; k++) {
@@ -2812,6 +2856,8 @@ static void rtsp_mesaj_isle(struct e3_durum *st, const char *hdr, const char *bo
 						   (ch >= 'A' && ch <= 'Z') || ch == '_' || ch == ':' || ch == ' ') ? ch : '_';
 				}
 				lbuf[sl] = '\0';
+				if (strncmp(p, "microsoft_latency_management", 28) == 0)
+					st->lat_mgmt_aktif = 1;
 				printf("RTSP_RX M4_EK %s\n", lbuf);
 				fflush(stdout);
 			} else if (ll > 20 && strncmp(p, "wfd_uibc_capability:", 20) == 0) {
@@ -3127,7 +3173,8 @@ static void *rtp_rx_dongu(void *arg)
 			st->rtp_say++;
 			pthread_mutex_unlock(&st->rtp_mtx);
 			eklenen++;
-			if (eklenen >= 64) {
+			int uyandir = __atomic_load_n(&st->akicilik, __ATOMIC_RELAXED) ? 64 : 4;
+			if (eklenen >= uyandir) {
 				pthread_cond_signal(&st->rtp_cv);
 				eklenen = 0;
 			}
@@ -3334,6 +3381,7 @@ int main(int argc, char **argv)
 	st.olcek = KK_OLCEK_SIGDIR;
 	st.olcek_dosya = getenv("KK_MICE_OLCEK_DOSYA");
 	st.akicilik = 0;
+	st.lat_mgmt_istendi = 1;
 	st.akicilik_dosya = getenv("KK_MICE_AKICILIK_DOSYA");
 	st.yanpanel_acik = 1;
 	st.yanpanel_dosya = getenv("KK_MICE_YANPANEL_DOSYA");
@@ -3663,7 +3711,7 @@ int main(int argc, char **argv)
 		int nf = 0, i_mdns = -1, i_lst = -1, i_wfd = -1, i_mice = -1, i_rtsp = -1, i_im = -1, i_uibc = -1;
 		int i_evs[4] = { -1, -1, -1, -1 };
 
-		if ((st.ekran_alinmis || (st.uibc.tcp_fd >= 0 && !st.uibc.baglaniyor)) &&
+		if (!st.arkaplan && (st.ekran_alinmis || (st.uibc.tcp_fd >= 0 && !st.uibc.baglaniyor)) &&
 		    !st.sim_mod && (now - st.uibc_son_tara_ms) >= 500) {
 			uibc_ev_tara(&st);
 			st.uibc_son_tara_ms = now;
@@ -3690,7 +3738,7 @@ int main(int argc, char **argv)
 			pf[nf].events = st.uibc.baglaniyor ? POLLOUT : POLLIN;
 			pf[nf++].revents = 0;
 		}
-		if (st.ekran_alinmis || (st.uibc.tcp_fd >= 0 && !st.uibc.baglaniyor)) {
+		if (!st.arkaplan && (st.ekran_alinmis || (st.uibc.tcp_fd >= 0 && !st.uibc.baglaniyor))) {
 			for (int k = 0; k < 4; k++) {
 				if (st.uibc_evs[k] >= 0) {
 					i_evs[k] = nf;

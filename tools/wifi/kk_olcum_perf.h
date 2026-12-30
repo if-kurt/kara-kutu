@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <time.h>
 #include "kk_uibc.h"
 
 #define KK_OLC_DT_N	2048u
@@ -42,6 +43,16 @@ struct kk_olcum {
 	uint32_t ciz_n, ciz_i;
 	uint32_t vbl_us[KK_OLC_SURE_N];
 	uint32_t vbl_n, vbl_i;
+	uint32_t e2e_us[KK_OLC_SURE_N];	/* G163-D: RTP varisindan ekrana basisa boru hatti gecikmesi */
+	uint32_t e2e_n, e2e_i;
+	/* G186-E1/E2: Tampon derinligi + MS-WFDPE gecikme yonetimi + imlec ozeti */
+	unsigned long long tampon_top;
+	unsigned long tampon_n;
+	uint32_t tampon_max;
+	int lat_mgmt_destek;
+	int lat_mgmt_aktif;
+	int imlec_etkin;
+	double imlec_ort_ms;
 
 	unsigned long long bas_s0_us, bas_s1_us, bas_s2_us;
 	int bas_alindi;
@@ -228,6 +239,15 @@ static inline void kk_olcum_coz_ekle(struct kk_olcum *o, uint32_t coz_u)
 	if (o->coz_n < KK_OLC_SURE_N) o->coz_n++;
 }
 
+static inline void kk_olcum_e2e_ekle(struct kk_olcum *o, uint32_t e2e_u)
+{
+	if (e2e_u == 0 || e2e_u > 2000000u)
+		return;
+	o->e2e_us[o->e2e_i] = e2e_u;
+	o->e2e_i = (o->e2e_i + 1u) % KK_OLC_SURE_N;
+	if (o->e2e_n < KK_OLC_SURE_N) o->e2e_n++;
+}
+
 static inline void kk_olcum_rtp_ekle(struct kk_olcum *o, long long now_us)
 {
 	if (o->son_rtp_us > 0 && now_us >= o->son_rtp_us) {
@@ -269,6 +289,35 @@ static inline void kk_yuzdelik_hesapla(const uint32_t *dizi, uint32_t n,
 	*maks = (double)tmp[n - 1u] / 1000.0;
 }
 
+static inline void kk_olcum_tampon_ekle(struct kk_olcum *o, uint32_t derinlik)
+{
+	o->tampon_top += derinlik;
+	o->tampon_n++;
+	if (derinlik > o->tampon_max)
+		o->tampon_max = derinlik;
+}
+
+static inline void kk_olcum_oturum_gunluk_ekle(const char *yol, const char *satir)
+{
+	struct stat st;
+	char yedek[320];
+	int fd;
+
+	if (!yol || !yol[0] || !satir || !satir[0])
+		return;
+	if (stat(yol, &st) == 0 && st.st_size >= 262144) {
+		snprintf(yedek, sizeof(yedek), "%s.1", yol);
+		rename(yol, yedek);
+	}
+	fd = open(yol, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return;
+	size_t l = strlen(satir);
+	ssize_t w = write(fd, satir, l);
+	(void)w;
+	close(fd);
+}
+
 static inline void kk_olcum_dosya_yaz(struct kk_olcum *o, int sim_mod, const char *iface,
 				      const char *run_yol, const char *kal_yol,
 				      const char *akicilik_ad, int perf_acik,
@@ -282,6 +331,7 @@ static inline void kk_olcum_dosya_yaz(struct kk_olcum *o, int sim_mod, const cha
 	double cz50, cz95, cz99, czmax;
 	double ci50, ci95, ci99, cimax;
 	double vb50, vb95, vb99, vbmax;
+	double e250, e295, e299, e2max;
 	char buf[2048];
 	char g0[32] = "-", g4[32] = "-", f0[32] = "0", f4[32] = "0", yok_ms[32] = "-", yok_kip[32] = "-";
 	unsigned long long s0 = 0, s1 = 0, s2 = 0, ds0 = 0, ds1 = 0, ds2 = 0;
@@ -291,6 +341,7 @@ static inline void kk_olcum_dosya_yaz(struct kk_olcum *o, int sim_mod, const cha
 	kk_yuzdelik_hesapla(o->coz_us, o->coz_n, &cz50, &cz95, &cz99, &czmax);
 	kk_yuzdelik_hesapla(o->ciz_us, o->ciz_n, &ci50, &ci95, &ci99, &cimax);
 	kk_yuzdelik_hesapla(o->vbl_us, o->vbl_n, &vb50, &vb95, &vb99, &vbmax);
+	kk_yuzdelik_hesapla(o->e2e_us, o->e2e_n, &e250, &e295, &e299, &e2max);
 
 	if (!sim_mod || getenv("KK_PERF_ZORLA")) {
 		kk_sys_oku("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", g0, sizeof(g0));
@@ -309,6 +360,7 @@ static inline void kk_olcum_dosya_yaz(struct kk_olcum *o, int sim_mod, const cha
 	}
 	double fps_coz = akis_ms > 0 ? ((double)kare_coz * 1000.0 / (double)akis_ms) : 0.0;
 	double fps_ciz = akis_ms > 0 ? ((double)kare_ciz * 1000.0 / (double)akis_ms) : 0.0;
+	double tampon_ort = o->tampon_n > 0 ? ((double)o->tampon_top / (double)o->tampon_n) : 0.0;
 
 	snprintf(buf, sizeof(buf),
 		 "akicilik=%s\nperf_kip=%d\nw=%d\nh=%d\nakis_ms=%lld\n"
@@ -319,6 +371,8 @@ static inline void kk_olcum_dosya_yaz(struct kk_olcum *o, int sim_mod, const cha
 		 "coz_p50_ms=%.2f\ncoz_p95_ms=%.2f\ncoz_max_ms=%.2f\n"
 		 "ciz_p50_ms=%.2f\nciz_p95_ms=%.2f\nciz_max_ms=%.2f\n"
 		 "vbl_p50_ms=%.2f\nvbl_p95_ms=%.2f\nvbl_max_ms=%.2f\n"
+		 "e2e_ornek=%u\ne2e_p50_ms=%.2f\ne2e_p95_ms=%.2f\ne2e_p99_ms=%.2f\ne2e_max_ms=%.2f\n"
+		 "tampon_ort=%.2f\ntampon_max=%u\nlat_mgmt_destek=%d\nlat_mgmt_aktif=%d\nimlec_etkin=%d\nimlec_ms=%.2f\n"
 		 "cpu_gov0=%s\ncpu_gov4=%s\ncpu_khz0=%s\ncpu_khz4=%s\n"
 		 "cpu0_s0_ms=%.1f\ncpu0_s1_ms=%.1f\ncpu0_s2_ms=%.1f\n"
 		 "wifi_yoklama_ms=%s\nwifi_yoklama_kip=%s\nwifi_freq_mhz=%d\nwifi_bant=%s\nwifi_rssi_dbm=%d\n",
@@ -330,6 +384,9 @@ static inline void kk_olcum_dosya_yaz(struct kk_olcum *o, int sim_mod, const cha
 		 cz50, cz95, czmax,
 		 ci50, ci95, cimax,
 		 vb50, vb95, vbmax,
+		 o->e2e_n, e250, e295, e299, e2max,
+		 tampon_ort, o->tampon_max, o->lat_mgmt_destek, o->lat_mgmt_aktif,
+		 o->imlec_etkin, o->imlec_ort_ms,
 		 g0, g4, f0, f4,
 		 (double)ds0 / 1000.0, (double)ds1 / 1000.0, (double)ds2 / 1000.0,
 		 yok_ms, yok_kip, o->wifi_freq,
@@ -337,7 +394,29 @@ static inline void kk_olcum_dosya_yaz(struct kk_olcum *o, int sim_mod, const cha
 	(void)rj99; (void)cz99; (void)ci99; (void)vb99;
 
 	if (run_yol && run_yol[0]) kk_atomic_yaz(run_yol, buf);
-	if (kal_yol && kal_yol[0]) kk_atomic_yaz(kal_yol, buf);
+	if (kal_yol && kal_yol[0]) {
+		const char *olog = getenv("KK_MICE_OTURUM_LOG");
+		char ts[32] = "1970-01-01T00:00:00Z";
+		char logsat[512];
+		time_t simdi = time(NULL);
+		struct tm tmb;
+
+		kk_atomic_yaz(kal_yol, buf);
+		if (gmtime_r(&simdi, &tmb))
+			strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tmb);
+		snprintf(logsat, sizeof(logsat),
+			 "ts=%s kip=%s mod=%dx%d sure_sn=%.1f kare=%lu/%lu dusen=%lu rtp_kayip=%lu "
+			 "e2e_p50_ms=%.2f e2e_p95_ms=%.2f coz_p50_ms=%.2f ciz_p50_ms=%.2f vbl_p50_ms=%.2f "
+			 "tampon_ort=%.2f tampon_max=%u lat_mgmt=%d/%d imlec=%d/%.2fms bant=%s rssi=%d\n",
+			 ts, akicilik_ad ? akicilik_ad : "hizli", w, h, (double)akis_ms / 1000.0,
+			 kare_ciz, kare_coz, dusen, rtp_kayip,
+			 e250, e295, cz50, ci50, vb50,
+			 tampon_ort, o->tampon_max, o->lat_mgmt_destek, o->lat_mgmt_aktif,
+			 o->imlec_etkin, o->imlec_ort_ms,
+			 o->wifi_freq >= 4900 ? "5G" : (o->wifi_freq > 0 ? "2.4G" : "-"),
+			 o->wifi_rssi);
+		kk_olcum_oturum_gunluk_ekle((olog && olog[0]) ? olog : "/var/log/kk-mice-oturum.log", logsat);
+	}
 }
 
 static inline void kk_uibc_ozet_yaz(const struct kk_uibc_durum *u,
@@ -355,16 +434,16 @@ static inline void kk_uibc_ozet_yaz(const struct kk_uibc_durum *u,
 
 	snprintf(buf, sizeof(buf),
 		 "kip=%s\nm3_ilan=%s\nm4_yanit=%s\nm14_durum=%s\n"
-		 "port=%u\nhidc=%d\nmt=%d\nfare=%d\nkbd=%d\n"
-		 "desc_touch=%d\ndesc_kbd=%d\ntcp_bagli=%d\n"
-		 "down=%lu\nmove=%lu\nup=%lu\nkey=%lu\nkenar=%lu\npanel_tik=%lu\nhata=%lu\nakis_ms=%lld\n",
+		 "port=%u\nhidc=%d\nmt=%d\nfare=%d\nmouse_var=%d\nkbd=%d\n"
+		 "desc_touch=%d\ndesc_kbd=%d\ndesc_mouse=%d\ntcp_bagli=%d\n"
+		 "down=%lu\nmove=%lu\nup=%lu\nkey=%lu\nmedia=%lu\nmouse=%lu\nkenar=%lu\npanel_tik=%lu\nhata=%lu\nakis_ms=%lld\n",
 		 kk_uibc_kip_ad(u->istendi), m3_temiz,
 		 u->m4_ham[0] ? u->m4_ham : "yok",
 		 u->m14_durum[0] ? u->m14_durum : "yok",
-		 u->port, u->hidc, u->multitouch, u->hidc_fare, u->hidc_kbd,
-		 u->hidc_desc_gitti, u->hidc_kbd_desc_gitti,
+		 u->port, u->hidc, u->multitouch, u->hidc_fare, u->hidc_mouse_var, u->hidc_kbd,
+		 u->hidc_desc_gitti, u->hidc_kbd_desc_gitti, u->hidc_mouse_desc_gitti,
 		 (u->tcp_fd >= 0 && !u->baglaniyor) ? 1 : 0,
-		 u->tx_down, u->tx_move, u->tx_up, u->tx_key,
+		 u->tx_down, u->tx_move, u->tx_up, u->tx_key, u->tx_media, u->tx_mouse,
 		 u->kenar_red, panel_tik, u->tx_hata, akis_ms);
 
 	if (run_yol && run_yol[0]) kk_atomic_yaz(run_yol, buf);

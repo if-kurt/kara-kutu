@@ -237,6 +237,7 @@ static inline int kk_h264_avc_ac_kip(struct kk_h264_dec *d, int threads, int fra
 		} else {
 			d->av_dict_set(&opts, "thread_type", "slice", 0);
 			d->av_dict_set(&opts, "flags", "low_delay", 0);
+			d->av_dict_set(&opts, "flags2", "fast", 0);
 		}
 	}
 	if (d->avcodec_open2(d->av_ctx, codec, &opts) < 0) {

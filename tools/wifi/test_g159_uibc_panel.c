@@ -43,12 +43,12 @@ int main(void)
 	for (size_t i = 0; i < sizeof(kk_uibc_hid_st_desc); i++)
 		assert(kk_uibc_hid_st_desc[i] != 0xb1u);
 
-	/* 2) A3: M3 ilanlari ve M4 ayristirma */
+	/* 2) G162-B: M3 ilanlari (yalniz HIDC; GENERIC kaldirildi) */
+	assert(strstr(kk_uibc_m3_satir(1), "input_category_list=HIDC") != NULL);
+	assert(strstr(kk_uibc_m3_satir(1), "generic_cap_list=none") != NULL);
 	assert(strstr(kk_uibc_m3_satir(1), "SingleTouch/USB") != NULL);
 	assert(strstr(kk_uibc_m3_satir(1), "Keyboard/USB") != NULL);
 	assert(strstr(kk_uibc_m3_satir(3), "Mouse/USB") != NULL);
-	assert(strstr(kk_uibc_m3_satir(4), "input_category_list=GENERIC") != NULL);
-	assert(strstr(kk_uibc_m3_satir(4), "hidc_cap_list=none") != NULL);
 
 	/* 3) HIDC Fare + Klavye gonderimi */
 	struct kk_uibc_durum u;
@@ -81,9 +81,9 @@ int main(void)
 	assert(kk_uibc_klavye_tus(&u, 0x08, 0, 0x005b, 0, sahte_tx, &tx) == 0);
 	assert(u.tx_key == 1);
 
-	/* 5) D: Yan panel geometri, centik/kose guvenligi ve yatay_sag <-> yatay_sol yer degisimi */
-	assert(KK_YP_UST_Y0 >= 85u); /* centik y=0..84 disinda */
-	assert(KK_YP_X0 >= 70u && KK_YP_X0 + KK_YP_H <= 1010u); /* koselerden uzak */
+	/* 5) G162-C: Yan panel v2 geometri (tam 196x1080), kose/centik guvenligi ve yatay_sag <-> yatay_sol yer degisimi */
+	assert(KK_YP_W == 196u && KK_YP_H == 1080u);
+	assert(KK_YP_PAD_Y >= 20u); /* yuvarlak koselerden uzak */
 	int dg = -1;
 	/* Orta 16:9 alani -> yan panel DEGIL (0) */
 	assert(kk_yp_dokun_test(540, 1156, 1, 196, 1920, &dg) == 0);
@@ -97,14 +97,15 @@ int main(void)
 	assert(kk_yp_dokun_test(120, 130, 2, 196, 1920, &dg) == 1 && dg == KK_YP_WIN);
 	assert(kk_yp_dokun_test(950, 130, 2, 196, 1920, &dg) == 1 && dg == KK_YP_KES);
 
-	/* Yan panel cizim tamponu sifir olmayan piksel uretiyor mu? */
+	/* Yan panel v2 cizim tamponu (Turkce tarih + sarj + 5 GHz cubuklar + 6 dugme) */
 	struct kk_yp_durum yp;
 	memset(&yp, 0, sizeof(yp));
-	yp.gorunur = 1; yp.yatay = 1; yp.uibc_hazir = 0; yp.basili_dugme = -1;
-	snprintf(yp.saat, sizeof(yp.saat), "14:25");
-	yp.pil_yuzde = 85; yp.pil_durum = '+'; yp.wifi_freq = 5500; yp.wifi_rssi = -38; yp.soc_c = 42;
+	yp.gorunur = 1; yp.yatay = 1; yp.uibc_hazir = 1; yp.basili_dugme = 2;
+	snprintf(yp.saat, sizeof(yp.saat), "20:30");
+	snprintf(yp.tarih, sizeof(yp.tarih), "25 Ara");
+	yp.pil_yuzde = 83; yp.pil_durum = '+'; yp.wifi_freq = 5500; yp.wifi_rssi = -49; yp.soc_c = 42;
 	kk_yp_ciz(&yp);
-	assert(yp.surum == 1 && yp.sol_px[100] != 0 && yp.sag_px[100] != 0);
+	assert(yp.surum == 1 && yp.sol_px[0] == KK_YP_COL_ZEMIN && yp.sag_px[0] == KK_YP_COL_ZEMIN);
 
 	/* 6) B1: yuzdelik hesabi */
 	struct kk_olcum olc;
