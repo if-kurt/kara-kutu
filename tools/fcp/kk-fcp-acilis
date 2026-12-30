@@ -1,0 +1,17 @@
+#!/bin/sh
+# Kara Kutu G186-C1: Kalici 9V hizli sarj ayarini (/var/lib/kk-kok/hizli-sarj) acilista geri yukler.
+# SDP'de (PC USB) cekirdek gadget_kilit=1 korur ve 0 I2C/mux yazmasi yapar.
+set -eu
+CONF=/var/lib/kk-kok/hizli-sarj
+SYS=/sys/kernel/kk_fcp/hizli_sarj
+NAB=/sys/kernel/kk_fcp/nabiz
+[ -w "$SYS" ] || exit 0
+if [ -f "$CONF" ]; then
+    v=$(tr -d ' \t\r\n' < "$CONF" 2>/dev/null || echo 0)
+    if [ "$v" = "1" ]; then
+        [ -w "$NAB" ] && printf '1\n' > "$NAB" 2>/dev/null || true
+        printf '1\n' > "$SYS"
+    else
+        printf '0\n' > "$SYS"
+    fi
+fi

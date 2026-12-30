@@ -1,0 +1,38 @@
+#!/bin/sh
+# Kara Kutu G186-C.4: 9 V FCP aktif oturumlarinin 1 sn'lik donen iz kaydi (/var/log/kk-fcp-9v.log, <= 256 KB).
+# 5 V'ta iken 0 disk yazmasi yapar; yalniz durum=1|2 (9V hazirlik/aktif) veya gecis aninda satir ekler.
+set -u
+DURUM="${KK_FCP_DURUM:-/sys/kernel/kk_fcp/durum}"
+LOG="${KK_FCP_LOG:-/var/log/kk-fcp-9v.log}"
+MAX_B="${KK_FCP_LOG_MAX:-262144}"
+ONCEKI=0
+
+rotasyon() {
+	if [ -f "$LOG" ]; then
+		sz=$(stat -c '%s' "$LOG" 2>/dev/null || echo 0)
+		if [ "$sz" -ge "$MAX_B" ] 2>/dev/null; then
+			mv -f "$LOG" "${LOG}.1" 2>/dev/null || true
+		fi
+	fi
+}
+
+mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+while :; do
+	if [ -r "$DURUM" ]; then
+		s=$(cat "$DURUM" 2>/dev/null || true)
+		d=$(printf '%s\n' "$s" | sed -n 's/.*durum=\([0-9]*\).*/\1/p')
+		: "${d:=0}"
+		if [ "$d" = "1" ] || [ "$d" = "2" ]; then
+			rotasyon
+			printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$s" >> "$LOG"
+			ONCEKI=1
+			sleep 1
+			continue
+		elif [ "$ONCEKI" = "1" ]; then
+			rotasyon
+			printf '%s BITIS %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$s" >> "$LOG"
+			ONCEKI=0
+		fi
+	fi
+	sleep 5
+done

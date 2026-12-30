@@ -1,0 +1,13 @@
+[Unit]
+Description=Kara Kutu 9V FCP 1 sn telemetri gunlugu (G186-C4)
+After=local-fs.target
+ConditionPathExists=/sys/kernel/kk_fcp/durum
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/kk-fcp-izle
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

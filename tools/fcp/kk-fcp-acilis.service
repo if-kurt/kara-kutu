@@ -1,0 +1,11 @@
+[Unit]
+Description=Kara Kutu 9V FCP kalici ayar geri yukleme (G186-C1)
+After=local-fs.target
+ConditionPathExists=/sys/kernel/kk_fcp/hizli_sarj
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kk-fcp-acilis
+
+[Install]
+WantedBy=multi-user.target

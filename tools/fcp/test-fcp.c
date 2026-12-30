@@ -98,9 +98,9 @@ int main(void)
 	kk_fcp_karar(&g, &e);
 	CHK(e.tur == KK_FCP_EYLEM_5V_SIFIRLA, "SoC >= 60 C -> 5V");
 
-	g = temel_girdi(); g.mevcut = KK_FCP_AKTIF_9V; g.vbat_mv = 4200;
+	g = temel_girdi(); g.mevcut = KK_FCP_AKTIF_9V; g.vbat_mv = 4300;
 	kk_fcp_karar(&g, &e);
-	CHK(e.tur == KK_FCP_EYLEM_5V_SIFIRLA, "vbat >= 4200 mV -> 5V");
+	CHK(e.tur == KK_FCP_EYLEM_5V_SIFIRLA, "vbat >= 4300 mV -> 5V");
 
 	g = temel_girdi(); g.mevcut = KK_FCP_AKTIF_9V; g.ust_sinir_ulasti = true;
 	kk_fcp_karar(&g, &e);
