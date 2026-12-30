@@ -24,6 +24,10 @@ BOOT_ID_FILE="${KK_MODEM_BOOT_ID_FILE:-/proc/sys/kernel/random/boot_id}"
 PAROLA_FILE="${ETC_DIR}/ap-parola"
 DURUM_FILE="${RUN_DIR}/durum"
 COKME_NEDEN_FILE="${RUN_DIR}/cokme-neden"
+HATA_NEDEN_FILE="${RUN_DIR}/hata-neden"
+ONARIM_ZAMAN_FILE="${STATE_DIR}/modem-onarim-zaman"
+ONARIM_BEKLIYOR_FILE="${STATE_DIR}/modem-onarim-bekliyor"
+ONARIM_ARALIK_SN="${KK_MODEM_ONARIM_ARALIK_SN:-3600}"
 ENV_NET="${RUN_DIR}/net.env"
 BEKCI_PID_FILE="${RUN_DIR}/bekci.pid"
 RFILE_PID_FILE="${RUN_DIR}/rfile.pid"
@@ -212,9 +216,14 @@ en_bos_2g_kanal_sec() {
 }
 
 pstore_dmesg_imza() {
-	local f imza=""
+	local f imza="" baslik
 	for f in "${PSTORE_DIR}"/dmesg-ramoops-*; do
 		[ -f "$f" ] || continue
+		# G186-B.4: Temiz kapatma/yeniden baslatma (Shutdown#/Restart#) pstore dokumu cokme degildir
+		baslik=$(head -n 1 "$f" 2>/dev/null || true)
+		case "$baslik" in
+			Shutdown\#*|Restart\#*) continue ;;
+		esac
 		imza="${imza}$(basename "$f"):$(stat -c '%s:%Y' "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null);"
 	done
 	echo "$imza"
@@ -332,6 +341,11 @@ router_ac_ic() {
 	local rmnet_var=0
 	if ip link show rmnet0 >/dev/null 2>&1; then
 		rmnet_var=1
+		# G186-B.3: Modem aciksa router yalniz veri dogrulamasi gecince (BAGLI/ROUTER_ACIK) acilir
+		if [ -f "$DURUM_FILE" ] && ! grep -qE '^durum=(BAGLI|ROUTER_ACIK) ' "$DURUM_FILE" 2>/dev/null; then
+			echo "HATA: modem veri dogrulamasi tamamlanmadan router acilmaz"
+			return 1
+		fi
 	fi
 	parola_hazirla
 	local parola
@@ -534,8 +548,9 @@ modem_kapat_ic() {
 		top_taban=$(toplam_taban_oku)
 		echo $((top_taban + oturum)) > "$VERI_TOPLAM_FILE"
 	fi
-	if [ "$son_st" = "KAPALI" ] || [ "$son_st" = "SIM_YOK" ] || [ "$son_st" = "PIN_ISTENDI" ] || [ "$son_st" = "KAYIT_RED" ]; then
+	if [ "$son_st" = "KAPALI" ] || [ "$son_st" = "SIM_YOK" ] || [ "$son_st" = "PIN_ISTENDI" ] || [ "$son_st" = "KAYIT_RED" ] || [ "$son_st" = "HATA_DURDU" ]; then
 		echo 0 > "$ACIK_BAYRAK"
+		rm -f "$ONARIM_BEKLIYOR_FILE"
 	fi
 	oturum_temizle
 
@@ -572,8 +587,9 @@ modem_kapat_ic() {
 		echo "$mo" | grep -q "PHONE_MODE_SET_CNF phmode=0" && break
 	done
 	sleep 5
-	# CCPU bu acilista veri yolu actiysa PERDIS0/DMA serbest birakma atlanir (yeniden acilista aninda kullanilir)
-	if ! grep -qE "tx=[1-9]|rx=[1-9]" "$M4" 2>/dev/null; then
+	# G186-B.1: CCPU bu acilista yuklendiyse (yukle=1) PERDIS0/DMA serbest birakma (m4 durdur) ATLANIR
+	# (erken zaman asiminda bile IPF saat ve DMA halkalari korunur -> 2. acilista rx=0 olmaz).
+	if ! grep -q "yukle=1" /sys/kernel/kk_tz/secboot 2>/dev/null; then
 		echo durdur > "$M4" 2>/dev/null || true
 	fi
 	/usr/sbin/nft delete table ip kk_m5b 2>/dev/null || true
@@ -597,29 +613,97 @@ modem_kapat_ic() {
 	durum_yaz "$son_st" 0 "-" "-" -999 -99 "$pa" "$soc" 0 0 0 "-" 0
 }
 
+# G186-B.4: Kendini onarma (saatte en cok 1 temiz normal yeniden baslatma; SIM_YOK / kullanici kapatti haric)
+modem_onarim_dene() {
+	local neden="$1" rtr_istek="${2:-0}" now son_ts gecen pa soc
+	now="${KK_MODEM_SAAT:-$(date +%s)}"
+	son_ts=$(cat "$ONARIM_ZAMAN_FILE" 2>/dev/null | tr -dc '0-9')
+	: "${son_ts:=0}"
+	gecen=$((now - son_ts))
+	pa=$(pa_oku_mc); : "${pa:=0}"
+	soc=$(soc_max_mc); : "${soc:=0}"
+	if [ "$son_ts" -gt 0 ] && [ "$gecen" -ge 0 ] && [ "$gecen" -lt "$ONARIM_ARALIK_SN" ]; then
+		printf 'Modem onarim siniri (saatte 1): %s (son onarim %ds once)\n' "$neden" "$gecen" > "$HATA_NEDEN_FILE"
+		chmod 644 "$HATA_NEDEN_FILE"
+		modem_kapat_ic "HATA_DURDU"
+		logger -t kk-modem-modu "ONARIM_DURDU: saatte 1 siniri (neden=${neden}, gecen=${gecen}s)" 2>/dev/null || true
+		echo "MODEM_ONARIM_DURDU neden=${neden} gecen=${gecen}s"
+		return 45
+	fi
+	# Ilk basarisizlik -> zaman damgasi + temiz oturum kapatma + normal yeniden baslatma
+	echo "$now" > "$ONARIM_ZAMAN_FILE"
+	printf 'router=%s\nneden=%s\nzaman=%s\n' "$rtr_istek" "$neden" "$now" > "$ONARIM_BEKLIYOR_FILE"
+	echo 1 > "$ACIK_BAYRAK"
+	[ "$rtr_istek" = "1" ] && echo 1 > "$ROUTER_BAYRAK"
+	oturum_temizle
+	sync
+	durum_yaz "ONARIM_YENIDEN_BASLAT" 0 "-" "-" -999 -99 "$pa" "$soc" 0 0 0 "-" 0
+	logger -t kk-modem-modu "ONARIM_REBOOT: 1 kez temiz normal acilis (neden=${neden}, router=${rtr_istek})" 2>/dev/null || true
+	echo "MODEM_ONARIM_REBOOT neden=${neden} router=${rtr_istek}"
+	if [ "${KK_MODEM_DRY_RUN:-0}" = "1" ] || [ "${KK_MODEM_ONARIM_REBOOT_KURU:-0}" = "1" ]; then
+		return 44
+	fi
+	systemctl reboot normal || true
+	return 44
+}
+
+modem_veri_dogrula() {
+	if [ "${KK_MODEM_PING_TEST:-}" = "ok" ]; then
+		return 0
+	elif [ "${KK_MODEM_PING_TEST:-}" = "fail" ]; then
+		return 1
+	fi
+	local den
+	for den in 1 2 3; do
+		if ping -I rmnet0 -c 2 -W 3 1.1.1.1 >/dev/null 2>&1; then
+			return 0
+		fi
+		sleep 2
+	done
+	return 1
+}
+
 modem_ac_ic() {
 	local kota="${1:-0}"
-	local pa soc bas_ts max_sn ilk_yuk=0
-	max_sn="${KK_MODEM_HAZIR_MAX_SN:-120}"
+	local pa soc bas_ts max_sn ilk_yuk=0 rtr_istek=0
+	[ "$(cat "$ROUTER_BAYRAK" 2>/dev/null || echo 0)" = "1" ] && rtr_istek=1
+	# G186-B.2: Soguk acilis >= 180 sn (G179/G182/G185 maks ~120s x 1.5), sicak acilis 90 sn
+	if grep -q "yukle=1" /sys/kernel/kk_tz/secboot 2>/dev/null; then
+		max_sn="${KK_MODEM_HAZIR_MAX_SN:-${KK_MODEM_HAZIR_SICAK_SN:-90}}"
+	else
+		max_sn="${KK_MODEM_HAZIR_MAX_SN:-${KK_MODEM_HAZIR_SOGUK_SN:-180}}"
+	fi
 	bas_ts=$(date +%s)
 	pa=$(pa_oku_mc); : "${pa:=0}"
 	soc=$(soc_max_mc); : "${soc:=0}"
-	rm -f "$COKME_NEDEN_FILE"
+	rm -f "$COKME_NEDEN_FILE" "$HATA_NEDEN_FILE"
 	oturum_isaretle
 	durum_yaz "HAZIRLANIYOR" 0 "-" "-" -999 -99 "$pa" "$soc" 0 0 0 "-" 0
 
 	hazir_zaman_kontrol() {
 		local gecen=$(( $(date +%s) - bas_ts ))
-		if [ "$gecen" -ge "$max_sn" ]; then
-			modem_kapat_ic "ZAMAN_ASIMI"
+		local zorla=0
+		[ "${KK_MODEM_SIFIR_RF:-0}" != "1" ] && [ "${KK_MODEM_ZORLA_ZAMAN_ASIMI:-0}" = "1" ] && zorla=1
+		if [ "$zorla" = "1" ] || [ "$gecen" -ge "$max_sn" ]; then
 			echo "MODEM_HATA neden=HAZIRLANIYOR_ZAMAN_ASIMI sure=${gecen}s"
+			if [ "${KK_MODEM_SIFIR_RF:-0}" = "1" ]; then
+				modem_kapat_ic "ZAMAN_ASIMI"
+				return 1
+			fi
+			modem_onarim_dene "HAZIRLANIYOR_ZAMAN_ASIMI" "$rtr_istek"
 			return 1
 		fi
 		return 0
 	}
 
+	if [ "${KK_MODEM_ZORLA_HATA:-0}" = "1" ]; then
+		modem_onarim_dene "ZORLA_HATA" "$rtr_istek"
+		return $?
+	fi
+
 	if [ "${KK_MODEM_SIM_YOK:-0}" = "1" ]; then
 		echo 0 > "$ACIK_BAYRAK"
+		rm -f "$ONARIM_BEKLIYOR_FILE"
 		oturum_temizle
 		durum_yaz "SIM_YOK" 0 "-" "-" -999 -99 "$pa" "$soc" 0 0 0 "-" 0
 		echo "MODEM_RED neden=SIM_YOK (SIM takili degil)"
@@ -693,6 +777,25 @@ modem_ac_ic() {
 	fi
 	hazir_zaman_kontrol || return 35
 
+	# Test penceresi (SIM'siz 0-RF 2. acilis & IPF sinamasi): RF/SIM acmadan IPF kur + zorla zaman asimi veya temiz don
+	if [ "${KK_MODEM_SIFIR_RF:-0}" = "1" ]; then
+		# G186-B.1: IPF/PSAM kurulu halini zorla zaman asimi + kapat + ac boyunca kanitla
+		if [ "${KK_MODEM_SIFIR_RF_M4:-0}" = "1" ]; then
+			if ! grep -q "durum=adq_dolu" "$M4" 2>/dev/null; then
+				grep -q "durum=kurulu" "$M4" 2>/dev/null || echo kur > "$M4" || return 1
+				echo adq_doldur > "$M4" || return 1
+			fi
+			grep -q "rmnet=1" "$M4" 2>/dev/null || echo rmnet_ac > "$M4" || return 1
+		fi
+		if [ "${KK_MODEM_ZORLA_ZAMAN_ASIMI:-0}" = "1" ]; then
+			modem_kapat_ic "ZAMAN_ASIMI"
+			echo "MODEM_SIFIR_RF_ZAMAN_ASIMI ilk_yuk=${ilk_yuk} sure=$(( $(date +%s) - bas_ts ))s"
+			return 35
+		fi
+		echo "MODEM_SIFIR_RF_OK ilk_yuk=${ilk_yuk} sure=$(( $(date +%s) - bas_ts ))s"
+		return 0
+	fi
+
 	icc_g surum
 	local sim_out="" w o
 	for w in $(seq 1 8); do
@@ -713,13 +816,6 @@ ${o}"
 		modem_kapat_ic "SIM_YOK"
 		echo "MODEM_RED neden=SIM_YOK (SIM takili degil)"
 		return 11
-	fi
-
-	# Test penceresi (SIM'siz 0-RF 2. acilis sinamasi): RF acmadan temiz don
-	if [ "${KK_MODEM_SIFIR_RF:-0}" = "1" ]; then
-		modem_kapat_ic "KAPALI"
-		echo "MODEM_SIFIR_RF_OK ilk_yuk=${ilk_yuk} sure=$(( $(date +%s) - bas_ts ))s"
-		return 0
 	fi
 
 	icc_g syscfg_lte; sleep 1.5; icc_oku_coz >/dev/null || true
@@ -764,7 +860,7 @@ ${o}"
 			kayit_ok=1; break
 		fi
 	done
-	[ "$kayit_ok" = 1 ] || { modem_kapat_ic "KAYIT_YOK"; return 32; }
+	[ "$kayit_ok" = 1 ] || { modem_onarim_dene "KAYIT_YOK" "$rtr_istek"; return 32; }
 
 	rm -f "$ENV_NET"
 	echo "call_orig internet" > "$ICC"
@@ -775,7 +871,7 @@ ${o}"
 		[ -f "$ENV_NET" ] && { pdp_ok=1; break; }
 		echo "$out" | grep -q "PDP_ACTIVATE_REJ" && echo "call_orig" > "$ICC"
 	done
-	[ "$pdp_ok" = 1 ] || { modem_kapat_ic "PDP_YOK"; return 40; }
+	[ "$pdp_ok" = 1 ] || { modem_onarim_dene "PDP_YOK" "$rtr_istek"; return 40; }
 
 	# shellcheck disable=SC1090
 	. "$ENV_NET"
@@ -789,8 +885,16 @@ ${o}"
 	ip rule add oif rmnet0 lookup 100 priority 99
 	ip rule add from "${IP4}/32" lookup 100 priority 100
 
+	# G186-B.3: "Acik" demeden once rmnet0 uzerinden gercek veri dogrulamasi (ping 1.1.1.1)
+	if ! modem_veri_dogrula; then
+		echo "MODEM_HATA neden=VERI_DOGRULAMA_YOK"
+		modem_onarim_dene "VERI_DOGRULAMA_YOK" "$rtr_istek"
+		return $?
+	fi
+
 	echo 1 > "$ACIK_BAYRAK"
 	echo 0 > "$COKME_SAY_FILE"
+	rm -f "$ONARIM_BEKLIYOR_FILE"
 	oturum_isaretle
 	durum_yaz "BAGLI" 1 "LTE" "${bant:--}" "${rsrp:--999}" "${sinr:--99}" "$pa" "$soc" 0 0 0 "-" 0
 
@@ -846,10 +950,15 @@ case "${1:-durum}" in
 		parola_degistir "${2:-}"
 		;;
 	acilis-kontrol)
-		if [ "$(cat "$ACIK_BAYRAK" 2>/dev/null)" = "1" ]; then
-			local cokme_neden=""
+		if [ -f "$ONARIM_BEKLIYOR_FILE" ] || [ "$(cat "$ACIK_BAYRAK" 2>/dev/null)" = "1" ]; then
+			cokme_neden=""; onarim_var=0; onarim_rtr=0
+			if [ -f "$ONARIM_BEKLIYOR_FILE" ]; then
+				onarim_var=1
+				onarim_rtr=$(sed -n 's/^router=//p' "$ONARIM_BEKLIYOR_FILE" 2>/dev/null | head -n 1)
+				: "${onarim_rtr:=0}"
+				rm -f "$ONARIM_BEKLIYOR_FILE"
+			fi
 			if cokme_neden=$(cokme_kontrol_et); then
-				local csay pa soc
 				csay=$(cat "$COKME_SAY_FILE" 2>/dev/null | tr -dc '0-9')
 				: "${csay:=0}"
 				csay=$((csay + 1))
@@ -867,11 +976,13 @@ case "${1:-durum}" in
 				exit 0
 			fi
 			if [ "${KK_MODEM_DRY_RUN:-0}" = "1" ]; then
-				echo "ACILIS_DEVAM_OK router=$(cat "$ROUTER_BAYRAK" 2>/dev/null || echo 0)"
+				echo "ACILIS_DEVAM_OK router=$([ "$onarim_rtr" = "1" ] && echo 1 || cat "$ROUTER_BAYRAK" 2>/dev/null || echo 0) onarim=${onarim_var}"
 				exit 0
 			fi
 			modem_ac_ic 0 && {
-				[ "$(cat "$ROUTER_BAYRAK" 2>/dev/null)" = "1" ] && router_ac_ic || true
+				if [ "$onarim_rtr" = "1" ] || [ "$(cat "$ROUTER_BAYRAK" 2>/dev/null)" = "1" ]; then
+					router_ac_ic || true
+				fi
 			}
 		else
 			[ "${KK_MODEM_DRY_RUN:-0}" = "1" ] && echo "ACILIS_KAPALI"

@@ -132,5 +132,59 @@ else
 	fail "B.3 modem-acik=0" "rc=$rc rc2=$rc2 out=$out"
 fi
 
+# Test 9: G186-B.4 ilk zorla hata -> tek seferlik onarim reboot + onarim-bekliyor + zaman damgasi
+setup_env
+echo 1 > "$TMP/state/modem-router-acik"
+out=$(KK_MODEM_ZORLA_HATA=1 KK_MODEM_SAAT=100000 run_mm ac 2>&1); rc=$?
+if [ "$rc" = "44" ] && echo "$out" | grep -q "MODEM_ONARIM_REBOOT" \
+   && [ "$(cat "$TMP/state/modem-onarim-zaman")" = "100000" ] \
+   && grep -q "router=1" "$TMP/state/modem-onarim-bekliyor" \
+   && [ ! -f "$TMP/state/modem-oturum-aktif" ]; then
+	ok "G186-B.4 ilk hata -> 1 kez temiz normal reboot + onarim-bekliyor"
+else
+	fail "G186-B.4 ilk hata" "rc=$rc out=$out"
+fi
+
+# Test 10: G186-B.4 acilis-kontrol onarim-bekliyor ile router=1 devam eder
+out=$(run_mm acilis-kontrol 2>&1); rc=$?
+if [ "$rc" = "0" ] && echo "$out" | grep -q "ACILIS_DEVAM_OK router=1 onarim=1" \
+   && [ ! -f "$TMP/state/modem-onarim-bekliyor" ]; then
+	ok "G186-B.4 reboot sonrasi acilis-kontrol router=1 devam"
+else
+	fail "G186-B.4 reboot sonrasi devam" "rc=$rc out=$out"
+fi
+
+# Test 11: G186-B.4 1 saat icinde ikinci zorla hata -> reboot YOK (rc=45, HATA_DURDU, hata-neden)
+out=$(KK_MODEM_ZORLA_HATA=1 KK_MODEM_SAAT=101200 run_mm ac 2>&1); rc=$?
+if [ "$rc" = "45" ] && echo "$out" | grep -q "MODEM_ONARIM_DURDU" \
+   && grep -q "durum=HATA_DURDU" "$TMP/run/durum" \
+   && [ "$(cat "$TMP/state/modem-acik")" = "0" ] \
+   && grep -q "saatte 1" "$TMP/run/hata-neden"; then
+	ok "G186-B.4 1 saat icinde 2. hata -> reboot YOK, HATA_DURDU"
+else
+	fail "G186-B.4 2. hata siniri" "rc=$rc out=$out"
+fi
+
+# Test 12: G186-B.4 SIM_YOK asla onarim reboot tetiklemez
+setup_env
+out=$(KK_MODEM_SIM_YOK=1 KK_MODEM_SAAT=200000 run_mm ac 2>&1); rc=$?
+if [ "$rc" = "11" ] && [ ! -f "$TMP/state/modem-onarim-zaman" ] && [ ! -f "$TMP/state/modem-onarim-bekliyor" ]; then
+	ok "G186-B.4 SIM_YOK onarim reboot tetiklemez"
+else
+	fail "G186-B.4 SIM_YOK" "rc=$rc out=$out"
+fi
+
+# Test 13: G186-B.4 temiz Shutdown#1 pstore dosyasi cokme sayilmaz -> onarim devam eder
+setup_env
+echo 1 > "$TMP/state/modem-acik"
+echo 1 > "$TMP/state/modem-onarim-bekliyor"
+printf 'Shutdown#1 Part1\nreboot: Restarting system with command normal\n' > "$TMP/pstore/dmesg-ramoops-0"
+out=$(KK_MODEM_ACILIS_DRY_RUN=1 run_mm acilis-kontrol 2>&1); rc=$?
+if [ "$rc" = "0" ] && echo "$out" | grep -q "ACILIS_DEVAM"; then
+	ok "G186-B.4 Shutdown#1 pstore yanlis alarm yok -> ACILIS_DEVAM"
+else
+	fail "G186-B.4 Shutdown#1 pstore" "rc=$rc out=$out"
+fi
+
 echo "TEST_MODEM_MODU: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
