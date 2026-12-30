@@ -83,25 +83,28 @@ if [ -f "$TC" ]; then
 fi
 yok() {	# $1 = asama/neden; hata = exit 0, durum dosyasi, kmsg
 	echo "WIFI-YOK($1) up=$(upi)" > "$DURUM"; kmsg 4 "WIFI-YOK($1) (tetik tekrarlanmaz; bu acilista kalici; bekci/reboot = care) up=$(upi)"
-	if [ "$SKIP" != 0 ] && { [ "$SKAYNAK" = kalici ] || [ "$SKAYNAK" = kalici-yeniden ]; }; then	# G79: kalici kip basarisiz -> sonraki acilis KIP=0
-		ns=1; [ "$SKAYNAK" = kalici-yeniden ] && ns=2	# G126: yeniden deneme de dustu -> kalici
-		echo "KIP=$SKIP neden=$1 up=$(upi) zaman=$(saat) sayi=$ns" > "$SDUSTU" && sync
-		sdio_durum 0 1 $ns
-		kmsg 4 "yukle: sdio kalici KIP=$SKIP basarisiz ($1, $SKAYNAK) -> $SDUSTU yazildi sayi=$ns (sonraki acilis KIP=0$( [ $ns = 2 ] && echo "; bir daha denenmez"))"
-	fi
+	# G186-A.3: wifi-sdio-dustu YALNIZ gercek SDIO/baglanti donanim hatasinda konur (AP yoklugu / baglanti-yok degil!)
+	case "$1" in
+	kapi-*|kart-*|m3b-*|wlan0-*|sdio-*)
+		if [ "$SKIP" != 0 ] && { [ "$SKAYNAK" = kalici ] || [ "$SKAYNAK" = kalici-yeniden ]; }; then
+			echo "KIP=$SKIP neden=$1 up=$(upi) zaman=$(saat) sayi=1 durum=yavas" > "$SDUSTU" && sync
+			sdio_durum 0 1 1 "$1"
+			kmsg 4 "yukle: sdio kalici KIP=$SKIP gercek hata ($1, $SKAYNAK) -> $SDUSTU durum=yavas (sonraki tek acilis KIP=0)"
+		fi
+		;;
+	esac
 	exit 0
 }
-# --- G79: SDIO kipi (tek atis dosyasi hemen tuketilir; cekirdege kart taramasindan, yani F1 tetiginden ONCE yazilir) ---
+# --- G79 / G186-A.3: SDIO kipi (tek acilislik yavas kip + sonraki acilista tam hiz + 10 dk dogrulama) ---
 SDF=${KK_WIFI_SDIO:-/var/lib/kk-kok/wifi-sdio}; SDK=${KK_WIFI_SDIO_KALICI:-/var/lib/kk-kok/wifi-sdio-kalici}
 SDUSTU=${KK_WIFI_SDIO_DUSTU:-/var/lib/kk-kok/wifi-sdio-dustu}
 SKIPP=${KK_WIFI_SKIP_P:-/sys/module/mmc_core/parameters/kk_sdio_kip}
 SUHSP=${SKIPP%/*}/kk_sdio_uhs
-SKIP=0; SKAYNAK=yok; SUHS=104
+SKIP=0; SKAYNAK=yok; SUHS=104; SNEDEN="-"
 kip_oku() { grep -x 'KIP=[0-2]' "$1" 2>/dev/null | tail -n 1 | cut -d= -f2; }
 saat() { if [ -n "${KK_WIFI_SAAT:-}" ]; then echo "$KK_WIFI_SAAT"; else date +%s; fi; }	# G126 (sinama icin degistirilebilir)
 dalan() { tr ' ' '\n' < "$SDUSTU" 2>/dev/null | sed -n "s/^$1=//p" | head -n 1; }	# G126: dustu dosyasi alani
-sdio_durum() { mkdir -p "$RUN" 2>/dev/null; echo "kip=$1 dustu=$2 sayi=$3" > "$RUN/sdio-durum" 2>/dev/null; return 0; }
-SYENI=${KK_WIFI_SDIO_YENI_SN:-86400}
+sdio_durum() { mkdir -p "$RUN" 2>/dev/null; echo "kip=$1 dustu=$2 sayi=$3 neden=${4:--}" > "$RUN/sdio-durum" 2>/dev/null; return 0; }
 uhs_oku() { v=$(grep -xE 'UHS=(50|104)' "$1" 2>/dev/null | tail -n 1 | cut -d= -f2); echo "${v:-104}"; }
 if [ -e "$SDF" ]; then
 	SKIP=$(kip_oku "$SDF"); SUHS=$(uhs_oku "$SDF"); SKAYNAK=tek
@@ -112,16 +115,24 @@ elif [ -e "$SDK" ] && [ ! -e "$SDUSTU" ]; then
 	SKIP=$(kip_oku "$SDK"); SUHS=$(uhs_oku "$SDK"); SKAYNAK=kalici
 	[ -n "$SKIP" ] || { kmsg 4 "yukle: sdio kalici dosya gecersiz -> KIP=0"; SKIP=0; }
 elif [ -e "$SDK" ]; then
-	ds=$(dalan sayi); case $ds in 1|2) ;; *) ds=1;; esac	# G79 donemi dosyasinda sayi yok = 1
-	dz=$(dalan zaman); case ${dz:-x} in *[!0-9]*) dz=;; esac; su=$(saat)
-	if [ "$ds" = 1 ] && [ -n "$dz" ] && [ $((su - dz)) -ge "$SYENI" ]; then
+	ddur=$(dalan durum); dned=$(dalan neden); [ -n "$dned" ] || dned="sdio-hata"
+	dkip=$(dalan KIP); [ -n "$dkip" ] || dkip=$(kip_oku "$SDK")
+	dz=$(dalan zaman); [ -n "$dz" ] || dz=$(saat)
+	SNEDEN="$dned"
+	case "$ddur" in
+	dene|dogrula)
+		# G186-A.3: Tek acilislik yavas kip bitti -> bu acilis tam hizla denenir (~10 dk sorunsuzsa bekci dosyayi siler)
 		SKIP=$(kip_oku "$SDK"); SUHS=$(uhs_oku "$SDK"); SKAYNAK=kalici-yeniden
 		[ -n "$SKIP" ] || { kmsg 4 "yukle: sdio kalici dosya gecersiz -> KIP=0"; SKIP=0; }
-		kmsg 4 "yukle: sdio dusus $(( (su - dz) / 3600 )) sa once (sayi=1) -> kalici KIP=$SKIP bir kez yeniden deneniyor"
-	else
-		sdio_durum 0 1 "$ds"
-		kmsg 4 "yukle: sdio kalici kip yok sayildi ($SDUSTU var, sayi=$ds) -> KIP=0"
-	fi
+		kmsg 4 "yukle: sdio yavas kip tek acilislikti (durum=$ddur, onceki neden=$dned) -> tam hiz KIP=$SKIP deneniyor"
+		;;
+	*)
+		# durum=yavas (veya eski bicim): YALNIZ bu acilis KIP=0; sonraki acilista tam hiz denenmek uzere durum=dene yazilir
+		sdio_durum 0 1 1 "$dned"
+		echo "KIP=${dkip:-2} neden=$dned up=$(upi) zaman=$dz sayi=1 durum=dene" > "$SDUSTU" && sync
+		kmsg 4 "yukle: sdio tek acilislik yavas kip KIP=0 (neden=$dned) -> sonraki acilis tam hiz denenecek (durum=dene)"
+		;;
+	esac
 fi
 if [ "$SKIP" = 2 ]; then	# UHS ust siniri kipten ONCE yazilir; yazilamazsa KIP=0
 	if { echo "$SUHS" > "$SUHSP"; } 2>/dev/null && [ "$(cat "$SUHSP" 2>/dev/null)" = "$SUHS" ]; then :
@@ -219,8 +230,9 @@ done
 [ $ok = 1 ] || yok "baglanti-yok"
 echo "HAZIR up=$(upi)" > "$DURUM"
 kmsg 5 "HAZIR (bagli, adres var, rota var; up=$(upi))"
-if [ "$SKAYNAK" = kalici-yeniden ]; then	# G126: yeniden deneme basarili -> dusus kaydi silinir
-	rm -f "$SDUSTU"; sync; sdio_durum "$SKIP" 0 0
-	kmsg 4 "yukle: sdio kalici KIP=$SKIP yeniden deneme BASARILI -> $SDUSTU silindi"
-elif [ ! -e "$SDUSTU" ]; then sdio_durum "$SKIP" 0 0; fi
+if [ "$SKAYNAK" = kalici-yeniden ]; then	# G186-A.3: tam hiz acildi -> ~10 dk saglikli kalinca bekci silecek
+	echo "KIP=$SKIP neden=$SNEDEN up=$(upi) zaman=$(saat) sayi=1 durum=dogrula" > "$SDUSTU" && sync
+	sdio_durum "$SKIP" 0 0 "dogrulaniyor"
+	kmsg 4 "yukle: sdio tam hiz KIP=$SKIP acildi -> 10 dk dogrulama basladi (durum=dogrula)"
+elif [ ! -e "$SDUSTU" ]; then sdio_durum "$SKIP" 0 0 "-"; fi
 exit 0

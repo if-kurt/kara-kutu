@@ -29,7 +29,7 @@ KMSG=${KK_WB_KMSG:-/dev/kmsg}
 UPF=${KK_WB_UPTIME:-/proc/uptime}
 M3B=${KK_WB_M3B:-/sys/kernel/kk_m3b}
 SB=${KK_WB_SBIN:-/usr/local/sbin}
-WPA_SN=300; REBOOT_SN=600; SAGLIKLI_SN=1800; BOSLUK=300; KALP=1800
+WPA_SN=300; REBOOT_SN=600; SAGLIKLI_SN=1800; SDIO_TEMIZ_SN=${KK_WB_SDIO_TEMIZ_SN:-600}; BOSLUK=300; KALP=1800
 ARDISIK_AZAMI=3; GUN_AZAMI=6; BIR_GUN=86400; KURU=0; SAHTE=
 
 rd() { head -c 4096 "$1" 2>/dev/null; }
@@ -141,11 +141,27 @@ if [ -z "$NED" ] || [ $APYOK = 1 ]; then
 	iyi=$(rd "$RUN/b3-iyi-bas")
 	if ! sayi "$iyi" || [ $((up - son_ornek)) -gt $BOSLUK ] || [ "$iyi" -gt "$up" ]; then iyi=$up; echo "$up" > "$RUN/b3-iyi-bas"; fi
 	[ $((up - iyi)) -ge "$SAGLIKLI_SN" ] && sifirla_say $((up - iyi))
+	# G186-A.3: Tam hiz yeniden deneme ~10 dk (SDIO_TEMIZ_SN) kesintisiz saglikliysa wifi-sdio-dustu silinir
+	if [ -f "$KOK/wifi-sdio-dustu" ] && grep -q 'durum=dogrula' "$KOK/wifi-sdio-dustu" 2>/dev/null && [ $((up - iyi)) -ge "$SDIO_TEMIZ_SN" ]; then
+		if [ "$KURU" = 1 ]; then
+			kmsg 5 "KURU: sdio dogrulama $((up - iyi))s >= ${SDIO_TEMIZ_SN}s -> wifi-sdio-dustu silme atlandi"
+		else
+			rm -f "$KOK/wifi-sdio-dustu" && sync
+			echo "kip=2 dustu=0 sayi=0 neden=-" > "$RUN/sdio-durum" 2>/dev/null || true
+			ilan "sdio tam hiz $((up - iyi))s >= ${SDIO_TEMIZ_SN}s saglikli -> wifi-sdio-dustu silindi"
+		fi
+	fi
 	karar SAGLIKLI "(m3b HAZIR, wpa COMPLETED, cfg80211 bagli, agecidi ping; ardisik=$SAY)"
 	exit 0
 fi
 
 # ---------------- bozuk ----------------
+# G186-A.3: Yalniz gercek SDIO/m3b DUR bozulmasinda wifi-sdio-dustu durum=yavas isaretlenir
+if [ "$DUR" = 1 ] && [ "$KURU" != 1 ]; then
+	NOWS=$(date +%s 2>/dev/null); sayi "$NOWS" || NOWS=0
+	echo "KIP=2 neden=m3b-DUR up=$up zaman=$NOWS sayi=1 durum=yavas" > "$KOK/wifi-sdio-dustu" 2>/dev/null && sync
+	echo "kip=0 dustu=1 sayi=1 neden=m3b-DUR" > "$RUN/sdio-durum" 2>/dev/null || true
+fi
 rm -f "$RUN/b3-iyi-bas"
 kb=$(rd "$RUN/b3-kotu-bas")
 if ! sayi "$kb" || [ $((up - son_ornek)) -gt $BOSLUK ] || [ "$kb" -gt "$up" ]; then kb=$up; echo "$up" > "$RUN/b3-kotu-bas"; rm -f "$RUN/b3-wpa-yapildi"; fi
