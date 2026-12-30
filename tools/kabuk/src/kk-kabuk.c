@@ -820,9 +820,44 @@ static void girdi_tara(void)
 }
 
 /* ---------------------------------------------------------------- sensorler */
-/* /run/kk-wifi/sdio-durum (tek satir): "kip=2 dustu=0 sayi=0"; dustu=1 -> SDIO guvenli kip (yavas) */
-struct sdio_d { int var, kip, dustu, sayi; };
+/* /run/kk-wifi/sdio-durum (tek satir): "kip=2 dustu=0 sayi=0 neden=-"; dustu=1 -> tek acilislik SDIO yavas kip */
+struct sdio_d { int var, kip, dustu, sayi, tx_engel; char neden[40]; };
 struct wifi { int bagli, dbm_var, dbm; int yas_var, yas_sn; struct sdio_d sdio; };	/* yas: dBm ornegi yasi (sn); yas_var=0 -> olcum yok */
+
+/* G186-D1: LVGL dongu takilma (>100 ms) olcumu ve kaydi (/run/kk-kabuk/takilma.log) */
+static uint32_t g_stall_say;
+static uint32_t g_stall_maks_ms;
+static char g_stall_son_ad[48];
+
+static void kk_stall_kaydet(const char *isleyici, uint32_t ms)
+{
+	const char *lp;
+	FILE *f;
+
+	if (ms <= 100u)
+		return;
+	g_stall_say++;
+	if (ms > g_stall_maks_ms) {
+		g_stall_maks_ms = ms;
+		snprintf(g_stall_son_ad, sizeof(g_stall_son_ad), "%s", isleyici ? isleyici : "dongu");
+	}
+	mkdir("/run/kk-kabuk", 0755);
+	lp = getenv("KK_STALL_LOG");
+	if (!lp || !lp[0]) lp = "/run/kk-kabuk/takilma.log";
+	f = fopen(lp, "a");
+	if (f) {
+		fprintf(f, "ts=%ld isleyici=%s ms=%u maks_ms=%u say=%u\n",
+			(long)time(NULL), isleyici ? isleyici : "dongu", ms, g_stall_maks_ms, g_stall_say);
+		fclose(f);
+	}
+	f = fopen("/run/kk-kabuk/takilma-ozet.txt", "w");
+	if (f) {
+		fprintf(f, "say=%u\nmaks_ms=%u\nson_isleyici=%s\n", g_stall_say, g_stall_maks_ms, g_stall_son_ad);
+		fclose(f);
+	}
+	fprintf(stderr, "kk-kabuk: TAKILMA isleyici=%s ms=%u maks=%u\n",
+		isleyici ? isleyici : "dongu", ms, g_stall_maks_ms);
+}
 struct pil {
 	int var, mv, ocv, yuzde, sarj, c_var, c10;	/* c10: onda bir derece */
 	int kest;			/* 1: yuzde OCV tablosundan kestirim (sarj/yuzde yok ya da henuz -1) */
@@ -856,28 +891,47 @@ static int sdio_ayrisitir(const char *b, struct sdio_d *d)
 		if (e != v && !*e && x >= 0 && x <= 9)
 			d->kip = (int)x;
 	}
+	if (alan_al(b, "neden", d->neden, sizeof(d->neden))) {
+		if (!strcmp(d->neden, "-"))
+			d->neden[0] = '\0';
+	}
 	d->var = 1;
 	return 1;
 }
 
 static void sdio_oku(struct sdio_d *d)
 {
-	char b[128];
+	char b[160], tb[32];
 
 	memset(d, 0, sizeof(*d));
 	d->kip = -1;
 	if (oku(yol("KK_SDIO_DURUM", "/run/kk-wifi/sdio-durum"), b, sizeof(b)) > 0)
 		sdio_ayrisitir(b, d);
+	if (oku(yol("KK_M3B_TX_ENGEL", "/sys/kernel/kk_m3b/tx_engel"), tb, sizeof(tb)) > 0) {
+		long v = strtol(tb, NULL, 10);
+		if (v > 0) d->tx_engel = (int)v;
+	}
 }
 
-/* uyari metni: 1 = uyari var (ust + alt satir). sayi <= 1 -> yeniden denenecek; >= 2 -> kalici */
+/* uyari metni: 1 = uyari var (ust + alt satir). G186-A3: tek acilislik + neden */
 static int sdio_uyari_metin(const struct sdio_d *d, char *ust, size_t un, char *alt, size_t an)
 {
-	if (!d->var || !d->dustu)
-		return 0;
-	snprintf(ust, un, "Wi-Fi yavaş kipte (SDIO güvenli kip)");
-	snprintf(alt, an, "%s", d->sayi >= 2 ? "Kalıcı; elle düzeltme gerekir." : "24 sa sonra yeniden denenecek.");
-	return 1;
+	if (d->var && d->dustu) {
+		snprintf(ust, un, "Wi-Fi yavaş kipte (SDIO güvenli kip)");
+		if (d->neden[0])
+			snprintf(alt, an, "Neden: %s · sonraki açılışta tam hız denenecek.", d->neden);
+		else if (d->sayi >= 2)
+			snprintf(alt, an, "Kalıcı; elle düzeltme gerekir.");
+		else
+			snprintf(alt, an, "Sonraki açılışta tam hız denenecek.");
+		return 1;
+	}
+	if (d->tx_engel > 0) {
+		snprintf(ust, un, "Wi-Fi: %d komut engellendi", d->tx_engel);
+		snprintf(alt, an, "İzin listesi dışı komutlar düşürüldü (SDIO açık).");
+		return 1;
+	}
+	return 0;
 }
 
 /* /proc/net/wireless "wlan0: durum kalite seviye gurultu ..." -> dBm. Seviye 0 / aralik disi = yok. */
@@ -2416,6 +2470,35 @@ static int makro_tus_to_hid(const char *arg, uint8_t *mod_out, uint8_t *hid_out)
 	return 0;
 }
 
+static int makro_medya_to_usage(const char *ad, uint16_t *usg_out)
+{
+	if (!ad || !usg_out) return -1;
+	while (*ad == ' ' || *ad == '\t') ad++;
+	if (!strcasecmp(ad, "ses+")) { *usg_out = 0x00e9u; return 0; }
+	if (!strcasecmp(ad, "ses-")) { *usg_out = 0x00eau; return 0; }
+	if (!strcasecmp(ad, "sessiz")) { *usg_out = 0x00e2u; return 0; }
+	if (!strcasecmp(ad, "oynat")) { *usg_out = 0x00cdu; return 0; }
+	if (!strcasecmp(ad, "sonraki")) { *usg_out = 0x00b5u; return 0; }
+	if (!strcasecmp(ad, "onceki")) { *usg_out = 0x00b6u; return 0; }
+	return -1;
+}
+
+static void wink_uibc_yetenek_oku(int *kbd_ok, int *mouse_ok, int *tcp_ok)
+{
+	char b[512];
+	int k = 1, m = 1, t = 1;
+
+	if (oku(yol("KK_MICE_UIBC_OZET", "/run/kk-mice/uibc-ozet.txt"), b, sizeof(b)) > 0) {
+		const char *p;
+		if ((p = strstr(b, "kbd=")) != NULL) k = atoi(p + 4);
+		if ((p = strstr(b, "mouse_var=")) != NULL) m = atoi(p + 10);
+		if ((p = strstr(b, "tcp_bagli=")) != NULL) t = atoi(p + 10);
+	}
+	if (kbd_ok) *kbd_ok = k;
+	if (mouse_ok) *mouse_ok = m;
+	if (tcp_ok) *tcp_ok = t;
+}
+
 static int makro_uibc_gonder(const char *dizi)
 {
 	char out[512];
@@ -2439,7 +2522,22 @@ static int makro_uibc_gonder(const char *dizi)
 				if (w > 0 && olen + (size_t)w < sizeof(out))
 					olen += (size_t)w;
 			} else if (!strncasecmp(adim, "medya ", 6)) {
-				return -2;
+				uint16_t usg = 0;
+				if (makro_medya_to_usage(adim + 6, &usg) != 0)
+					return -2;
+				int w = snprintf(out + olen, sizeof(out) - olen, "medya 0x%04x\n", (unsigned)usg);
+				if (w > 0 && olen + (size_t)w < sizeof(out))
+					olen += (size_t)w;
+			} else if (!strncasecmp(adim, "fare ", 5)) {
+				int dx = 0, dy = 0, wh = 0, btn = 0;
+				char dug[24] = "yok";
+				sscanf(adim + 5, "%d %d %23s %d", &dx, &dy, dug, &wh);
+				if (!strcmp(dug, "sol-tik")) btn = 1;
+				else if (!strcmp(dug, "sag-tik")) btn = 2;
+				else if (!strcmp(dug, "orta-tik")) btn = 4;
+				int w = snprintf(out + olen, sizeof(out) - olen, "fare %d %d %d %d\n", dx, dy, btn, wh);
+				if (w > 0 && olen + (size_t)w < sizeof(out))
+					olen += (size_t)w;
 			}
 		}
 		if (!q) break;
@@ -2635,11 +2733,39 @@ static int pad_kisa_tik_mi(int yol_px, uint32_t sure_ms)
 	return yol_px < PAD_TIK_YOL && sure_ms < PAD_TIK_MS;
 }
 
+static int makro_hedef_wink(void);
+
 static int hid_fare_gonder(int dx, int dy, const char *dugme, int teker)
 {
 	char sx[16], sy[16], sw[16];
 	const char *av[7];
 	int n = 0;
+
+	/* G186-D4: Win+K hedefinde Fare/Dokunmatik yuzey UIBC HIDC Mouse uzerinden calisir */
+	if (makro_hedef_wink()) {
+		int kbd_ok = 1, mouse_ok = 1, tcp_ok = 1;
+		int btn = 0;
+		char cmd[96];
+		wink_uibc_yetenek_oku(&kbd_ok, &mouse_ok, &tcp_ok);
+		if (!tcp_ok) {
+			snprintf(g_hid_hata, sizeof(g_hid_hata), "Win+K UIBC bağlantısı kapalı");
+			return -1;
+		}
+		if (!mouse_ok) {
+			snprintf(g_hid_hata, sizeof(g_hid_hata), "Win+K kaynağı HIDC Fare desteklemiyor");
+			return -1;
+		}
+		if (dugme && !strcmp(dugme, "sol-tik")) btn = 1;
+		else if (dugme && !strcmp(dugme, "sag-tik")) btn = 2;
+		else if (dugme && !strcmp(dugme, "orta-tik")) btn = 4;
+		snprintf(cmd, sizeof(cmd), "fare %d %d %d %d\n", dx, dy, btn, teker);
+		if (dosya_yaz(yol("KK_MICE_UIBC_TUS", "/run/kk-mice/uibc-tus"), cmd) == 0) {
+			g_hid_hata[0] = '\0';
+			return 0;
+		}
+		snprintf(g_hid_hata, sizeof(g_hid_hata), "Win+K fare iletilemedi");
+		return -1;
+	}
 
 	snprintf(sx, sizeof(sx), "%d", dx);
 	snprintf(sy, sizeof(sy), "%d", dy);
@@ -2970,6 +3096,8 @@ struct bil_g {
 	int wifi_yok;
 	int gecit_yok;	/* G180 B.5: ag gecidi yanit vermiyor / rota yok */
 	int sdio_dustu;
+	char sdio_neden[40];
+	int tx_engel;
 	int pil_var, yuzde, gsn;
 	int soc_var, soc_c;
 	char usb_ad[USB_AD_MAX + 4];	/* bos: onyukleme kapali */
@@ -3059,7 +3187,14 @@ static int bildirim_sec(const struct bil_g *g, char *o, size_t n, int *uyari)
 		return BIL_WIFI;
 	}
 	if (g->sdio_dustu) {
-		snprintf(o, n, "Wi-Fi yavaş kipte (SDIO)");
+		if (g->sdio_neden[0])
+			snprintf(o, n, "Wi-Fi yavaş kipte (%s)", g->sdio_neden);
+		else
+			snprintf(o, n, "Wi-Fi yavaş kipte (SDIO)");
+		return BIL_SDIO;
+	}
+	if (g->tx_engel > 0) {
+		snprintf(o, n, "Wi-Fi: %d komut engellendi", g->tx_engel);
 		return BIL_SDIO;
 	}
 	if (g->pil_var && g->yuzde <= BIL_PIL_ESIK && g->gsn == 0) {
@@ -3489,7 +3624,7 @@ static lv_obj_t *g_kip_ok, *g_kip_ok_et, *g_kip_vaz, *g_kip_vaz_et, *g_kip_not;
 static lv_obj_t *g_fcp_kart, *g_fcp_bas, *g_fcp_sw, *g_fcp_sw_et, *g_fcp_durum, *g_fcp_canli;
 static int g_kip_bek;		/* onay bekleyen kip (1/2), 0 yok */
 
-/* G182-A: Huawei FCP 9 V hizli sarj durumu (/sys/kernel/kk_fcp/) */
+/* G182-A + G186-C1/C2: Huawei FCP 9 V hizli sarj durumu (/sys/kernel/kk_fcp/) */
 struct fcp_d {
 	int var;
 	int durum;		/* 0=kapali 5V, 1=hazirla, 2=9V aktif, 3=kilitli 5V */
@@ -3497,6 +3632,7 @@ struct fcp_d {
 	int kilit;		/* 0/1 */
 	int dcp, fcp, vbus_var;
 	int vbus_mv, iin_ma, ichg_ma, ibat_ma, vbat_mv;
+	int v_dinlenik_mv, r_mohm, ust_mv, deneme;
 	int pil_mc, chip_mc, soc_mc;
 	char etiket[24];	/* ADAPTOR_YOK | 5V | FCP_9V_HAZIR | 9V */
 	char neden[32];
@@ -3566,6 +3702,9 @@ static int fcp_durum_coz(const char *s, struct fcp_d *d)
 	fcp_kv_int(s, "ichg_ma", &d->ichg_ma);
 	fcp_kv_int(s, "ibat_ma", &d->ibat_ma);
 	fcp_kv_int(s, "vbat_mv", &d->vbat_mv);
+	fcp_kv_int(s, "v_dinlenik_mv", &d->v_dinlenik_mv);
+	fcp_kv_int(s, "r_mohm", &d->r_mohm);
+	fcp_kv_int(s, "ust_mv", &d->ust_mv);
 	fcp_kv_int(s, "pil_mc", &d->pil_mc);
 	fcp_kv_int(s, "chip_mc", &d->chip_mc);
 	fcp_kv_int(s, "soc_mc", &d->soc_mc);
@@ -4060,8 +4199,8 @@ static void kart_kur(lv_obj_t *ata, struct kart *k, int i, const char *baslik, c
 	k->ok = etiket(k->k, f_k64, 0, "›");
 	lv_obj_align(k->ok, LV_ALIGN_RIGHT_MID, -36, -6);
 	if (yakinda) {
-		k->pill = kutu(k->k, 150, 46, 0, 23);
-		lv_obj_align(k->pill, LV_ALIGN_TOP_RIGHT, -96, 20);
+		k->pill = kutu(k->k, 164, 56, 0, 28);
+		lv_obj_align(k->pill, LV_ALIGN_TOP_RIGHT, -96, 18);
 		k->pill_et = etiket(k->pill, f_26, 0, "yakında");
 		lv_obj_center(k->pill_et);
 	}
@@ -4122,6 +4261,7 @@ static lv_obj_t *mk_dugme(lv_obj_t *ata, int x, int y, int w, int h, lv_event_cb
 
 	lv_obj_set_pos(o, x, y);
 	lv_obj_add_flag(o, LV_OBJ_FLAG_CLICKABLE);
+	lv_obj_set_style_opa(o, LV_OPA_80, LV_STATE_PRESSED);
 	lv_obj_add_event_cb(o, cb, LV_EVENT_CLICKED, (void *)(intptr_t)ud);
 	return o;
 }
@@ -4266,8 +4406,14 @@ static void fcp_sw_cb(lv_event_t *e)
 	if (fcp_sysfs_yaz_yol(y, ac ? "1\n" : "0\n") == 0 &&
 	    oku(y, rb, sizeof(rb)) > 0 && (rb[0] == (ac ? '1' : '0'))) {
 		g_fcp.istek = ac;
+		/* G186-C1: acilislar arasi kalici ayar (/var/lib/kk-kok/hizli-sarj) */
+		if (!g_goruntu_modu) {
+			const char *kf = yol("KK_FCP_KALICI", "/var/lib/kk-kok/hizli-sarj");
+			mkdir("/var/lib/kk-kok", 0755);
+			(void)dosya_yaz(kf, ac ? "1\n" : "0\n");
+		}
 		fcp_sw_boya();
-		toast_goster(ac ? "Hızlı şarj (9 V) açıldı" : "Hızlı şarj kapatıldı (5 V)");
+		toast_goster(ac ? "Hızlı şarj (9 V) açıldı (kalıcı)" : "Hızlı şarj kapatıldı (5 V)");
 	} else {
 		titresim_hata();
 		toast_goster("Hızlı şarj ayarı yazılamadı");
@@ -4701,12 +4847,7 @@ static void wifi_tara_tetikle(void)
 		_exit(127);
 	}
 	if (pid > 0) {
-		int st = 0;
-		for (int k = 0; k < 20; k++) {
-			if (waitpid(pid, &st, WNOHANG) != 0) break;
-			usleep(20000);
-		}
-		if (waitpid(pid, &st, WNOHANG) == 0) { kill(pid, SIGKILL); waitpid(pid, &st, 0); }
+		/* G186-D1: LVGL dongusunu bloklama (400 ms usleep yok); arka planda tarama baslar */
 		g_wt_tara_ms = mono_ms() | 1u;
 	}
 }
@@ -4900,30 +5041,40 @@ static void wtara_klv_duzen_uygula(void)
 	}
 }
 
+static int guvenilir_ag_hizli_kontrol(void)
+{
+	char b[512];
+	/* G186-D1: popen('kk-arac ag-guvenilir') yerine 0 ms dosya okumasi */
+	if (oku("/var/lib/kk-arac/guvenilir-aglar.conf", b, sizeof(b)) > 0 && b[0])
+		return 1;
+	if (oku("/var/lib/kk-arac/guvenilir-ag", b, sizeof(b)) > 0 && b[0])
+		return 1;
+	return 0;
+}
+
 static void wtara_guv_durum_oku(void)
 {
 	if (g_goruntu_modu) { g_wt_guv_acik = 1; return; }
-	char cmd[256], out[256] = "";
-	snprintf(cmd, sizeof(cmd), "%s ag-guvenilir 2>/dev/null", yol("KK_ARAC_BIN", "/usr/local/sbin/kk-arac"));
-	FILE *f = popen(cmd, "r");
-	if (f) {
-		if (fgets(out, sizeof(out), f))
-			g_wt_guv_acik = (strncmp(out, "AG_GUVENILIR|1|", 15) == 0);
-		pclose(f);
-	}
+	g_wt_guv_acik = guvenilir_ag_hizli_kontrol();
 }
 
 static void wtara_guv_btn_cb(lv_event_t *e)
 {
+	const char *bin = yol("KK_ARAC_BIN", "/usr/local/sbin/kk-arac");
+	const char *alt_arg;
+	pid_t pid;
+
 	(void)e;
 	if (!tap_ok() || g_goruntu_modu) return;
-	char cmd[256], out[256] = "";
-	snprintf(cmd, sizeof(cmd), "%s guvenilir-ag %s 2>/dev/null",
-		 yol("KK_ARAC_BIN", "/usr/local/sbin/kk-arac"),
-		 g_wt_guv_acik ? "sil" : "ekle");
-	FILE *f = popen(cmd, "r");
-	if (f) { (void)fgets(out, sizeof(out), f); pclose(f); }
-	wtara_guv_durum_oku();
+	alt_arg = g_wt_guv_acik ? "sil" : "ekle";
+	g_wt_guv_acik = !g_wt_guv_acik;
+	pid = fork();
+	if (pid == 0) {
+		int dn = open("/dev/null", O_RDWR);
+		if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+		execl(bin, "kk-arac", "guvenilir-ag", alt_arg, (char *)NULL);
+		_exit(127);
+	}
 	wtara_boya();
 	toast_goster(g_wt_guv_acik ? "Mevcut ağ güvenilir olarak işaretlendi" : "Güvenilir ağ işareti kaldırıldı");
 }
@@ -5969,56 +6120,6 @@ static void bt_liste_coz(const char *metin, struct bt_durum *d)
 	}
 }
 
-static int bt_komut_sync(const char *ak, const char *arg, char *out, size_t max_out, uint32_t timeout_ms)
-{
-	const char *arac = yol("KK_BT_ARAC", "/usr/local/sbin/kk-bt-yonet");
-	int pfd[2];
-
-	if (out && max_out) out[0] = '\0';
-	if (access(arac, X_OK) != 0)
-		return -1;
-	if (pipe(pfd) != 0)
-		return -1;
-	pid_t pid = fork();
-	if (pid < 0) {
-		close(pfd[0]); close(pfd[1]);
-		return -1;
-	}
-	if (pid == 0) {
-		dup2(pfd[1], 1);
-		int dn = open("/dev/null", O_RDWR);
-		if (dn >= 0) { dup2(dn, 0); dup2(dn, 2); if (dn > 2) close(dn); }
-		close(pfd[0]); close(pfd[1]);
-		if (arg)
-			execl(arac, "kk-bt-yonet", ak, arg, (char *)NULL);
-		else
-			execl(arac, "kk-bt-yonet", ak, (char *)NULL);
-		_exit(127);
-	}
-	close(pfd[1]);
-	size_t got = 0;
-	struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
-	uint32_t bas = mono_ms();
-	while (out && got + 1 < max_out && mono_ms() - bas < timeout_ms) {
-		int pr = poll(&pf, 1, 100);
-		if (pr <= 0) break;
-		ssize_t r = read(pfd[0], out + got, max_out - 1 - got);
-		if (r <= 0) break;
-		got += (size_t)r;
-	}
-	if (out && max_out) out[got] = '\0';
-	close(pfd[0]);
-	int st = 0;
-	for (int k = 0; k < 20; k++) {
-		if (waitpid(pid, &st, WNOHANG) != 0)
-			return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : -1;
-		usleep(25000);
-	}
-	kill(pid, SIGKILL);
-	waitpid(pid, &st, 0);
-	return -1;
-}
-
 static void bt_boya(void)
 {
 	const struct tema *t = &TM;
@@ -6106,12 +6207,17 @@ static void bt_ui_guncelle(void)
 
 static void bt_yenile(void)
 {
-	char b[512], l[1024];
+	char b[512];
 
-	if (bt_komut_sync("durum", NULL, b, sizeof(b), 1200u) == 0)
+	/* G186-D1: LVGL dongusunde senkron bt_komut_sync (2,4 sn blok) yerine 0 ms sysfs/dosya okumasi */
+	g_bt.hci0 = (access("/sys/class/bluetooth/hci0", F_OK) == 0) ? 1 : 0;
+	if (oku("/run/kk-bt/durum", b, sizeof(b)) > 0)
 		bt_durum_coz(b, &g_bt);
+	else
+		g_bt.etkin = g_bt.hci0;
 	if (g_bt.etkin || g_bt.hci0) {
-		if (bt_komut_sync("liste", NULL, l, sizeof(l), 1200u) == 0)
+		char l[1024];
+		if (oku("/run/kk-bt/liste", l, sizeof(l)) > 0)
 			bt_liste_coz(l, &g_bt);
 	} else {
 		g_bt.cihaz_say = 0;
@@ -6283,11 +6389,19 @@ static lv_obj_t *g_ar_det_kap, *g_ar_sol_kap, *g_ar_son_kap;
 static lv_obj_t *g_ar_bilgi_btn, *g_ar_bilgi_btn_et, *g_ar_bilgi_kap, *g_ar_bilgi_bas, *g_ar_bilgi_met, *g_ar_bilgi_kapa, *g_ar_bilgi_kapa_et;
 static lv_obj_t *g_ar_mod_kap, *g_ar_mod_bas, *g_ar_mod_scroll, *g_ar_mod_met, *g_ar_mod_buyuk, *g_ar_mod_kapa, *g_ar_mod_kapa_et;
 static lv_obj_t *g_ar_mod_btn[ARAC_MOD_BTN_N], *g_ar_mod_btn_et[ARAC_MOD_BTN_N];
-/* G183 E.4/E.5: Arka plan non-blocking Ag / Bluetooth taramasi (donma yok, kismi sonuc + iptal) */
+/* G183 E.4/E.5 + G186 D.1/D.3: Arka plan non-blocking Ag / Wi-Fi / Bluetooth taramasi */
 static pid_t g_ag_pid = -1;
 static int g_ag_fd = -1;
-static int g_ag_tip;		/* 0=yok, 1=ag-cihazlar, 2=ag-kontrol, 3=ag-internet, 4=ble-tara */
+static int g_ag_tip;		/* 0=yok, 1=ag-cihazlar, 2=ag-kontrol, 3=ag-internet, 4=ble-tara, 5=wifi-kesif, 6=ag-hiz */
 static uint32_t g_ag_bas_ms;
+static struct ar_sat_veri g_ar_ble_adli[ARAC_SAT_MAX];
+static int g_ar_ble_adli_n;
+static struct ar_sat_veri g_ar_ble_adsiz[ARAC_SAT_MAX];
+static int g_ar_ble_adsiz_n;
+static int g_ar_ble_adsiz_acik;
+static int g_ar_wf_top_n, g_ar_wf_bos24 = 6, g_ar_wf_bos5 = 36, g_ar_wf_uyari;
+static char g_ar_wf_bagli[192] = "Bağlı Wi-Fi bilgisi yok";
+static char g_ar_wf_kan24[96] = "1:0, 6:0, 11:0";
 static lv_timer_t *g_ag_t;
 static char g_ag_buf[4096];
 static size_t g_ag_blen;
@@ -7220,11 +7334,8 @@ static void arac_ag_durdur(int iptal_mesaj)
 	if (g_ag_pid > 0) {
 		int st = 0;
 		kill(g_ag_pid, SIGTERM);
-		usleep(40000);
-		if (waitpid(g_ag_pid, &st, WNOHANG) == 0) {
-			kill(g_ag_pid, SIGKILL);
-			waitpid(g_ag_pid, &st, 0);
-		}
+		/* G186-D1: LVGL dongusunu bloklama (usleep/blocking waitpid yok) */
+		(void)waitpid(g_ag_pid, &st, WNOHANG);
 		g_ag_pid = -1;
 	}
 	if (g_ag_tip != 0) {
@@ -7239,9 +7350,111 @@ static void arac_ag_durdur(int iptal_mesaj)
 	}
 }
 
+static void arac_ble_liste_kur(void)
+{
+	arac_sat_temizle();
+	for (int i = 0; i < g_ar_ble_adli_n && g_ar_sat_n < ARAC_SAT_MAX; i++)
+		g_ar_sat_v[g_ar_sat_n++] = g_ar_ble_adli[i];
+	if (g_ar_ble_adsiz_n > 0 && g_ar_sat_n < ARAC_SAT_MAX) {
+		struct ar_sat_veri *gr = &g_ar_sat_v[g_ar_sat_n++];
+		snprintf(gr->bas, sizeof(gr->bas), "%d adsız cihaz", g_ar_ble_adsiz_n);
+		snprintf(gr->alt, sizeof(gr->alt), "%s",
+			 g_ar_ble_adsiz_acik ? "Adsız BLE cihazlarını gizlemek için dokun"
+					     : "Adsız BLE cihazlarını göstermek için dokun");
+		snprintf(gr->ek_id, sizeof(gr->ek_id), "__ADSIZ_GRUP__");
+		snprintf(gr->rozet[0], sizeof(gr->rozet[0]), "%s", g_ar_ble_adsiz_acik ? "▾ Gizle" : "▸ Göster");
+		gr->rozet_ok[0] = 4;
+		gr->rozet_n = 1;
+		if (g_ar_ble_adsiz_acik) {
+			for (int i = 0; i < g_ar_ble_adsiz_n && g_ar_sat_n < ARAC_SAT_MAX; i++)
+				g_ar_sat_v[g_ar_sat_n++] = g_ar_ble_adsiz[i];
+		}
+	}
+	if (g_ar_sat_n > 0)
+		g_ar_bos_var = 0;
+}
+
 static void arac_ag_satir_isle(char *sat)
 {
-	if (!sat || !*sat || g_ar_sat_n >= ARAC_SAT_MAX)
+	if (!sat || !*sat)
+		return;
+	if (strncmp(sat, "WIFI_BAGLI|", 11) == 0) {
+		char *a = sat + 11, *b = strchr(a, '|');
+		char *c = b ? strchr(b + 1, '|') : NULL;
+		char *d = c ? strchr(c + 1, '|') : NULL;
+		char *e = d ? strchr(d + 1, '|') : NULL;
+		if (b && c && d && e) {
+			*b = *c = *d = *e = 0;
+			snprintf(g_ar_wf_bagli, sizeof(g_ar_wf_bagli),
+				 "Bağlı: Kanal %s (%s) · %s · %s dBm · %s", a, b + 1, c + 1, d + 1, e + 1);
+		}
+		return;
+	}
+	if (strncmp(sat, "WIFI_OZET|", 10) == 0) {
+		sscanf(sat + 10, "%d|%d|%d|%d", &g_ar_wf_top_n, &g_ar_wf_bos24, &g_ar_wf_bos5, &g_ar_wf_uyari);
+		return;
+	}
+	if (strncmp(sat, "WIFI_KANAL24|", 13) == 0) {
+		snprintf(g_ar_wf_kan24, sizeof(g_ar_wf_kan24), "%.88s", sat + 13);
+		return;
+	}
+	if (strncmp(sat, "WIFI|", 5) == 0 && g_ar_sat_n < ARAC_SAT_MAX) {
+		char *f[7]; int fn = 0; char *q = sat + 5;
+		while (fn < 7) {
+			f[fn++] = q;
+			char *bar = strchr(q, '|');
+			if (!bar) break;
+			*bar = 0; q = bar + 1;
+		}
+		if (fn >= 5) {
+			int dbm = (int)strtol(f[3], NULL, 10);
+			struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
+			snprintf(sv->bas, sizeof(sv->bas), "%s", f[0]);
+			snprintf(sv->ek_id, sizeof(sv->ek_id), "%s", f[0]);
+			snprintf(sv->alt, sizeof(sv->alt), "Kanal %s · %s · %s", f[1], f[2], f[4]);
+			sv->sinyal = ar_dbm_kademe(dbm);
+			sv->kilit = (strstr(f[4], "WPA") || strstr(f[4], "WEP") || strstr(f[4], "RSN")) ? 1 : 0;
+			if (fn >= 6 && f[5][0]) {
+				snprintf(sv->rozet[0], sizeof(sv->rozet[0]), "⚠ %.20s", f[5]);
+				sv->rozet_ok[0] = strstr(f[5], "Farkli") ? 0 : 2;
+				sv->rozet_n = 1;
+			}
+			g_ar_bos_var = 0;
+		}
+		return;
+	}
+	if (strncmp(sat, "BLE|", 4) == 0) {
+		char *f[7]; int fn = 0; char *q = sat + 4;
+		while (fn < 7) {
+			f[fn++] = q;
+			char *bar = strchr(q, '|');
+			if (!bar) break;
+			*bar = 0; q = bar + 1;
+		}
+		if (fn >= 2) {
+			int dbm = (int)strtol(f[1], NULL, 10);
+			int adsiz = (fn >= 6 && strcmp(f[5], "ADSIZ") == 0);
+			struct ar_sat_veri sv;
+			memset(&sv, 0, sizeof(sv));
+			snprintf(sv.bas, sizeof(sv.bas), "%s", f[0]);
+			if (fn >= 5) {
+				snprintf(sv.alt, sizeof(sv.alt), "%s · %s · ID %s",
+					 f[2], strcmp(f[3], "-") ? f[3] : "Genel", f[4]);
+				snprintf(sv.ek_id, sizeof(sv.ek_id), "%s", f[4]);
+			}
+			sv.sinyal = (dbm < 0 && dbm > -120) ? ar_dbm_kademe(dbm) : 1;
+			if (adsiz) {
+				if (g_ar_ble_adsiz_n < ARAC_SAT_MAX)
+					g_ar_ble_adsiz[g_ar_ble_adsiz_n++] = sv;
+			} else {
+				if (g_ar_ble_adli_n < ARAC_SAT_MAX)
+					g_ar_ble_adli[g_ar_ble_adli_n++] = sv;
+			}
+			arac_ble_liste_kur();
+		}
+		return;
+	}
+	if (g_ar_sat_n >= ARAC_SAT_MAX)
 		return;
 	if (strncmp(sat, "CIHAZ|", 6) == 0) {
 		char *f[5]; int fn = 0; char *q = sat + 6;
@@ -7309,28 +7522,10 @@ static void arac_ag_satir_isle(char *sat)
 		sv->rozet_ok[0] = ok ? 1 : 4;
 		sv->rozet_n = 1;
 		g_ar_bos_var = 0;
-	} else if (strncmp(sat, "BLE|", 4) == 0) {
-		char *f[6]; int fn = 0; char *q = sat + 4;
-		while (fn < 6) {
-			f[fn++] = q;
-			char *bar = strchr(q, '|');
-			if (!bar) break;
-			*bar = 0; q = bar + 1;
-		}
-		if (fn >= 2) {
-			int dbm = (int)strtol(f[1], NULL, 10);
-			struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
-			snprintf(sv->bas, sizeof(sv->bas), "%s", f[0]);
-			if (fn >= 5) {
-				snprintf(sv->alt, sizeof(sv->alt), "%s · %s · ID %s",
-					 f[2], strcmp(f[3], "-") ? f[3] : "Genel", f[4]);
-				snprintf(sv->ek_id, sizeof(sv->ek_id), "%s", f[4]);
-			}
-			sv->sinyal = (dbm < 0 && dbm > -120) ? ar_dbm_kademe(dbm) : 1;
-			g_ar_bos_var = 0;
-		}
 	}
 }
+
+static void arac_ag_baslat(int tip, const char *arg, const char *bas_durum);
 
 static void arac_ag_tik_cb(lv_timer_t *tm)
 {
@@ -7405,19 +7600,43 @@ static void arac_ag_tik_cb(lv_timer_t *tm)
 			snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
 				 "%d makine kontrol edildi · ayrıntı için dokun", g_ar_sat_n);
 		} else if (tip == 3) {
-			char r2[256] = "";
-			arac_komut_calistir("ag-hiz", r2, sizeof(r2));
-			r2[strcspn(r2, "\r\n")] = 0;
-			if (r2[0]) arac_ag_satir_isle(r2);
+			/* G186-D1: ag-hiz senkron popen yerine arka plan zinciri (tip=6) */
+			arac_ag_baslat(6, "ag-hiz", "Ana makine bağlantısı ölçülüyor…");
+			return;
+		} else if (tip == 6) {
 			snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "İnternet ve ana makine erişim kontrolü tamamlandı");
 		} else if (tip == 4) {
-			if (g_ar_sat_n > 0) {
-				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "%d Bluetooth cihazı · bulmak için dokun", g_ar_sat_n);
+			arac_ble_liste_kur();
+			if (g_ar_ble_adli_n + g_ar_ble_adsiz_n > 0) {
+				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
+					 "%d adlı · %d adsız Bluetooth cihazı",
+					 g_ar_ble_adli_n, g_ar_ble_adsiz_n);
 			} else {
 				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "Bluetooth cihazı bulunamadı");
 				g_ar_bos_var = 1;
 				snprintf(g_ar_bos_y1, sizeof(g_ar_bos_y1), "Yakında Bluetooth cihazı yok");
-				snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2), "Bluetooth açık değilse Ayarlar'dan açabilirsin.");
+				snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2), "Bluetooth otomatik açıldı; çevrede görünür cihaz yok.");
+			}
+		} else if (tip == 5) {
+			snprintf(g_ar_wifi_ayrinti, sizeof(g_ar_wifi_ayrinti),
+				 "%s\n\n2,4 GHz kanal doluluğu: %s\n"
+				 "En boş 2,4 GHz: Kanal %d · 5 GHz: Kanal %d\n"
+				 "Kanal önerisi: 2,4 GHz için Kanal %d.",
+				 g_ar_wf_bagli, g_ar_wf_kan24, g_ar_wf_bos24, g_ar_wf_bos5, g_ar_wf_bos24);
+			if (g_ar_sat_n > 0) {
+				if (g_ar_wf_uyari > 0)
+					snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
+						 "%d ağ · en boş kanal %d · %d uyarı",
+						 g_ar_wf_top_n ? g_ar_wf_top_n : g_ar_sat_n, g_ar_wf_bos24, g_ar_wf_uyari);
+				else
+					snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
+						 "%d ağ · en boş kanal %d (2,4 GHz)",
+						 g_ar_wf_top_n ? g_ar_wf_top_n : g_ar_sat_n, g_ar_wf_bos24);
+			} else {
+				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "Ağ bulunamadı");
+				g_ar_bos_var = 1;
+				snprintf(g_ar_bos_y1, sizeof(g_ar_bos_y1), "Henüz Wi-Fi ağı listelenmedi");
+				snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2), "Çevredeki ağları görmek için Wi-Fi Tara'ya dokun.");
 			}
 		}
 		arac_boya();
@@ -7427,8 +7646,11 @@ static void arac_ag_tik_cb(lv_timer_t *tm)
 	{
 		const char *ad = (g_ag_tip == 1) ? "Ağ taranıyor" :
 				 (g_ag_tip == 2) ? "Makineler yoklanıyor" :
-				 (g_ag_tip == 3) ? "İnternet test ediliyor" : "Bluetooth taranıyor";
-		snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "%s… %d bulundu (%u sn)", ad, g_ar_sat_n, gec_sn);
+				 (g_ag_tip == 3) ? "İnternet test ediliyor" :
+				 (g_ag_tip == 5) ? "Wi-Fi taranıyor" :
+				 (g_ag_tip == 6) ? "Ana makine ölçülüyor" : "Bluetooth taranıyor";
+		int top_bul = (g_ag_tip == 4) ? (g_ar_ble_adli_n + g_ar_ble_adsiz_n) : g_ar_sat_n;
+		snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "%s… %d bulundu (%u sn)", ad, top_bul, gec_sn);
 		if (degisti || (gec_sn > 0))
 			arac_boya();
 	}
@@ -7440,8 +7662,19 @@ static void arac_ag_baslat(int tip, const char *arg, const char *bas_durum)
 	const char *bin = yol("KK_ARAC_BIN", "/usr/local/sbin/kk-arac");
 
 	arac_ag_durdur(0);
-	arac_sat_temizle();
-	g_ar_bos_var = 0;
+	if (tip != 6) {	/* tip=6 ag-internet satirlarinin altina ekler */
+		arac_sat_temizle();
+		g_ar_bos_var = 0;
+	}
+	if (tip == 4) {
+		g_ar_ble_adli_n = 0;
+		g_ar_ble_adsiz_n = 0;
+		g_ar_ble_adsiz_acik = 0;
+	} else if (tip == 5) {
+		g_ar_wf_top_n = 0; g_ar_wf_bos24 = 6; g_ar_wf_bos5 = 36; g_ar_wf_uyari = 0;
+		snprintf(g_ar_wf_bagli, sizeof(g_ar_wf_bagli), "Bağlı Wi-Fi bilgisi yok");
+		snprintf(g_ar_wf_kan24, sizeof(g_ar_wf_kan24), "1:0, 6:0, 11:0");
+	}
 	if (pipe(pfd) != 0)
 		return;
 	pid_t pid = fork();
@@ -7451,7 +7684,10 @@ static void arac_ag_baslat(int tip, const char *arg, const char *bas_durum)
 		int dn = open("/dev/null", O_RDWR);
 		if (dn >= 0) { dup2(dn, 0); dup2(dn, 2); if (dn > 2) close(dn); }
 		close(pfd[0]); close(pfd[1]);
-		execl(bin, "kk-arac", arg, (char *)NULL);
+		if (tip == 5 && arg && strchr(arg, ' '))
+			execl(bin, "kk-arac", "wifi-kesif", "--pasif", (char *)NULL);
+		else
+			execl(bin, "kk-arac", arg, (char *)NULL);
 		_exit(127);
 	}
 	close(pfd[1]);
@@ -7536,73 +7772,10 @@ static void arac_sekme_yenile(int aksiyon)
 					 "5 GHz en boş öneri: Kanal 36\n\n"
 					 "Kanal önerisi: 2,4 GHz için Kanal 6'yı seç.");
 			} else {
-				char bagli_y[192] = "Bağlı Wi-Fi bilgisi yok", kan24_y[96] = "1:0, 6:0, 11:0";
-				int bos24 = 6, bos5 = 36, uyari_say = 0, top_n = 0;
-				arac_komut_calistir(aksiyon ? "wifi-kesif" : "wifi-kesif --pasif", raw, sizeof(raw));
-				char *p = raw;
-				while (*p) {
-					char *nl = strchr(p, '\n'); if (nl) *nl = 0;
-					if (strncmp(p, "WIFI_BAGLI|", 11) == 0) {
-						char *a = p + 11, *b = strchr(a, '|');
-						char *c = b ? strchr(b + 1, '|') : NULL;
-						char *d = c ? strchr(c + 1, '|') : NULL;
-						char *e = d ? strchr(d + 1, '|') : NULL;
-						if (b && c && d && e) {
-							*b = *c = *d = *e = 0;
-							snprintf(bagli_y, sizeof(bagli_y),
-								 "Bağlı: Kanal %s (%s) · %s · %s dBm · %s",
-								 a, b + 1, c + 1, d + 1, e + 1);
-						}
-					} else if (strncmp(p, "WIFI_OZET|", 10) == 0) {
-						sscanf(p + 10, "%d|%d|%d|%d", &top_n, &bos24, &bos5, &uyari_say);
-					} else if (strncmp(p, "WIFI_KANAL24|", 13) == 0) {
-						snprintf(kan24_y, sizeof(kan24_y), "%.88s", p + 13);
-					} else if (strncmp(p, "WIFI|", 5) == 0 && g_ar_sat_n < ARAC_SAT_MAX) {
-						char *f[7]; int fn = 0; char *q = p + 5;
-						while (fn < 7) {
-							f[fn++] = q;
-							char *bar = strchr(q, '|');
-							if (!bar) break;
-							*bar = 0; q = bar + 1;
-						}
-						if (fn >= 5) {
-							int dbm = (int)strtol(f[3], NULL, 10);
-							struct ar_sat_veri *sv = &g_ar_sat_v[g_ar_sat_n++];
-							snprintf(sv->bas, sizeof(sv->bas), "%s", f[0]);
-							snprintf(sv->ek_id, sizeof(sv->ek_id), "%s", f[0]);
-							snprintf(sv->alt, sizeof(sv->alt), "Kanal %s · %s · %s", f[1], f[2], f[4]);
-							sv->sinyal = ar_dbm_kademe(dbm);
-							sv->kilit = (strstr(f[4], "WPA") || strstr(f[4], "WEP") || strstr(f[4], "RSN")) ? 1 : 0;
-							if (fn >= 6 && f[5][0]) {
-								snprintf(sv->rozet[0], sizeof(sv->rozet[0]), "⚠ %.20s", f[5]);
-								sv->rozet_ok[0] = strstr(f[5], "Farkli") ? 0 : 2;
-								sv->rozet_n = 1;
-							}
-						}
-					}
-					if (!nl) break;
-					p = nl + 1;
-				}
-				snprintf(g_ar_wifi_ayrinti, sizeof(g_ar_wifi_ayrinti),
-					 "%s\n\n2,4 GHz kanal doluluğu: %s\n"
-					 "En boş 2,4 GHz: Kanal %d · 5 GHz: Kanal %d\n"
-					 "Kanal önerisi: 2,4 GHz için Kanal %d.",
-					 bagli_y, kan24_y, bos24, bos5, bos24);
-				if (g_ar_sat_n > 0) {
-					if (uyari_say > 0)
-						snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
-							 "%d ağ · en boş kanal %d · %d uyarı",
-							 top_n ? top_n : g_ar_sat_n, bos24, uyari_say);
-					else
-						snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
-							 "%d ağ · en boş kanal %d (2,4 GHz)",
-							 top_n ? top_n : g_ar_sat_n, bos24);
-				} else {
-					snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "Ağ bulunamadı");
-					g_ar_bos_var = 1;
-					snprintf(g_ar_bos_y1, sizeof(g_ar_bos_y1), "Henüz Wi-Fi ağı listelenmedi");
-					snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2), "Çevredeki ağları görmek için Wi-Fi Tara'ya dokun.");
-				}
+				/* G186-D1: Wi-Fi kesif arka plan borusundan (LVGL donmaz) */
+				arac_ag_baslat(5, aksiyon ? "wifi-kesif" : "wifi-kesif --pasif",
+					       aksiyon ? "Wi-Fi ağları taranıyor…" : "Wi-Fi listesi okunuyor…");
+				return;
 			}
 		} else {		/* Bluetooth (BLE) v3 */
 			if (g_goruntu_modu) {
@@ -7619,12 +7792,12 @@ static void arac_sekme_yenile(int aksiyon)
 				}
 				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "3 Bluetooth cihazı · bulmak için dokun");
 			} else if (!aksiyon) {
-				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "Bluetooth pasif dinlemeye hazır");
+				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "Bluetooth taramaya hazır (kapalıysa otomatik açar)");
 				g_ar_bos_var = 1;
 				snprintf(g_ar_bos_y1, sizeof(g_ar_bos_y1), "Çevredeki Bluetooth cihazlarını tara");
-				snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2), "Geçmiş tutulmaz; dokunarak canlı bulucu veya ad verme açılır.");
+				snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2), "Adlı cihazlar üstte, adsız BLE cihazları kapalı grupta listelenir.");
 			} else {
-				arac_ag_baslat(4, "ble-tara", "Bluetooth taranıyor… (0 bulundu)");
+				arac_ag_baslat(4, "ble-tara", "Bluetooth açılıyor ve taranıyor…");
 				return;
 			}
 		}
@@ -7660,29 +7833,10 @@ static void arac_sekme_yenile(int aksiyon)
 				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "Güvenilir ağ · 4 cihaz · ayrıntı için dokun");
 			}
 		} else {
-			/* Once guvenilir ag durumunu oku */
-			char graw[256] = "", wip[32] = "-", gw[32] = "-";
-			int ts_var = 0;
-			arac_komut_calistir("ag-guvenilir", graw, sizeof(graw));
-			if (strncmp(graw, "AG_GUVENILIR|", 13) == 0) {
-				char *f[5]; int fn = 0; char *q = graw + 13;
-				while (fn < 5) {
-					f[fn++] = q;
-					char *bar = strchr(q, '|');
-					if (!bar) break;
-					*bar = 0; q = bar + 1;
-				}
-				if (fn >= 4) {
-					g_ar_ag_guvenilir = (int)strtol(f[0], NULL, 10);
-					snprintf(wip, sizeof(wip), "%.30s", f[1]);
-					snprintf(gw, sizeof(gw), "%.30s", f[2]);
-					ts_var = (int)strtol(f[3], NULL, 10);
-				}
-			}
-			(void)ts_var;
+			/* G186-D1: 0 ms yerel guvenilir-ag kontrolu (senkron popen yok!) */
+			g_ar_ag_guvenilir = guvenilir_ag_hizli_kontrol();
 			if (!g_ar_ag_guvenilir && (aksiyon == 0 || aksiyon == 1)) {
-				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
-					 "Güvenilir ağ dışı · IP %s · ağ geçidi %s", wip, gw);
+				snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi), "Güvenilir ağ dışı");
 				g_ar_bos_var = 1;
 				snprintf(g_ar_bos_y1, sizeof(g_ar_bos_y1), "Etkin ağ taraması bu ağda kapalı");
 				snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2),
@@ -7691,7 +7845,7 @@ static void arac_sekme_yenile(int aksiyon)
 				g_ar_ag_gorunum = 0;
 				if (aksiyon == 0) {
 					snprintf(g_ar_durum_yazi, sizeof(g_ar_durum_yazi),
-						 "Güvenilir ağ · IP %s · taramaya hazır", wip);
+						 "Güvenilir ağ · taramaya hazır");
 					g_ar_bos_var = 1;
 					snprintf(g_ar_bos_y1, sizeof(g_ar_bos_y1), "Ağdaki cihazları keşfet");
 					snprintf(g_ar_bos_y2, sizeof(g_ar_bos_y2),
@@ -8506,8 +8660,13 @@ static void arac_sat_cb(lv_event_t *e)
 		g_ar_hid_sec = i;
 		arac_sekme_yenile(0);
 	} else if (g_ar_sek == 1) {
-		if (g_ar_sat_v[i].ek_id[0])
+		if (!strcmp(g_ar_sat_v[i].ek_id, "__ADSIZ_GRUP__")) {
+			g_ar_ble_adsiz_acik = !g_ar_ble_adsiz_acik;
+			arac_ble_liste_kur();
+			arac_boya();
+		} else if (g_ar_sat_v[i].ek_id[0]) {
 			arac_bulucu_ac(g_ar_cevre_alt, g_ar_sat_v[i].ek_id, g_ar_sat_v[i].bas);
+		}
 	} else if (g_ar_sek == 2) {
 		if (g_ar_sat_v[i].ek_id[0] && strcmp(g_ar_sat_v[i].ek_id, "127.0.0.1") != 0)
 			arac_ag_detay_ac(g_ar_sat_v[i].ek_id, g_ar_sat_v[i].bas);
@@ -8726,6 +8885,7 @@ static void arac_sayfa_kur(int W)
 
 	g_ar_ana_btn = kutu(g_ar_sol_kap, KART_W, 94, 0, 28);
 	lv_obj_add_flag(g_ar_ana_btn, LV_OBJ_FLAG_CLICKABLE);
+	lv_obj_set_style_opa(g_ar_ana_btn, LV_OPA_80, LV_STATE_PRESSED);
 	lv_obj_add_event_cb(g_ar_ana_btn, arac_ana_btn_cb, LV_EVENT_CLICKED, NULL);
 	g_ar_ana_btn_et = etiket(g_ar_ana_btn, f_k30, 0, "");
 	lv_obj_center(g_ar_ana_btn_et);
@@ -8733,6 +8893,7 @@ static void arac_sayfa_kur(int W)
 	for (i = 0; i < 2; i++) {
 		g_ar_ik_btn[i] = kutu(g_ar_sol_kap, 320, 72, 0, 22);
 		lv_obj_add_flag(g_ar_ik_btn[i], LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
+		lv_obj_set_style_opa(g_ar_ik_btn[i], LV_OPA_80, LV_STATE_PRESSED);
 		lv_obj_add_event_cb(g_ar_ik_btn[i], arac_ik_btn_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 		g_ar_ik_et[i] = etiket(g_ar_ik_btn[i], f_28, 0, "");
 		lv_obj_center(g_ar_ik_et[i]);
@@ -9206,9 +9367,21 @@ static void modem_boya(void)
 		snprintf(bas, sizeof(bas), "SIM takılı değil");
 		snprintf(alt, sizeof(alt), "SIM kart algılanmadı · Yalnız yerel AP açabilirsin");
 		snprintf(kart_alt, sizeof(kart_alt), "SIM yok");
+	} else if (!strcmp(g_md.durum, "ONARILIYOR")) {
+		snprintf(bas, sizeof(bas), "Kendini onarıyor…");
+		snprintf(alt, sizeof(alt), "Modem açılışı başarısız · temiz yeniden başlatma yapılıyor");
+		snprintf(kart_alt, sizeof(kart_alt), "Onarılıyor…");
+	} else if (!strcmp(g_md.durum, "ONARIM_DURDU")) {
+		snprintf(bas, sizeof(bas), "Modem onarımı durdu");
+		snprintf(alt, sizeof(alt), "Saatte en çok 1 otomatik onarım · elle yeniden dene");
+		snprintf(kart_alt, sizeof(kart_alt), "Onarım durdu");
+	} else if (!strcmp(g_md.durum, "VERI_YOK")) {
+		snprintf(bas, sizeof(bas), "4G veri doğrulanamadı");
+		snprintf(alt, sizeof(alt), "rmnet0 üzerinden internet erişimi kurulamadı");
+		snprintf(kart_alt, sizeof(kart_alt), "Veri yok");
 	} else if (!strcmp(g_md.durum, "ZAMAN_ASIMI")) {
 		snprintf(bas, sizeof(bas), "Zaman aşımı · Kapatıldı");
-		snprintf(alt, sizeof(alt), "Modem 120 sn içinde hazır olamadı ve güvenle kapatıldı");
+		snprintf(alt, sizeof(alt), "Modem süre içinde hazır olamadı ve güvenle kapatıldı");
 		snprintf(kart_alt, sizeof(kart_alt), "Zaman aşımı");
 	} else if (!strcmp(g_md.durum, "KAYIT_YOK")) {
 		snprintf(bas, sizeof(bas), "Şebeke kaydı yok");
@@ -10707,7 +10880,9 @@ static void makro_boya(void)
 	yazi_renk(g_mk_durum, (g_hid_hata[0] || g_ub_hata[0]) ? USB_HATA_RENK : (acik ? t->vurgu : t->sayfa_alt));
 	for (i = 0; i < MAKRO_SAYFA_BOY; i++) {
 		int idx = g_mk_sayfa * MAKRO_SAYFA_BOY + i;
-		int sonuk_medya = (idx < g_mk_n && wink && g_mk[idx].medya);
+		int kbd_ok = 1, mouse_ok = 1, tcp_ok = 1;
+		if (wink) wink_uibc_yetenek_oku(&kbd_ok, &mouse_ok, &tcp_ok);
+		int sonuk_medya = (idx < g_mk_n && wink && g_mk[idx].medya && (!kbd_ok || !tcp_ok));
 		int ok = idx < g_mk_n && g_mk[idx].gecerli && acik && !sonuk_medya;
 
 		lv_obj_set_style_bg_color(g_mk_btn[i], lv_color_hex(ok ? t->panel : t->seg_kapali), 0);
@@ -10777,9 +10952,18 @@ static void makro_ui(void)
 		snprintf(b, sizeof(b), "Gönderim kapalı · %d düğme yüklü", g_mk_n);
 	else if (g_hid_son[0])
 		snprintf(b, sizeof(b), "Son: %s", g_hid_son);
-	else if (wink)
-		snprintf(b, sizeof(b), "Hazır · Hedef Win+K (medya kapalı)");
-	else
+	else if (wink) {
+		int kbd_ok = 1, mouse_ok = 1, tcp_ok = 1;
+		wink_uibc_yetenek_oku(&kbd_ok, &mouse_ok, &tcp_ok);
+		if (!tcp_ok)
+			snprintf(b, sizeof(b), "Hedef Win+K · UIBC kapalı (Ayarlar > Kablosuz ekran)");
+		else if (!mouse_ok && !kbd_ok)
+			snprintf(b, sizeof(b), "Hedef Win+K · kaynak HIDC klavye/fare desteklemiyor");
+		else if (!mouse_ok)
+			snprintf(b, sizeof(b), "Hazır · Win+K (klavye+medya açık; fare desteklenmiyor)");
+		else
+			snprintf(b, sizeof(b), "Hazır · Hedef Win+K (klavye, medya ve fare etkin)");
+	} else
 		snprintf(b, sizeof(b), "Hazır · %s", g_ud.hid ? "USB HID bağlı" : "USB HID açılmalı");
 	yazi_if(g_mk_durum, b);
 	for (i = 0; i < MAKRO_SAYFA_BOY; i++) {
@@ -10789,8 +10973,6 @@ static void makro_ui(void)
 			yazi_if(g_mk_btn_ad[i], g_mk[idx].ad);
 			if (!g_mk[idx].gecerli)
 				yazi_if(g_mk_btn_alt[i], "geçersiz");
-			else if (wink && g_mk[idx].medya)
-				yazi_if(g_mk_btn_alt[i], "USB HID gerekir");
 			else {
 				makro_tus_ipucu(g_mk[idx].dizi, ip, sizeof(ip));
 				yazi_if(g_mk_btn_alt[i], ip);
@@ -10893,8 +11075,18 @@ static void makro_dugme_cb(lv_event_t *e)
 		return;
 	}
 	if (makro_hedef_wink()) {
-		if (g_mk[i].medya) {
-			toast_goster("Medya tuşları Win+K'da desteklenmez");
+		int kbd_ok = 1, mouse_ok = 1, tcp_ok = 1;
+		wink_uibc_yetenek_oku(&kbd_ok, &mouse_ok, &tcp_ok);
+		if (!tcp_ok) {
+			toast_goster("Win+K UIBC bağlantısı kapalı");
+			snprintf(g_hid_hata, sizeof(g_hid_hata), "Win+K UIBC kapalı");
+			makro_ui();
+			return;
+		}
+		if (g_mk[i].medya && !kbd_ok) {
+			toast_goster("Bu Win+K kaynağı HIDC Medya/Klavye desteklemiyor");
+			snprintf(g_hid_hata, sizeof(g_hid_hata), "Kaynak HIDC Medya desteklemiyor");
+			makro_ui();
 			return;
 		}
 		if (makro_uibc_gonder(g_mk[i].dizi) == 0) {
@@ -12355,8 +12547,14 @@ static void pil_sayfa_yenile(void)
 			else
 				snprintf(cip_s, sizeof(cip_s), "—");
 			snprintf(fc_y, sizeof(fc_y),
-				 "VBUS: %s · Giriş: %d mA · ibat: %d mA\nPil: %s · Şarj yongası: %s",
-				 vb_s, g_fcp.iin_ma, g_fcp.ibat_ma, pil_s, cip_s);
+				 "VBUS: %s · Giriş: %d mA · ibat: %d mA\nPil: %s · Şarj yongası: %s%s",
+				 vb_s, g_fcp.iin_ma, g_fcp.ibat_ma, pil_s, cip_s,
+				 g_fcp.v_dinlenik_mv > 0 ? "" : "");
+			if (g_fcp.v_dinlenik_mv > 0)
+				snprintf(fc_y, sizeof(fc_y),
+					 "VBUS: %s · Giriş: %d mA · Vdin: %d,%02d V (R=%d mΩ)\nPil: %s · Şarj yongası: %s",
+					 vb_s, g_fcp.iin_ma, g_fcp.v_dinlenik_mv / 1000,
+					 (g_fcp.v_dinlenik_mv % 1000) / 10, g_fcp.r_mohm, pil_s, cip_s);
 			yazi_if(g_fcp_canli, fc_y);
 		} else {
 			yazi_if(g_fcp_canli, "VBUS: — · Giriş: — · ibat: —\nPil: — · Şarj yongası: —");
@@ -13754,6 +13952,8 @@ static void bildirim_yenile(void)
 	g.wifi_yok = !g_w.bagli;
 	g.gecit_yok = (g_gsn == 0 && g_w.bagli) ? gecit_yok_oku() : 0;
 	g.sdio_dustu = g_w.sdio.var && g_w.sdio.dustu;
+	snprintf(g.sdio_neden, sizeof(g.sdio_neden), "%s", g_w.sdio.neden);
+	g.tx_engel = g_w.sdio.tx_engel;
 	g.pil_var = g_p.var;
 	g.yuzde = g_p.yuzde;
 	g.gsn = g_gsn;
@@ -14726,14 +14926,18 @@ static int dene(void)
 		DENE(!sdio_uyari_metin(&sd, ust, sizeof(ust), alt, sizeof(alt)), "sdio uyari: dosya yok yok");
 		sdio_ayrisitir("kip=0 dustu=1 sayi=1\n", &sd);
 		DENE(sdio_uyari_metin(&sd, ust, sizeof(ust), alt, sizeof(alt)) && !strcmp(ust, "Wi-Fi yavaş kipte (SDIO güvenli kip)") &&
-			     !strcmp(alt, "24 sa sonra yeniden denenecek."),
+			     !strcmp(alt, "Sonraki açılışta tam hız denenecek."),
 		     "sdio uyari: sayi=1 metni");
 		sdio_ayrisitir("kip=0 dustu=1 sayi=2\n", &sd);
 		DENE(sdio_uyari_metin(&sd, ust, sizeof(ust), alt, sizeof(alt)) && !strcmp(alt, "Kalıcı; elle düzeltme gerekir."),
 		     "sdio uyari: sayi=2 metni");
-		sdio_ayrisitir("kip=0 dustu=1 sayi=0\n", &sd);
-		DENE(sdio_uyari_metin(&sd, ust, sizeof(ust), alt, sizeof(alt)) && !strcmp(alt, "24 sa sonra yeniden denenecek."),
-		     "sdio uyari: sayi=0 + dustu=1 -> yeniden denenecek metni");
+		sdio_ayrisitir("kip=0 dustu=1 sayi=0 neden=sdio-crc\n", &sd);
+		DENE(sdio_uyari_metin(&sd, ust, sizeof(ust), alt, sizeof(alt)) && strstr(alt, "sdio-crc") != NULL,
+		     "sdio uyari: neden=sdio-crc metni");
+		memset(&sd, 0, sizeof(sd));
+		sd.tx_engel = 3;
+		DENE(sdio_uyari_metin(&sd, ust, sizeof(ust), alt, sizeof(alt)) && !strcmp(ust, "Wi-Fi: 3 komut engellendi"),
+		     "sdio uyari: tx_engel=3");
 		/* Sistem metnine uyari girer / girmez */
 		memset(&si, 0, sizeof(si));
 		sdio_ayrisitir("kip=0 dustu=1 sayi=2\n", &si.sdio);
@@ -15551,8 +15755,9 @@ static void goruntu_ppm_yaz(const char *yol_p, int yon)
 	fclose(f);
 }
 
-/* G183-E2: Otomatik LVGL kardes oge kutusu cakisma denetleyicisi */
+/* G183-E2 + G186-D2: Otomatik LVGL cakisma + yazi kirpilmasi denetleyicisi */
 static int g_cakisma_say;
+static int g_kirpma_say;
 
 static int cakisma_yoksay(lv_obj_t *o)
 {
@@ -15566,6 +15771,38 @@ static int cakisma_yoksay(lv_obj_t *o)
 	if (o == g_tp_onay || o == g_ub_onay)
 		return 1;
 	return 0;
+}
+
+static void kirpma_denetle(lv_obj_t *c, lv_obj_t *ata, const char *ekran)
+{
+	const char *txt;
+	const lv_font_t *fnt;
+	lv_area_t ca, pa;
+	int32_t lh, ch, ph;
+
+	if (!c || !ata || !lv_obj_check_type(c, &lv_label_class))
+		return;
+	txt = lv_label_get_text(c);
+	if (!txt || !txt[0])
+		return;
+	/* Uzun metinli kaydirilabilir kutulari haric tut (bilincli scroll) */
+	if (lv_obj_has_flag(ata, LV_OBJ_FLAG_SCROLLABLE) && (lv_obj_get_scroll_dir(ata) & LV_DIR_VER))
+		return;
+	fnt = lv_obj_get_style_text_font(c, LV_PART_MAIN);
+	if (!fnt)
+		return;
+	lh = lv_font_get_line_height(fnt);
+	lv_obj_get_coords(c, &ca);
+	lv_obj_get_coords(ata, &pa);
+	ch = ca.y2 - ca.y1 + 1;
+	ph = pa.y2 - pa.y1 + 1;
+	if ((ch > 0 && ch + 3 < lh) || (ph > 0 && ph + 2 < lh) ||
+	    (ca.y2 > pa.y2 + 3) || (ca.y1 < pa.y1 - 3)) {
+		g_kirpma_say++;
+		printf("KIRPMA_HATA ekran=%s metin=\"%.32s\" ch=%d ph=%d lh=%d cy=(%d..%d) py=(%d..%d)\n",
+		       ekran, txt, (int)ch, (int)ph, (int)lh,
+		       (int)ca.y1, (int)ca.y2, (int)pa.y1, (int)pa.y2);
+	}
 }
 
 static void cakisma_agac_tara(lv_obj_t *ata, const char *ekran)
@@ -15586,6 +15823,7 @@ static void cakisma_agac_tara(lv_obj_t *ata, const char *ekran)
 			lv_obj_get_coords(c, &a);
 			if (a.x2 - a.x1 >= 8 && a.y2 - a.y1 >= 8)
 				ar[vn++] = a;
+			kirpma_denetle(c, ata, ekran);
 		}
 		cakisma_agac_tara(c, ekran);
 	}
@@ -15627,6 +15865,7 @@ static void goruntu_cek(const char *dizin)
 	mkdir(dizin, 0755);
 	g_goruntu_modu = 1;
 	g_cakisma_say = 0;
+	g_kirpma_say = 0;
 	/* Maskeli ornek durum verisi (hicbir gercek SSID/MAC/IP/seri yok!) */
 	g_p.var = 1; g_p.yuzde = 74; g_p.mv = 3920; g_p.ibat_var = 1; g_p.ibat = -240;
 	g_p.c_var = 1; g_p.c10 = 312; g_p.sarj = 0; g_p.kip = 1; g_p.kap_mah = 3291;
@@ -15841,7 +16080,8 @@ static void goruntu_cek(const char *dizin)
 		kip_vazgec();
 	}
 	}
-	printf("GORUNTU_TAMAM dizin=%s CAKISMA_TOPLAM=%d\n", dizin, g_cakisma_say);
+	printf("GORUNTU_TAMAM dizin=%s CAKISMA_TOPLAM=%d KIRPMA_TOPLAM=%d\n",
+	       dizin, g_cakisma_say, g_kirpma_say);
 }
 
 /* ---------------------------------------------------------------- ana */
@@ -15972,7 +16212,11 @@ int main(int argc, char **argv)
 	while (!g_dur) {
 		struct pollfd pf[MAXG];
 		int n = 0, ms, gelen = 0;
+		uint32_t t0_lv = mono_ms();
 		uint32_t gec = lv_timer_handler();
+		uint32_t dt_lv = mono_ms() - t0_lv;
+		if (dt_lv > 100u)
+			kk_stall_kaydet("lv_timer_handler", dt_lv);
 
 		ms = (gec == LV_NO_TIMER_READY || gec > 1000) ? 1000 : (int)gec;
 		for (i = 0; i < g_ng; i++)

@@ -739,11 +739,41 @@ static int ble_ozellik_satiri_mi(const char *s)
 	return 0;
 }
 
+struct ble_kayit {
+	char ad[128];
+	char kisa[5];
+	char tur[48];
+	char uret[32];
+	int rssi;
+	int adli;
+};
+
+static int ble_kayit_cmp(const void *a, const void *b)
+{
+	const struct ble_kayit *ka = (const struct ble_kayit *)a;
+	const struct ble_kayit *kb = (const struct ble_kayit *)b;
+	if (ka->adli != kb->adli) return kb->adli - ka->adli; /* adli olanlar ustte */
+	if (ka->rssi != kb->rssi) return kb->rssi - ka->rssi; /* guclu RSSI ustte */
+	return strcmp(ka->ad, kb->ad);
+}
+
 static int ble_tara_ic(const char *filtre_kisa_id)
 {
 	if (access("/sys/class/bluetooth/hci0", F_OK) != 0) {
-		printf("BLE_DURUM|KAPALI|Bluetooth kapali (Ayarlar > Bluetooth'tan acin)\n");
-		return 0;
+		if (!filtre_kisa_id) {
+			/* G186-D3: BT kapaliysa Araçlar'dan tarama once BT'yi otomatik acar */
+			const char *bt_bin = env_or("KK_BT_ARAC", "/usr/local/sbin/kk-bt-yonet");
+			if (access(bt_bin, X_OK) == 0) {
+				const char *av[] = { bt_bin, "ac", NULL };
+				calistir_komut(av);
+				for (int w = 0; w < 20 && access("/sys/class/bluetooth/hci0", F_OK) != 0; w++)
+					usleep(200000);
+			}
+		}
+		if (access("/sys/class/bluetooth/hci0", F_OK) != 0) {
+			printf("BLE_DURUM|KAPALI|Bluetooth acilamadi\n");
+			return 0;
+		}
 	}
 	char maclar[32][20];
 	char adlar[32][128];
@@ -793,6 +823,7 @@ static int ble_tara_ic(const char *filtre_kisa_id)
 		pclose(f);
 	}
 
+	struct ble_kayit kay[32];
 	int say = 0;
 	for (int i = 0; i < bn && say < 24; i++) {
 		char kisa[5], ad[128];
@@ -830,11 +861,16 @@ static int ble_tara_ic(const char *filtre_kisa_id)
 		ble_ozel_ad_bul(kisa, ozel, sizeof(ozel));
 		const char *uret = ble_uretici_ad(cid);
 		const char *tur = ble_tur_tahmin(icon, ad, cid);
+		int adli = 0;
 		if (ozel[0]) {
 			snprintf(ad, sizeof(ad), "%s", ozel);
-		} else if (!ad[0] || mac_benzeri_mi(ad)) {
+			adli = 1;
+		} else if (ad[0] && !mac_benzeri_mi(ad)) {
+			adli = 1;
+		} else {
 			if (uret[0]) snprintf(ad, sizeof(ad), "%s %s", uret, tur);
-			else snprintf(ad, sizeof(ad), "Bluetooth cihazı #%d", say + 1);
+			else snprintf(ad, sizeof(ad), "Adsız cihaz (%s)", kisa);
+			adli = 0;
 		}
 		for (char *p = ad; *p; p++) if (*p == '|') *p = ' ';
 		if (filtre_kisa_id) {
@@ -842,11 +878,26 @@ static int ble_tara_ic(const char *filtre_kisa_id)
 			say++;
 			break;
 		}
-		if (rssi > -127)
-			printf("BLE|%s|%d dBm|%s|%s|%s\n", ad, rssi, tur, uret[0] ? uret : "-", kisa);
-		else
-			printf("BLE|%s|--|%s|%s|%s\n", ad, tur, uret[0] ? uret : "-", kisa);
+		snprintf(kay[say].ad, sizeof(kay[say].ad), "%s", ad);
+		snprintf(kay[say].kisa, sizeof(kay[say].kisa), "%s", kisa);
+		snprintf(kay[say].tur, sizeof(kay[say].tur), "%s", tur);
+		snprintf(kay[say].uret, sizeof(kay[say].uret), "%s", uret[0] ? uret : "-");
+		kay[say].rssi = rssi;
+		kay[say].adli = adli;
 		say++;
+	}
+	if (!filtre_kisa_id && say > 0) {
+		qsort(kay, (size_t)say, sizeof(kay[0]), ble_kayit_cmp);
+		for (int i = 0; i < say; i++) {
+			if (kay[i].rssi > -127)
+				printf("BLE|%s|%d dBm|%s|%s|%s|%s\n",
+				       kay[i].ad, kay[i].rssi, kay[i].tur, kay[i].uret,
+				       kay[i].kisa, kay[i].adli ? "ADLI" : "ADSIZ");
+			else
+				printf("BLE|%s|--|%s|%s|%s|%s\n",
+				       kay[i].ad, kay[i].tur, kay[i].uret,
+				       kay[i].kisa, kay[i].adli ? "ADLI" : "ADSIZ");
+		}
 	}
 	if (say == 0) {
 		if (filtre_kisa_id)
